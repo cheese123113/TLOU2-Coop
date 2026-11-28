@@ -34,6 +34,20 @@ static SafetyHookInline g_hkCreateAnimCmds;
 // subtraction in the hook stays well-defined for ~24 days of uptime.
 volatile long g_nowMs = 0;
 
+// Capture timestamps for the pose interpolator (AnimCmdPayload::sendMs, enemy-anim packets).
+// Twelve Weeks used GetTickCount64, which only ticks every ~15.6 ms: at high frame rates several
+// consecutive lists got the same stamp, the ring kept the first one's time but the bank the
+// last one's pose, and the replayed puppet flickered. Its value (ms since boot) is also too
+// big for the receiver's float play clock after a few days of uptime. This is a 1 ms
+// QueryPerformanceCounter clock counted from the first call (game start).
+uint32_t NetAnimClockMs()
+{
+    static LARGE_INTEGER freq{}, start{};
+    if (!freq.QuadPart) { QueryPerformanceFrequency(&freq); QueryPerformanceCounter(&start); }
+    LARGE_INTEGER now; QueryPerformanceCounter(&now);
+    return static_cast<uint32_t>((now.QuadPart - start.QuadPart) * 1000 / freq.QuadPart);
+}
+
 // The game thread's id, stamped by NetAnimTickEarly -- backs the thread assert
 // on AnimReplay::Detach (drive-pointer clears must be synchronous game-thread
 // writes that precede the puppet kill).

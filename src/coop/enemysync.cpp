@@ -188,7 +188,7 @@ namespace coop::enemies {
             pkt.npc = g_txAnimNpc;
             pkt.seq = ++g_txAnimSeq;
             pkt.skelId = skelId;
-            pkt.sendMs = static_cast<uint32_t>(GetTickCount64() & 0xFFFFFFFFull);
+            pkt.sendMs = NetAnimClockMs();
             NetGetObjectSpine(g_txAnimNpc, pkt.spine);
             pkt.bits = bits;
             net::session::SendCoopEnemyAnim(&pkt, kCoopEnemyAnimHeader + (bits + 7u) / 8u);

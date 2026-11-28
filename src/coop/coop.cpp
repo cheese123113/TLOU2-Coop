@@ -1361,7 +1361,7 @@ namespace coop {
             uint32_t skelId = 0;
             const uint16_t bits = NetGetEnemyAnimCmdsRaw(buf, static_cast<uint16_t>(3800), &skelId);
             if (bits && NetAnimRxIngest(kMirrorSlot, ++g_mirrorSeq)) {
-                NetSetRemoteAnimCmds(kMirrorSlot, buf, bits, skelId, 0, static_cast<uint32_t>(GetTickCount64() & 0xFFFFFFFFull));
+                NetSetRemoteAnimCmds(kMirrorSlot, buf, bits, skelId, 0, NetAnimClockMs());
                 ++g_mirrorLists;
             }
             NetApplyRemoteAnim(kMirrorSlot, g_mirrorDst, spine);
@@ -1406,7 +1406,7 @@ namespace coop {
             uint32_t skelId = 0; uint8_t epoch = 0;
             const uint16_t bits = NetGetLocalAnimCmds(buf, static_cast<uint16_t>(kMaxAnimCmdBytes), &skelId, &epoch);
             if (bits && NetAnimRxIngest(kMirrorSlot, ++g_selfMirrorSeq)) {
-                NetSetRemoteAnimCmds(kMirrorSlot, buf, bits, skelId, epoch, static_cast<uint32_t>(GetTickCount64() & 0xFFFFFFFFull));
+                NetSetRemoteAnimCmds(kMirrorSlot, buf, bits, skelId, epoch, NetAnimClockMs());
                 ++g_selfMirrorLists;
             }
             NetApplyRemoteAnim(kMirrorSlot, g_testPuppet, spine);
