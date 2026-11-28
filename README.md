@@ -91,7 +91,7 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 | M1 | See each other: same chapter, partner character with movement, animation, weapon, name tag | done |
 | M2 | Shared combat: host-run enemies, shared damage and kills, enemy animations and gunfire, death / reload sync, difficulty sync | done (testing) |
 | M3 | Shared progress: doors, pickups, chapter changes, cutscenes and story moments | in progress |
-| M4 | Polish: downed / revive, in-game join menu, thrown items, enemy melee and grabs, infected / dog specials | planned |
+| M4 | Polish: downed / revive, in-game join menu, thrown items, enemy grabs, infected / dog specials, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
 | M5 | **No Return** co-op: play roguelike runs together (same encounters, shared waves, run rewards) | planned |
 
 Test keys still in the builds (will be removed): **F10** spawns a test copy of yourself
