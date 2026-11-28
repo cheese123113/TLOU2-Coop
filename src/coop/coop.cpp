@@ -1373,6 +1373,50 @@ namespace coop {
             }
         }
 
+        // ---------------------------------------------------------------- F10 copy copies you
+        // Alone, the F10 test copy replays YOUR animation every frame through exactly the path
+        // it takes to a partner (player capture -> packed list -> replay slot -> the copy), so
+        // how the partner's copy of you looks and moves -- Ellie or Abby -- can be checked solo.
+        uint32_t g_selfMirrorSeq = 0;
+        bool     g_selfMirrorOn = false;
+        int      g_selfMirrorLists = 0;
+        float    g_selfMirrorNextLog = 0.0f;
+
+        void TickSelfMirror()
+        {
+            const bool want = g_testPuppet && ENTITY::DOES_EXIST(g_testPuppet) && !net::session::IsRunning() && !g_mirrorSrc;
+            if (!want) {
+                if (g_selfMirrorOn) {
+                    NetClearRemoteAnim(kMirrorSlot, true);
+                    NetSetSlotStreamAlive(kMirrorSlot, false);
+                    TO1_LOG("[selfmirror] off (%d lists)\n", g_selfMirrorLists);
+                    g_selfMirrorOn = false;
+                }
+                return;
+            }
+            if (!g_selfMirrorOn) {
+                NetClearSlotOwnRig(kMirrorSlot);           // the player's rig, as for a real partner
+                NetAnimClearSlot(kMirrorSlot);
+                g_selfMirrorOn = true; g_selfMirrorLists = 0; g_selfMirrorNextLog = 0.0f;
+                TO1_LOG("[selfmirror] on: the F10 copy replays your animation (look \"%s\")\n", net::session::LocalLook());
+            }
+            float spine[20];
+            NetCaptureLocalAnim(spine);
+            static uint8_t buf[kMaxAnimCmdBytes];
+            uint32_t skelId = 0; uint8_t epoch = 0;
+            const uint16_t bits = NetGetLocalAnimCmds(buf, static_cast<uint16_t>(kMaxAnimCmdBytes), &skelId, &epoch);
+            if (bits && NetAnimRxIngest(kMirrorSlot, ++g_selfMirrorSeq)) {
+                NetSetRemoteAnimCmds(kMirrorSlot, buf, bits, skelId, epoch, static_cast<uint32_t>(GetTickCount64() & 0xFFFFFFFFull));
+                ++g_selfMirrorLists;
+            }
+            NetApplyRemoteAnim(kMirrorSlot, g_testPuppet, spine);
+            NetSetSlotStreamAlive(kMirrorSlot, true);
+            if (g_clock >= g_selfMirrorNextLog) {
+                g_selfMirrorNextLog = g_clock + 3.0f;
+                TO1_LOG("[selfmirror] lists %d (last %u bits, skel %08X)\n", g_selfMirrorLists, bits, skelId);
+            }
+        }
+
         // ---------------------------------------------------------------- boot_task (testing)
         // boot_task=<node>/<task> in tlou2-coop.ini: a few seconds after the main menu is up, the
         // game loads that story task (task-play-debug!, the call menu joining uses). Saving is
@@ -1707,6 +1751,7 @@ namespace coop {
         LogWhereWeAre();
         TickAiIgnore();
         TickMirror();
+        TickSelfMirror();
         TickCloseMenuAfterLoad();
         TickBootTask();
         TickMoveSweep();
