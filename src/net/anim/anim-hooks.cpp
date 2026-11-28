@@ -235,9 +235,160 @@ static uintptr_t __fastcall hk_CreateAnimCmds(uintptr_t a1, uintptr_t a2, uintpt
 }
 
 static SafetyHookInline g_hkPostAnim;
+// Live toggle (F11, testing): the post-anim aim-spine overlay onto partner copies. It writes the
+// sender's joints 1..5 (spinea..neck) into the copy's joints 1..5 -- right on Twelve Weeks' own
+// player-skeleton puppets, unverified on the NPC skeletons co-op copies are built from.
+volatile long g_animSpineOverlay = 1;
+
+// Diagnostics (copy pelvis flicker): for each replay puppet, the pelvis (joint 0) rotation as the
+// replayed animation left it (before the engine's post-anim) and after post-anim. Tells whether a
+// one-frame pelvis snap comes from the animation itself or from an engine post-anim modifier.
+static volatile long g_paFrames[kMaxNetPlayers], g_paBigPost[kMaxNetPlayers], g_paBigPre[kMaxNetPlayers];
+static volatile long g_paMaxPostCdeg[kMaxNetPlayers], g_paMaxPreCdeg[kMaxNetPlayers];   // centi-degrees
+static float g_paPrevPre[kMaxNetPlayers][4];
+// Whole pose after post-anim (what gets drawn): per-frame rotation change of every joint, and
+// one-frame spikes (a joint turns > 15 deg and turns back the next frame).
+static constexpr int kPaJoints = 160;
+static float g_paPose[kMaxNetPlayers][2][kPaJoints][4];       // last two post-anim frames
+static int   g_paPoseN[kMaxNetPlayers];                        // valid frames in history (0..2)
+static int   g_paJointCount[kMaxNetPlayers];
+static volatile long g_paSpikes[kMaxNetPlayers], g_paMaxJointCdeg[kMaxNetPlayers], g_paMaxJoint[kMaxNetPlayers];
+static volatile long g_paSpikeLogged = 0;
+void NetTakePoseStats(int slot, long* joints, long* spikes, float* maxDeg, long* maxJoint)
+{
+    if (slot < 0 || slot >= kMaxNetPlayers) return;
+    *joints = g_paJointCount[slot];
+    *spikes = _InterlockedExchange(&g_paSpikes[slot], 0);
+    *maxDeg = _InterlockedExchange(&g_paMaxJointCdeg[slot], 0) / 100.0f;
+    *maxJoint = _InterlockedExchange(&g_paMaxJoint[slot], -1);
+}
+static bool  g_paHavePrev[kMaxNetPlayers];
+static volatile long g_paLogged = 0;
+void NetTakePostAnimStats(int slot, long* frames, long* bigPost, float* maxPostDeg, long* bigPre, float* maxPreDeg)
+{
+    if (slot < 0 || slot >= kMaxNetPlayers) return;
+    *frames = _InterlockedExchange(&g_paFrames[slot], 0);
+    *bigPost = _InterlockedExchange(&g_paBigPost[slot], 0);
+    *bigPre = _InterlockedExchange(&g_paBigPre[slot], 0);
+    *maxPostDeg = _InterlockedExchange(&g_paMaxPostCdeg[slot], 0) / 100.0f;
+    *maxPreDeg = _InterlockedExchange(&g_paMaxPreCdeg[slot], 0) / 100.0f;
+}
+// Whole-body placement at post-anim: the object's two root locators (+0x130, and +0x1E20 which the
+// partner guard keeps equal to it) as the anim pipeline sees them, frame to frame.
+static float g_prPrev[kMaxNetPlayers][16];
+static bool  g_prHave[kMaxNetPlayers];
+static volatile long g_prJumps[kMaxNetPlayers], g_prMaxMoveMm[kMaxNetPlayers], g_prMaxTurnCdeg[kMaxNetPlayers];
+static volatile long g_prLogged = 0;
+void NetTakeRootStats(int slot, long* jumps, float* maxMoveM, float* maxTurnDeg)
+{
+    if (slot < 0 || slot >= kMaxNetPlayers) return;
+    *jumps = _InterlockedExchange(&g_prJumps[slot], 0);
+    *maxMoveM = _InterlockedExchange(&g_prMaxMoveMm[slot], 0) / 1000.0f;
+    *maxTurnDeg = _InterlockedExchange(&g_prMaxTurnCdeg[slot], 0) / 100.0f;
+}
+void NetResetPostAnimLog() { _InterlockedExchange(&g_prLogged, 0); for (int i = 0; i < kMaxNetPlayers; ++i) g_prHave[i] = false; _InterlockedExchange(&g_paLogged, 0); _InterlockedExchange(&g_paSpikeLogged, 0); }
+static float QuatAngleDeg(const float* a, const float* b)
+{
+    float d = std::fabs(a[0] * b[0] + a[1] * b[1] + a[2] * b[2] + a[3] * b[3]);
+    if (d > 1.0f) d = 1.0f;
+    return 2.0f * std::acos(d) * 57.29578f;
+}
+static void PaMax(volatile long* v, float deg)
+{
+    const long c = static_cast<long>(deg * 100.0f);
+    long cur = *v;
+    while (c > cur) { const long was = _InterlockedCompareExchange(v, c, cur); if (was == cur) break; cur = was; }
+}
+
 static uintptr_t __fastcall hk_PostAnim(uintptr_t obj) {
-    uintptr_t r = g_hkPostAnim.call<uintptr_t>(obj);          // engine post-anim runs first
+    int paSlot = -1; uintptr_t paArr = 0; float paPre[4] = {};
     if (obj && g_animSyncEnabled) {
+        const uintptr_t ac = Rd<uintptr_t>(obj + GO_ANIMCONTROL);
+        if (ac) for (int s = 0; s < kMaxNetPlayers; ++s) if (ac == s_replay[s].npcAC) { paSlot = s; break; }
+        if (paSlot >= 0) {
+            const uintptr_t ad = Rd<uintptr_t>(obj + 0x1C0);
+            paArr = San(ad) ? Rd<uintptr_t>(ad + 0xE0) : 0;
+            if (San(paArr)) for (int k = 0; k < 4; ++k) paPre[k] = Rd<float>(paArr + 16 + 4 * k);
+            else paArr = 0;
+        }
+    }
+    uintptr_t r = g_hkPostAnim.call<uintptr_t>(obj);          // engine post-anim runs first
+    if (paArr) {
+        float post[4]; for (int k = 0; k < 4; ++k) post[k] = Rd<float>(paArr + 16 + 4 * k);
+        const float dPost = QuatAngleDeg(paPre, post);
+        const float dPre = g_paHavePrev[paSlot] ? QuatAngleDeg(paPre, g_paPrevPre[paSlot]) : 0.0f;
+        memcpy(g_paPrevPre[paSlot], paPre, sizeof paPre); g_paHavePrev[paSlot] = true;
+        _InterlockedIncrement(&g_paFrames[paSlot]);
+        PaMax(&g_paMaxPostCdeg[paSlot], dPost); PaMax(&g_paMaxPreCdeg[paSlot], dPre);
+        if (dPost > 8.0f) _InterlockedIncrement(&g_paBigPost[paSlot]);
+        if (dPre > 8.0f) _InterlockedIncrement(&g_paBigPre[paSlot]);
+        // whole pose: read up to kPaJoints joints (stop at the first non-unit quaternion)
+        float cur[kPaJoints][4]; int n = 0;
+        for (; n < kPaJoints; ++n) {
+            float q[4]; for (int k = 0; k < 4; ++k) q[k] = Rd<float>(paArr + 48ull * n + 16 + 4 * k);
+            const float len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+            if (!(len2 > 0.9f && len2 < 1.1f)) break;
+            memcpy(cur[n], q, sizeof q);
+        }
+        g_paJointCount[paSlot] = n;
+        if (g_paPoseN[paSlot] >= 1) {
+            float (*prev)[4] = g_paPose[paSlot][0];     // last frame
+            float (*prev2)[4] = g_paPose[paSlot][1];    // the frame before
+            for (int j = 0; j < n; ++j) {
+                const float d = QuatAngleDeg(cur[j], prev[j]);
+                if (d > 30.0f && _InterlockedIncrement(&g_paSpikeLogged) <= 120)
+                    TO1_LOG("[turn] slot %d @%ld ms: joint %d turned %.1f deg in one frame\n", paSlot, g_nowMs, j, d);
+                if (static_cast<long>(d * 100.0f) > g_paMaxJointCdeg[paSlot]) {
+                    PaMax(&g_paMaxJointCdeg[paSlot], d);
+                    _InterlockedExchange(&g_paMaxJoint[paSlot], j);
+                }
+                // spike: last frame was far from both the frame before and this one, while
+                // those two agree -- a pose that existed for exactly one frame
+                if (g_paPoseN[paSlot] >= 2) {
+                    const float a = QuatAngleDeg(prev[j], prev2[j]), b = QuatAngleDeg(prev[j], cur[j]), c = QuatAngleDeg(cur[j], prev2[j]);
+                    if (a > 15.0f && b > 15.0f && c < a * 0.5f) {
+                        _InterlockedIncrement(&g_paSpikes[paSlot]);
+                        if (_InterlockedIncrement(&g_paSpikeLogged) <= 40)
+                            TO1_LOG("[spike] slot %d @%ld ms: joint %d held a %.1f deg off pose for one frame\n", paSlot, g_nowMs, j, a);
+                    }
+                }
+            }
+        }
+        memcpy(g_paPose[paSlot][1], g_paPose[paSlot][0], sizeof g_paPose[paSlot][0]);
+        memcpy(g_paPose[paSlot][0], cur, sizeof cur[0] * n);
+        if (g_paPoseN[paSlot] < 2) ++g_paPoseN[paSlot];
+        {   // whole-body placement
+            float L[16];
+            for (int k = 0; k < 8; ++k) { L[k] = Rd<float>(obj + 0x130 + 4 * k); L[8 + k] = Rd<float>(obj + 0x1E20 + 4 * k); }
+            if (!g_prHave[paSlot] && _InterlockedIncrement(&g_prLogged) <= 60)
+                TO1_LOG("[root] slot %d first frame: +130 (%.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f) +1E20 (%.2f %.2f %.2f %.2f | %.2f %.2f %.2f %.2f)\n",
+                    paSlot, L[0], L[1], L[2], L[3], L[4], L[5], L[6], L[7], L[8], L[9], L[10], L[11], L[12], L[13], L[14], L[15]);
+            if (g_prHave[paSlot]) {
+                const float* P = g_prPrev[paSlot];
+                for (int w = 0; w < 2; ++w) {
+                    const float* a = L + 8 * w; const float* b = P + 8 * w;
+                    const float dx = a[0] - b[0], dy = a[1] - b[1], dz = a[2] - b[2];
+                    const float mv = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    const float tn = QuatAngleDeg(a + 4, b + 4);
+                    const long mm = static_cast<long>(mv * 1000.0f);
+                    long cur = g_prMaxMoveMm[paSlot];
+                    while (mm > cur) { const long was = _InterlockedCompareExchange(&g_prMaxMoveMm[paSlot], mm, cur); if (was == cur) break; cur = was; }
+                    PaMax(&g_prMaxTurnCdeg[paSlot], tn);
+                    if (mv > 0.03f || tn > 3.0f) {
+                        _InterlockedIncrement(&g_prJumps[paSlot]);
+                        if (_InterlockedIncrement(&g_prLogged) <= 60)
+                            TO1_LOG("[root] slot %d @%ld ms: %s moved %.3f m / turned %.1f deg in one frame -> (%.2f %.2f %.2f)\n",
+                                paSlot, g_nowMs, w ? "+1E20" : "+130", mv, tn, a[0], a[1], a[2]);
+                    }
+                }
+            }
+            memcpy(g_prPrev[paSlot], L, sizeof L); g_prHave[paSlot] = true;
+        }
+        if ((dPost > 8.0f || dPre > 8.0f) && _InterlockedIncrement(&g_paLogged) <= 40)
+            TO1_LOG("[pelvis] slot %d @%ld ms: post-anim turned the pelvis %.1f deg | the animation itself moved it %.1f deg since last frame\n",
+                paSlot, g_nowMs, dPost, dPre);
+    }
+    if (obj && g_animSyncEnabled && g_animSpineOverlay) {
         uintptr_t ac = Rd<uintptr_t>(obj + GO_ANIMCONTROL);
         int slot = -1;                                        // which remote puppet is this?
         if (ac) for (int s = 0; s < kMaxNetPlayers; ++s)      // npcAC = the ONE match key

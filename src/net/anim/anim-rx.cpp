@@ -305,6 +305,64 @@ static uintptr_t LookupAnimPtr(uintptr_t table, uint64_t nameId) {
     return San(p) ? p : 0;
 }
 
+// Third resolve tier (copy jumps: ~1 clip per frame was missing -> bind pose in its slot):
+// the local player's OTHER anim layers. Only tables whose first qword matches the base layer
+// table's (same kind of object) are searched, so the engine lookup never runs on a non-table.
+static uintptr_t LayerTable(uintptr_t layer) { return San(layer) ? Rd<uintptr_t>(layer + 0x10) : 0; }
+
+static uintptr_t LookupAnimOtherLayers(uintptr_t ac, uint64_t nameId, uint64_t* foundLayer)
+{
+    static const uint64_t kBase = 0x9A7CE19BAA54C278ull;   // SID("base")
+    if (!San(ac) || !nameId) return 0;
+    const uint32_t n = Rd<uint32_t>(ac + AC_NUMLAYERS); const uintptr_t ent = Rd<uintptr_t>(ac + AC_LAYERARR);
+    if (n > 64 || !San(ent)) return 0;
+    uintptr_t refKind = 0;
+    for (uint32_t i = 0; i < n && !refKind; i++) {
+        const uintptr_t e = ent + (uintptr_t)i * LE_STRIDE;
+        if (Rd<uint8_t>(e + LE_VALID) && Rd<uint64_t>(e + LE_NAME) == kBase) {
+            const uintptr_t t = LayerTable(Rd<uintptr_t>(e + LE_PTR));
+            if (San(t)) refKind = Rd<uintptr_t>(t);
+        }
+    }
+    if (!refKind) return 0;
+    for (uint32_t i = 0; i < n; i++) {
+        const uintptr_t e = ent + (uintptr_t)i * LE_STRIDE;
+        if (!Rd<uint8_t>(e + LE_VALID) || Rd<uint64_t>(e + LE_NAME) == kBase) continue;
+        const uintptr_t t = LayerTable(Rd<uintptr_t>(e + LE_PTR));
+        if (!San(t) || Rd<uintptr_t>(t) != refKind) continue;
+        if (const uintptr_t p = LookupAnimPtr(t, nameId)) { if (foundLayer) *foundLayer = Rd<uint64_t>(e + LE_NAME); return p; }
+    }
+    return 0;
+}
+
+static volatile long g_csFoundOther[kMaxNetPlayers];
+
+// GAME THREAD diagnostics: the local player's layers (name, table, table kind) and, for a
+// clip id, which layer's table resolves it.
+void NetDiagPlayerLayers(void (*logfn)(const char*))
+{
+    const uintptr_t ac = (uintptr_t)g_localAC;
+    if (!San(ac)) { logfn("no local AnimControl"); return; }
+    const uint32_t n = Rd<uint32_t>(ac + AC_NUMLAYERS); const uintptr_t ent = Rd<uintptr_t>(ac + AC_LAYERARR);
+    if (n > 64 || !San(ent)) { logfn("no layer array"); return; }
+    char line[200];
+    for (uint32_t i = 0; i < n; i++) {
+        const uintptr_t e = ent + (uintptr_t)i * LE_STRIDE;
+        const uintptr_t L = Rd<uintptr_t>(e + LE_PTR);
+        const uintptr_t t = LayerTable(L);
+        snprintf(line, sizeof(line), "layer %u valid %u name %016llX layer %p table %p kind %016llX", i, Rd<uint8_t>(e + LE_VALID),
+            (unsigned long long)Rd<uint64_t>(e + LE_NAME), (void*)L, (void*)t, (unsigned long long)(San(t) ? Rd<uintptr_t>(t) : 0));
+        logfn(line);
+    }
+}
+
+uint64_t NetDiagFindClipLayer(uint64_t nameId)
+{
+    uint64_t layer = 0;
+    LookupAnimOtherLayers((uintptr_t)g_localAC, nameId, &layer);
+    return layer;
+}
+
 // RECEIVER: portable StringId64 -> LOCAL slot index, building the entry for our rig if
 // needed. Idempotent (hash lookup first). MUST run on the game thread: it takes the
 // table lock and allocates from the FixedSizeHeap -- never call it from the anim job.
@@ -502,6 +560,21 @@ static int EmitBlendTail(uint32_t* out, SnapNode& n, int slot) {
 // Builds into a scratch buffer and only commits if the WHOLE list translates, so a3
 // is never left malformed. Returns the header-slot ptr (CreateAnimCmds' contract) on
 // success, or 0 to send the hook down its hold-last-good / bind-pose ladder.
+// Diagnostics (copy jumps): per slot, clips resolved / not resolved (a missing clip is
+// replayed as the bind pose in its slot), and the last few missing clip names.
+static volatile long g_csOk[kMaxNetPlayers], g_csMiss[kMaxNetPlayers], g_csFeatherEmpty[kMaxNetPlayers];
+static volatile uint64_t g_csMissIds[8];
+static volatile long g_csMissIdx = 0;
+void NetTakeClipStats(int slot, long* ok, long* miss, long* featherEmpty, uint64_t* ids8)
+{
+    if (slot < 0 || slot >= kMaxNetPlayers) return;
+    *ok = _InterlockedExchange(&g_csOk[slot], 0);
+    *miss = _InterlockedExchange(&g_csMiss[slot], 0);
+    *featherEmpty = _InterlockedExchange(&g_csFeatherEmpty[slot], 0);
+    *featherEmpty |= (_InterlockedExchange(&g_csFoundOther[slot], 0) << 20);   // high bits: found in other layers
+    for (int k = 0; k < 8; ++k) { ids8[k] = g_csMissIds[k]; g_csMissIds[k] = 0; }
+}
+
 uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
     const uint32_t* in, int len, int rxSlot) {
     uintptr_t buf = Rd<uintptr_t>(a3);
@@ -601,6 +674,17 @@ uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
             uint32_t  srcSkelId = in[i + 1];
             uintptr_t p = LookupAnimExact(srcSkelId, nameId);
             if (!p) p = LookupAnimPtr(table, nameId);          // same-rig + retarget sources
+            if (!p && !repRig.ownRig) {                        // the local player's other layers
+                p = LookupAnimOtherLayers((uintptr_t)g_localAC, nameId, nullptr);
+                if (p && rxSlot >= 0 && rxSlot < kMaxNetPlayers) _InterlockedIncrement(&g_csFoundOther[rxSlot]);
+            }
+            if (rxSlot >= 0 && rxSlot < kMaxNetPlayers) {
+                if (p) _InterlockedIncrement(&g_csOk[rxSlot]);
+                else {
+                    _InterlockedIncrement(&g_csMiss[rxSlot]);
+                    g_csMissIds[_InterlockedIncrement(&g_csMissIdx) & 7] = nameId;
+                }
+            }
             if (p) {
                 for (uint32_t k = 0; k < sz; ++k) out[oi + k] = in[i + k];
                 *reinterpret_cast<uint64_t*>(&out[oi + 2]) = (uint64_t)p;
@@ -632,7 +716,9 @@ uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
             int jsi = (int)in[i + 10];
             uint64_t fac = 0, cnt = 0;
             for (uint32_t k = 0; k < sz; ++k) out[oi + k] = in[i + k];
-            if (FeatherDerive(skel, jsi, &fac, &cnt)) {
+            const bool fOk = FeatherDerive(skel, jsi, &fac, &cnt);
+            if (!fOk && rxSlot >= 0 && rxSlot < kMaxNetPlayers) _InterlockedIncrement(&g_csFeatherEmpty[rxSlot]);
+            if (fOk) {
                 *reinterpret_cast<uint64_t*>(&out[oi + 6]) = cnt;   // counts  d6:d7
                 *reinterpret_cast<uint64_t*>(&out[oi + 8]) = fac;   // factors d8:d9
                 oi += sz;
@@ -878,6 +964,19 @@ void NetAnimClearSlot(int slot)
     s_replay[slot].ResetSeq();
 }
 
+// Diagnostics: lists received / dropped per slot and reason (0 decode failed -- e.g. a dictionary
+// index not learned yet, 1 rig mismatch, 2 / 3 list invalid).
+static volatile long g_rjCount[kMaxNetPlayers][4];
+static volatile long g_rjIn[kMaxNetPlayers];
+void NetTakeRejectStats(int slot, long* received, long* decode, long* rig, long* invalid)
+{
+    if (slot < 0 || slot >= kMaxNetPlayers) return;
+    *received = _InterlockedExchange(&g_rjIn[slot], 0);
+    *decode = _InterlockedExchange(&g_rjCount[slot][0], 0);
+    *rig = _InterlockedExchange(&g_rjCount[slot][1], 0);
+    *invalid = _InterlockedExchange(&g_rjCount[slot][2], 0) + _InterlockedExchange(&g_rjCount[slot][3], 0);
+}
+
 // RECEIVER: publish a received list for the puppet replay hook to consume.
 void NetSetRemoteAnimCmds(int senderSlot, const uint8_t* data, uint16_t bits, uint32_t skelId, uint8_t epoch,
     uint32_t sendMs)
@@ -886,15 +985,17 @@ void NetSetRemoteAnimCmds(int senderSlot, const uint8_t* data, uint16_t bits, ui
     AnimReplay& rep = s_replay[senderSlot];
     if (!g_animSyncEnabled) { rep.ClearBanks(); return; }                    // kill switch
     if (!data || bits == 0) return;                                          // keep last good
+    _InterlockedIncrement(&g_rjIn[senderSlot]);
 
     // Unpack to the dword list the replay path expects. A decode failure (including a
     // dictionary index we never learned) rejects the packet, leaving the puppet on its
     // last good pose -- spatially coherent beats temporally fresh.
     static uint32_t s_decoded[kMaxAnimCmdDwords];
     const uint32_t len = NetAnimDecode(senderSlot, data, bits, epoch, s_decoded, kMaxAnimCmdDwords);
-    // co-op enemy copies: say why a list is dropped (first few of each kind)
+    // Why a list is dropped: counted for every slot (NetTakeRejectStats), logged for enemy copies.
     static int s_ownRejects[4] = {};
     auto ownReject = [&](int why, const char* what, uint32_t a, uint32_t b) {
+        _InterlockedIncrement(&g_rjCount[senderSlot][why]);
         if (rep.ownRig && s_ownRejects[why]++ < 6)
             TO1_LOG("[enemy-anim] slot %d list dropped: %s (%08X / %08X)\n", senderSlot, what, a, b);
     };

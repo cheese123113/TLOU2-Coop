@@ -82,6 +82,8 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 - Turning friendly fire off (the default) only stops bullets. Your arrows, explosions and melee
   can still hurt your partner.
 - Cutscenes are not shared yet.
+- Your partner's character can flicker for a few seconds after it appears. Each new copy is kept
+  hidden (name tag too) for its first 15 seconds to cover this, but some flicker may still show.
 - Two players only.
 
 ## Roadmap
@@ -97,7 +99,7 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 
 Test keys still in the builds (will be removed): **F10** spawns a test copy of yourself that copies your animation (what your partner sees)
 (Shift+F10: save-block test), **Shift+F6** an animation mirror test (the 2nd nearest enemy copies the nearest one's animation), **F2** makes enemies ignore you (blind and deaf; F2 again undoes it). `boot_task=<node>/<task>` in tlou2-coop.ini loads that story part straight from the main menu, with saving off, **F9** writes a spawner dump to the log (Shift+F9: chapter reload
-test), **F11** toggles the partner-copy animation smoothing.
+test), **F11** toggles the partner-copy aim-spine overlay (on by default).
 
 ## Building
 

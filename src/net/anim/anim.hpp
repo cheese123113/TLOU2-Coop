@@ -47,10 +47,20 @@ void NetSetCaptureSource(uint64_t objSid);
 uint32_t NetAnimClockMs();   // (see below)
 // Diagnostics: one replay slot's frames since the last call -- replayed, replay failed, torn copy
 // (held last good), held last good, released to native anims.
-void NetTakeReplayStats(int slot, long* ok, long* fail, long* torn, long* hold, long* native);   // 1 ms capture clock for sendMs stamps (from game start)
+void NetTakeReplayStats(int slot, long* ok, long* fail, long* torn, long* hold, long* native);
+void NetTakeClipStats(int slot, long* ok, long* miss, long* featherEmpty, uint64_t* ids8);   // clips resolved / missing (+ last missing names)
+void NetTakeCaptureStats(long* caps, long* jumps, long* empties);
+void NetTakeRejectStats(int slot, long* received, long* decode, long* rig, long* invalid);   // lists dropped at ingest, by reason
+void NetDiagPlayerLayers(void (*logfn)(const char*));   // game thread: log the local player's anim layers
+uint64_t NetDiagFindClipLayer(uint64_t nameId);          // game thread: which other layer resolves a clip (0 = none)   // player captures, big length changes, empty captures   // 1 ms capture clock for sendMs stamps (from game start)
 void     NetSetEnemyCaptureSource(uint64_t objSid);
 uint16_t NetGetEnemyAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId);
 bool     NetGetObjectSpine(uint64_t objSid, float* spine20);
+bool     NetGetObjectJoints(uint64_t objSid, int count, float* out);   // diagnostics: first joints, 8 floats each
+void     NetTakePostAnimStats(int slot, long* frames, long* bigPost, float* maxPostDeg, long* bigPre, float* maxPreDeg);
+void     NetResetPostAnimLog();
+void     NetTakeRootStats(int slot, long* jumps, float* maxMoveM, float* maxTurnDeg);
+void     NetTakePoseStats(int slot, long* joints, long* spikes, float* maxDeg, long* maxJoint);
 // RECEIVER: make a replay slot target an NPC with its OWN rig (the copying enemy's skeleton and
 // anim table instead of the local player's). Returns true once the rig is known (its skeleton
 // is learned from the NPC's next animation call, so call this every frame until it is).
@@ -122,6 +132,7 @@ extern volatile long g_animInterp;
 //                   does. Leading suspect for the residual clip-resolve failures.
 extern volatile long g_animEffects;      // regenerate puppet effects (footsteps/foley/weapon)
 extern volatile long g_txOverlayRemap;
+extern volatile long g_animSpineOverlay;   // post-anim aim-spine overlay onto partner copies (F11 test toggle)
 
 // KILL SWITCH for the whole AnimCmdList pipeline (capture hook, replay, packets,
 // aim spine copy). Set false to take it completely out of the picture -- the engine

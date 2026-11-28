@@ -65,9 +65,29 @@ struct TxChan {
 TxChan g_txEnemy;
 volatile uintptr_t g_enemyCapAC = 0, g_enemyCapSkel = 0;
 
+// Diagnostics (copy jumps): player captures, and how often a capture's length differs from
+// the previous one by more than a quarter (two different lists alternating would show here).
+static volatile long g_capPlayer = 0, g_capJumps = 0, g_capEmpty = 0, g_capLastN = 0;
+void NetTakeCaptureStats(long* caps, long* jumps, long* empties)
+{
+    *caps = _InterlockedExchange(&g_capPlayer, 0);
+    *jumps = _InterlockedExchange(&g_capJumps, 0);
+    *empties = _InterlockedExchange(&g_capEmpty, 0);
+}
+
 static void TxPublishTo(TxChan* ch, const uint32_t* list, long n)
 {
-    if (!ch) { TxPublish(list, n); return; }
+    if (!ch) {
+        _InterlockedIncrement(&g_capPlayer);
+        if (n <= 0) _InterlockedIncrement(&g_capEmpty);
+        else {
+            const long prev = g_capLastN;
+            if (prev > 0 && (n * 4 > prev * 5 || n * 5 < prev * 4)) _InterlockedIncrement(&g_capJumps);
+            g_capLastN = n;
+        }
+        TxPublish(list, n);
+        return;
+    }
     ch->gen.fetch_add(1, std::memory_order_acq_rel);
     if (n > 0) memcpy(ch->cmd, list, (size_t)n * 4);
     ch->len = n;
@@ -111,7 +131,10 @@ static uintptr_t OverlayRemap(uintptr_t anim) {
 
 // Live toggle for the overlay remap above, so it can be A/B'd in one session
 // without a rebuild.
-volatile long g_txOverlayRemap = 0;
+// ON (co-op, 2026-11-29): with it off ~1 clip per frame could not be resolved on the receiver
+// (overlay variants carry names the receiver cannot look up) and was replayed as the bind pose:
+// the partner copy's whole-body jumps. The F10 self-mirror test showed 0 missing clips with it on.
+volatile long g_txOverlayRemap = 1;
 
 // SENDER, ANIM THREAD: copy the just-emitted inner list [cursorIn,cursorOut) and
 // translate it into a portable template: clip ptr -> clip SID, feather ptrs -> 0
@@ -386,6 +409,27 @@ bool NetGetObjectSpine(uint64_t objSid, float* spine20)
         for (int k = 0; k < 4; ++k)
             spine20[(idx - 1) * 4 + k] = Rd<float>(arr + 48ull * idx + 16 + 4 * k);
     return true;
+}
+
+// Diagnostics: the first `count` joints of a character's animated pose (the same array the
+// spine read uses: 48-byte joints, rotation quat at +16, translation at +32). out[j*8+0..3] =
+// quat, out[j*8+4..6] = translation. False when the object or array is missing / all zero.
+bool NetGetObjectJoints(uint64_t objSid, int count, float* out)
+{
+    for (int i = 0; i < count * 8; ++i) out[i] = 0.0f;
+    const uint64_t obj = objSid ? DcManager::LookupObject(objSid) : 0;
+    if (!obj) return false;
+    const uintptr_t ad = Rd<uintptr_t>((uintptr_t)obj + 0x1C0);
+    const uintptr_t arr = San(ad) ? Rd<uintptr_t>(ad + 0xE0) : 0;
+    if (!San(arr)) return false;
+    bool any = false;
+    for (int j = 0; j < count; ++j)
+        for (int k = 0; k < 7; ++k) {
+            const float v = Rd<float>(arr + 48ull * j + 16 + 4 * k);
+            out[j * 8 + k] = v;
+            if (v != 0.0f) any = true;
+        }
+    return any;
 }
 
 namespace animcodec {

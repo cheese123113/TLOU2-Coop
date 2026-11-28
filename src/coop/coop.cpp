@@ -674,6 +674,36 @@ namespace coop {
         int   g_spawnFails = 0;
         float g_clock = 0.0f;
         bool  g_hooksOn = false;
+
+        // A freshly spawned partner copy (co-op partner or the F10 test copy) flickers for its first
+        // ~12 s -- its pelvis is bent for single frames after the animation is done, then it settles
+        // by itself (its placement and finished animation are steady; cause not pinned down). The
+        // copy stays invisible until that is over: the partner just appears a few seconds later.
+        constexpr float kCopyHideSeconds = 15.0f;
+        struct HiddenCopy { StringId64 npc; float until; };
+        std::vector<HiddenCopy> g_hiddenCopies;
+
+        void HideNewCopy(StringId64 npc)
+        {
+            ENTITY::SET_VISIBLE(npc, false);
+            g_hiddenCopies.push_back({ npc, g_clock + kCopyHideSeconds });
+            TO1_LOG("[coop] new copy %016llX hidden for %.0f s while it settles\n", static_cast<unsigned long long>(npc), kCopyHideSeconds);
+        }
+
+        void TickHiddenCopies()
+        {
+            for (size_t i = 0; i < g_hiddenCopies.size();) {
+                const HiddenCopy& h = g_hiddenCopies[i];
+                if (!ENTITY::DOES_EXIST(h.npc)) { g_hiddenCopies.erase(g_hiddenCopies.begin() + i); continue; }
+                if (g_clock >= h.until) {
+                    ENTITY::SET_VISIBLE(h.npc, true);
+                    TO1_LOG("[coop] copy %016llX shown\n", static_cast<unsigned long long>(h.npc));
+                    g_hiddenCopies.erase(g_hiddenCopies.begin() + i);
+                    continue;
+                }
+                ++i;
+            }
+        }
         int   g_guestOwnDifficulty = -1;               // our difficulty before matching the host's
         float g_nextBeacon = 0.0f;
         void Flash(const char* msg);
@@ -1121,10 +1151,17 @@ namespace coop {
         // look path the partner puppet uses -- lets one person check M1 spawning without a
         // second PC. F10 again removes it.
         StringId64 g_testPuppet = 0;
+        Transform  g_testPuppetHome{};   // where the F10 copy is held
+        float      g_testPuppetSpawnClock = 0.0f;
+        // jump detector state (see TrackCopyJumps)
+        bool  g_jtHave = false; float g_jtCopy[6 * 8] = {}, g_jtMe[6 * 8] = {};
+        int   g_jtFrames = 0, g_jtRead = 0, g_jtLogged = 0;
+        float g_jtMaxCopy = 0.0f, g_jtMaxMe = 0.0f;
 
         void ToggleTestPuppet()
         {
             if (g_testPuppet) {
+                net::hooks::SetGuardedTestPuppet(0);
                 if (ENTITY::DOES_EXIST(g_testPuppet)) ENTITY::KILL_ENTITY(g_testPuppet);
                 TO1_LOG("[coop] F10: test puppet removed\n"); Flash("F10: test puppet removed");
                 g_testPuppet = 0;
@@ -1136,13 +1173,26 @@ namespace coop {
             const StringId64 npc = SpawnPartnerNpc(pos, t.Rotation, net::session::LocalLook());
             if (!npc) { TO1_LOG("[coop] F10: test puppet spawn FAILED\n"); Flash("F10: test spawn failed - no usable spawner found (see tlou2-coop.log)"); return; }
 
-            DC::Call<"npc-set-script-mode">(npc, 0x2, 0x1);   // same inert setup as NetPlayer::Spawn
-            DC::Call<"npc-set-ignore">(npc, 1ull);
-            DC::Call<"set-object-invisible-to-ai">(npc, 1ull);
+            // The same inert setup as a real partner copy (NetPlayer::Spawn) ...
+            DC::Call<"npc-set-script-mode">(npc, 0x2, 0x1);
+            DC::Call<"npc-set-ragdoll-allowed">(npc, 1ull, 0ull);
+            DC::Call<"npc-enable-hit-reactions">(npc, 0ull);
+            DC::Call<"npc-enable-stun">(npc, 0ull);
+            DC::Call<"npc-enable-dodges">(npc, 0ull);
             DC::Call<"npc-set-blind">(npc, 1ull);
             DC::Call<"npc-set-deaf">(npc, 1ull);
+            DC::Call<"npc-set-allow-adjust-to-other-chars">(npc, 0ull);   // no pushing away from us
+            DC::Call<"npc-set-ignore">(npc, 1ull);                        // (test only: enemies leave it alone)
+            DC::Call<"set-object-invisible-to-ai">(npc, 1ull);
+            // ... and the same body guards (root locator ours alone, no engine teleports, no leg /
+            // foot-plant IK), which are only installed with a co-op session otherwise.
+            if (!g_hooksOn) { net::hooks::InstallCoopHooks(); g_hooksOn = true; }
+            net::hooks::SetGuardedTestPuppet(static_cast<uintptr_t>(DcManager::LookupObject(npc)));
             NPC::SET_FACTION_ID(npc, Faction::Buddy);
             g_testPuppet = npc;
+            g_testPuppetSpawnClock = g_clock; g_jtHave = false; g_jtLogged = 0; NetResetPostAnimLog();
+            g_testPuppetHome = Transform{};
+            g_testPuppetHome.Position = pos; g_testPuppetHome.Rotation = t.Rotation;
             TO1_LOG("[coop] F10: test puppet spawned %016llX\n", static_cast<unsigned long long>(npc)); Flash("F10: test puppet spawned 3 m ahead (F10 again removes it)");
         }
 
@@ -1382,6 +1432,59 @@ namespace coop {
         int      g_selfMirrorLists = 0;
         float    g_selfMirrorNextLog = 0.0f;
 
+        // Jump detector (copy jumps). The script joint locators read back 0,0,0 for these copies, so
+        // this reads the animated pose itself: the first 6 joints (root, spine) of the copy and of
+        // us. A frame where the copy's pose changes far more than ours did is a jump; logged with
+        // what the replayed list did that frame.
+        int   g_jumpCount = 0;
+        float g_jumpMax = 0.0f;
+        uint16_t g_lastBits = 0;
+
+        // Biggest per-joint change between two poses: rotation angle (rad) * 0.5 m + translation (m).
+        float PoseDelta(const float* a, const float* b, int& worst)
+        {
+            float best = 0.0f; worst = -1;
+            for (int j = 0; j < 6; ++j) {
+                const float* x = a + j * 8; const float* y = b + j * 8;
+                float dot = std::fabs(x[0] * y[0] + x[1] * y[1] + x[2] * y[2] + x[3] * y[3]);
+                if (dot > 1.0f) dot = 1.0f;
+                const float ang = 2.0f * std::acos(dot);
+                const float tx = x[4] - y[4], ty = x[5] - y[5], tz = x[6] - y[6];
+                const float sc = ang * 0.5f + std::sqrt(tx * tx + ty * ty + tz * tz);
+                if (sc > best) { best = sc; worst = j; }
+            }
+            return best;
+        }
+
+        void TrackCopyJumps(uint16_t bits)
+        {
+            float c[6 * 8], m[6 * 8];
+            ++g_jtFrames;
+            const bool hc = NetGetObjectJoints(g_testPuppet, 6, c);
+            const bool hm = NetGetObjectJoints(SID("player"), 6, m);
+            if (hc) ++g_jtRead;
+            if (hc && hm && g_jtHave) {
+                int wc = -1, wm = -1;
+                const float dc = PoseDelta(c, g_jtCopy, wc), dm = PoseDelta(m, g_jtMe, wm);
+                if (dc > g_jtMaxCopy) g_jtMaxCopy = dc;
+                if (dm > g_jtMaxMe) g_jtMaxMe = dm;
+                if (dc > 0.10f && dc > dm * 3.0f + 0.05f) {
+                    ++g_jumpCount;
+                    if (dc > g_jumpMax) g_jumpMax = dc;
+                    if (g_jtLogged < 60) {
+                        ++g_jtLogged;
+                        TO1_LOG("[jump] t+%.2f s: copy joint %d changed %.2f in one frame (ours %.2f) | list %u bits (prev %u)%s\n",
+                            g_clock - g_testPuppetSpawnClock, wc, dc, dm, bits, g_lastBits,
+                            (bits && g_lastBits && (bits * 4 > g_lastBits * 5 || bits * 5 < g_lastBits * 4)) ? " LIST CHANGED SHAPE" : "");
+                    }
+                }
+            }
+            g_jtHave = hc && hm;
+            if (hc) memcpy(g_jtCopy, c, sizeof c);
+            if (hm) memcpy(g_jtMe, m, sizeof m);
+            if (bits) g_lastBits = bits;
+        }
+
         void TickSelfMirror()
         {
             const bool want = g_testPuppet && ENTITY::DOES_EXIST(g_testPuppet) && !net::session::IsRunning() && !g_mirrorSrc;
@@ -1409,14 +1512,64 @@ namespace coop {
                 NetSetRemoteAnimCmds(kMirrorSlot, buf, bits, skelId, epoch, NetAnimClockMs());
                 ++g_selfMirrorLists;
             }
+            // Held at its spawn spot every frame (a real partner copy gets its locator every frame
+            // too). Not beside the player any more: a copy swung round with our facing looked like
+            // a jump itself. With the partner body guards on, any jump left is the animation.
+            LOCATOR::SET_OBJECT_LOCATOR(g_testPuppet, MEMORY::ALLOC_BOUND_FRAME(g_testPuppetHome.Position, g_testPuppetHome.Rotation));
+            if (const uintptr_t pp = static_cast<uintptr_t>(DcManager::LookupObject(g_testPuppet)))
+                net::hooks::SetGuardedTestPuppet(pp);
             NetApplyRemoteAnim(kMirrorSlot, g_testPuppet, spine);
             NetSetSlotStreamAlive(kMirrorSlot, true);
+            TrackCopyJumps(bits);
             if (g_clock >= g_selfMirrorNextLog) {
                 g_selfMirrorNextLog = g_clock + 3.0f;
                 long ok = 0, fail = 0, torn = 0, hold = 0, native = 0;
                 NetTakeReplayStats(kMirrorSlot, &ok, &fail, &torn, &hold, &native);
-                TO1_LOG("[selfmirror] lists %d (last %u bits, skel %08X) | 3 s: replayed %ld, failed %ld, torn %ld, held %ld, native %ld | smoothing %s\n",
-                    g_selfMirrorLists, bits, skelId, ok, fail, torn, hold, native, g_animInterp ? "on" : "off");
+                TO1_LOG("[selfmirror] lists %d (last %u bits, skel %08X) | 3 s: replayed %ld, failed %ld, torn %ld, held %ld, native %ld | overlay remap %s, smoothing %s, spine overlay %s\n",
+                    g_selfMirrorLists, bits, skelId, ok, fail, torn, hold, native, g_txOverlayRemap ? "ON" : "off", g_animInterp ? "ON" : "off",
+                    g_animSpineOverlay ? "ON" : "off");
+                long cOk = 0, cMiss = 0, fEmpty = 0, caps = 0, capJumps = 0, capEmpty = 0;
+                uint64_t ids[8] = {};
+                NetTakeClipStats(kMirrorSlot, &cOk, &cMiss, &fEmpty, ids);
+                NetTakeCaptureStats(&caps, &capJumps, &capEmpty);
+                const long foundOther = fEmpty >> 20; fEmpty &= 0xFFFFF;
+                TO1_LOG("[selfmirror]   clips found %ld (of which in other layers %ld), MISSING %ld, empty feathers %ld | player captures %ld (length jumps %ld, empty %ld)\n",
+                    cOk, foundOther, cMiss, fEmpty, caps, capJumps, capEmpty);
+                TO1_LOG("[selfmirror]   detected copy jumps %d (biggest %.2f) | pose read %d of %d frames, biggest per-frame change copy %.3f / you %.3f\n",
+                    g_jumpCount, g_jumpMax, g_jtRead, g_jtFrames, g_jtMaxCopy, g_jtMaxMe);
+                TO1_LOG("[selfmirror]   copy joint0 q (%.2f %.2f %.2f %.2f) t (%.2f %.2f %.2f) | joint1 q (%.2f %.2f %.2f %.2f) t (%.2f %.2f %.2f)\n",
+                    g_jtCopy[0], g_jtCopy[1], g_jtCopy[2], g_jtCopy[3], g_jtCopy[4], g_jtCopy[5], g_jtCopy[6],
+                    g_jtCopy[8], g_jtCopy[9], g_jtCopy[10], g_jtCopy[11], g_jtCopy[12], g_jtCopy[13], g_jtCopy[14]);
+                g_jumpCount = 0; g_jumpMax = 0.0f; g_jtRead = g_jtFrames = 0; g_jtMaxCopy = g_jtMaxMe = 0.0f;
+                long paF = 0, paBigPost = 0, paBigPre = 0; float paMaxPost = 0.0f, paMaxPre = 0.0f;
+                NetTakePostAnimStats(kMirrorSlot, &paF, &paBigPost, &paMaxPost, &paBigPre, &paMaxPre);
+                TO1_LOG("[selfmirror]   pelvis: %ld post-anim frames | post-anim turned it >8 deg %ld times (max %.1f) | animation jumped >8 deg %ld times (max %.1f)\n",
+                    paF, paBigPost, paMaxPost, paBigPre, paMaxPre);
+                long pj = 0, psp = 0, pmj = -1; float pmd = 0.0f;
+                NetTakePoseStats(kMirrorSlot, &pj, &psp, &pmd, &pmj);
+                TO1_LOG("[selfmirror]   drawn pose: %ld joints | one-frame spikes %ld | biggest per-frame joint turn %.1f deg (joint %ld)\n",
+                    pj, psp, pmd, pmj);
+                long rj = 0; float rmv = 0.0f, rtn = 0.0f;
+                NetTakeRootStats(kMirrorSlot, &rj, &rmv, &rtn);
+                TO1_LOG("[selfmirror]   body placement at post-anim: %ld jumps | biggest move %.3f m, turn %.1f deg per frame\n", rj, rmv, rtn);
+                long rIn = 0, rDec = 0, rRig = 0, rInv = 0;
+                NetTakeRejectStats(kMirrorSlot, &rIn, &rDec, &rRig, &rInv);
+                TO1_LOG("[selfmirror]   lists in %ld, DROPPED: undecodable %ld, rig %ld, invalid %ld\n", rIn, rDec, rRig, rInv);
+                g_jumpCount = 0; g_jumpMax = 0.0f;
+                static bool s_layersLogged = false;
+                if (!s_layersLogged) {
+                    s_layersLogged = true;
+                    NetDiagPlayerLayers([](const char* l) { TO1_LOG("[selfmirror]   %s\n", l); });
+                }
+                uint64_t lastId = 0;
+                for (uint64_t id : ids)
+                    if (id && id != lastId) {
+                        lastId = id;
+                        const char* n = SidName(id);
+                        const uint64_t layer = NetDiagFindClipLayer(id);
+                        TO1_LOG("[selfmirror]   missing clip %016llX \"%s\" -> other layer %016llX\n",
+                            static_cast<unsigned long long>(id), n ? n : "?", static_cast<unsigned long long>(layer));
+                    }
             }
         }
 
@@ -1454,7 +1607,7 @@ namespace coop {
         {
             static float playerSince = -1.0f;
             static bool probed = false;
-            if (!ENTITY::DOES_EXIST(SID("player"))) { playerSince = -1.0f; probed = false; g_testPuppet = 0; return; }
+            if (!ENTITY::DOES_EXIST(SID("player"))) { playerSince = -1.0f; probed = false; g_testPuppet = 0; net::hooks::SetGuardedTestPuppet(0); return; }
             if (playerSince < 0.0f) playerSince = g_clock;
             // The full spawner dump (a short hitch, ~400 log lines) only while a co-op session
             // runs; playing alone it is F9 only.
@@ -1617,6 +1770,8 @@ namespace coop {
         void DrawNameTagFor(StringId64 npc, const char* name, const Vector3& camPos, float fx, float fy, float fz)
         {
             if (!npc || !ENTITY::DOES_EXIST(npc)) return;
+            for (const HiddenCopy& h : g_hiddenCopies)      // no tag while the copy is still hidden
+                if (h.npc == npc) return;
             Vector3 head = LOCATOR::GET_TRANSFORM(npc).Position;
             head.y += 2.1f;
             const float dx = head.x - camPos.x, dy = head.y - camPos.y, dz = head.z - camPos.z;
@@ -1739,10 +1894,10 @@ namespace coop {
                 }
             }
             else if (f11) {
-                // F11 (testing): the partner-copy pose smoothing (Twelve Weeks' interpolator) on / off
-                g_animInterp = g_animInterp ? 0 : 1;
-                TO1_LOG("[coop] F11: animation smoothing %s\n", g_animInterp ? "ON" : "OFF");
-                Flash(g_animInterp ? "F11: animation smoothing ON" : "F11: animation smoothing OFF");
+                // F11 (testing): the post-anim aim-spine overlay onto partner copies on / off.
+                g_animSpineOverlay = g_animSpineOverlay ? 0 : 1;
+                TO1_LOG("[coop] F11: aim-spine overlay %s\n", g_animSpineOverlay ? "ON" : "OFF");
+                Flash(g_animSpineOverlay ? "F11: spine overlay ON" : "F11: spine overlay OFF");
             }
             if (Pressed(VK_F10)) {
                 if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {
@@ -1760,6 +1915,7 @@ namespace coop {
         TickAiIgnore();
         TickMirror();
         TickSelfMirror();
+        TickHiddenCopies();
         TickCloseMenuAfterLoad();
         TickBootTask();
         TickMoveSweep();
@@ -2001,7 +2157,7 @@ namespace coop {
                 s.name.c_str(), s.art.c_str(), look ? look : "", f0, f1, static_cast<unsigned long long>(npc),
                 npc ? (withLook ? " (with look)" : " (spawner's own look)") : "",
                 reused ? " WARNING: reused the level's own NPC" : (npc ? " (new copy)" : ""));
-            if (npc) return npc;
+            if (npc) { HideNewCopy(npc); return npc; }
         }
         TO1_LOG("[coop] partner spawn: all %d tries failed (at %.1f %.1f %.1f)\n", tried, pos.x, pos.y, pos.z);
         return 0;

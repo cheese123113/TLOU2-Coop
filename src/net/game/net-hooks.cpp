@@ -595,6 +595,15 @@ namespace net::hooks {
         return (p && !p->dead && !p->EngineOwned()) ? p : nullptr;
     }
 
+    // The F10 test copy (alone, no NetPlayer) gets the same body guards as a real partner
+    // copy, so it shows exactly what the partner sees.
+    static std::atomic<uintptr_t> g_guardedTestPuppet{ 0 };
+    void SetGuardedTestPuppet(uintptr_t npc) { g_guardedTestPuppet.store(npc, std::memory_order_relaxed); }
+    static bool Guarded(uintptr_t npc)
+    {
+        return npc && (LivePuppet(npc) || npc == g_guardedTestPuppet.load(std::memory_order_relaxed));
+    }
+
     enum GuardId {
         kGuardRoot, kGuardTeleport, kGuardLegIk, kGuardFootPlant,
         kGuardPathTap, kGuardHandle, kGuardComposite, kGuardCount
@@ -612,7 +621,7 @@ namespace net::hooks {
     static void __fastcall hk_UpdateRootLocator(uintptr_t npc)
     {
         // (co-op enemy followers are NOT pinned: they walk with npc-move-to and their own locomotion)
-        if (LivePuppet(npc)) {
+        if (Guarded(npc)) {
             memcpy(reinterpret_cast<void*>(npc + 0x1E20),
                 reinterpret_cast<const void*>(npc + 0x130), 32);
             if (GuardHit(kGuardRoot))
@@ -629,9 +638,9 @@ namespace net::hooks {
         uint32_t a3, char a4, uint8_t a5)
     {
         if (!t_puppetTeleportAllowed) {
-            if (const NetPlayer* p = LivePuppet(npc)) {
+            if (Guarded(npc)) {
                 if (GuardHit(kGuardTeleport, 60))
-                    TO1_LOG("[GUARD] blocked an engine teleport of slot %d\n", p->netSlot);
+                    TO1_LOG("[GUARD] blocked an engine teleport of a partner copy\n");
                 return;
             }
         }
@@ -655,7 +664,7 @@ namespace net::hooks {
             }
         }
 
-        if (LivePuppet(npc)) {
+        if (Guarded(npc)) {
             if (outBlendTime) *outBlendTime = 0.2f;   // the engine's default, 0x1406A31C0
             if (GuardHit(kGuardLegIk))
                 TO1_LOG("[GUARD] puppet leg-IK mode forced to 0\n");
@@ -667,7 +676,7 @@ namespace net::hooks {
 
     static uintptr_t __fastcall hk_NpcFootPlantParams(uintptr_t out, uintptr_t npc)
     {
-        if (out && LivePuppet(npc)) {
+        if (out && Guarded(npc)) {
             *reinterpret_cast<uint32_t*>(out + 0) = 0x00000000u;   // weight 0.0f
             *reinterpret_cast<uint32_t*>(out + 4) = 0x3E4CCCCDu;   // blend  0.2f
             *reinterpret_cast<uint32_t*>(out + 8) = 0x00000000u;
