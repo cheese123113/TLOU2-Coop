@@ -1719,7 +1719,10 @@ namespace coop {
                 }
                 else ProbeAroundPlayer();
             }
-            if (Pressed(VK_F11) && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            // Pressed() consumes the key edge: read F11 once, then branch on Shift (calling it twice
+            // made the plain-F11 branch never fire).
+            const bool f11 = Pressed(VK_F11);
+            if (f11 && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
                 // Shift+F11 (No Return test): from the hideout, load the last encounter played
                 // this session through task-play-debug! -- what a joining partner's game would
                 // do to follow the host into an encounter.
@@ -1735,7 +1738,7 @@ namespace coop {
                     DEBUG::PLAY_TASK(g_lastEncounter.node, g_lastEncounter.task, 0);
                 }
             }
-            else if (Pressed(VK_F11)) {
+            else if (f11) {
                 // F11 (testing): the partner-copy pose smoothing (Twelve Weeks' interpolator) on / off
                 g_animInterp = g_animInterp ? 0 : 1;
                 TO1_LOG("[coop] F11: animation smoothing %s\n", g_animInterp ? "ON" : "OFF");
