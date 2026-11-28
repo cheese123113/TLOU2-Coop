@@ -93,6 +93,7 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 | M3 | Shared progress: doors, pickups, chapter changes, cutscenes and story moments | in progress |
 | M4 | Polish: downed / revive, in-game join menu, thrown items, enemy grabs, infected / dog specials, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
 | M5 | **No Return** co-op: play roguelike runs together (same encounters, shared waves, run rewards) | planned |
+| Maybe | Theater versus mode: the Abby vs Ellie fight played by the two players against each other (host as Abby, partner as Ellie, the AI Ellie removed, player-vs-player damage on) | idea |
 
 Test keys still in the builds (will be removed): **F10** spawns a test copy of yourself
 (Shift+F10: save-block test), **Shift+F6** an animation mirror test (the 2nd nearest enemy copies the nearest one's animation), **F2** makes enemies ignore you (blind and deaf; F2 again undoes it). `boot_task=<node>/<task>` in tlou2-coop.ini loads that story part straight from the main menu, with saving off, **F9** writes a spawner dump to the log (Shift+F9: chapter reload
