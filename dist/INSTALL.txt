@@ -1,5 +1,6 @@
 TLOU2 Campaign Co-op - test build (M3.23)
 Fan project, built on the Twelve Weeks client (GPL-3.0). Needs The Last of Us Part II Remastered on Steam.
+Free software under the GNU GPL v3 (see LICENSE.txt). Source code: https://github.com/cheese123113/TLOU2-Coop
 
 INSTALL
 1. Close the game.
