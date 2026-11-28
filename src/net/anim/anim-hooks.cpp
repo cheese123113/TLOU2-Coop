@@ -27,6 +27,17 @@ bool g_animSyncEnabled = true;
 
 static SafetyHookInline g_hkCreateAnimCmds;
 
+// Diagnostics (copy flicker): per replay slot, how its frames went since the last read.
+static volatile long g_rsOk[kMaxNetPlayers], g_rsFail[kMaxNetPlayers], g_rsTorn[kMaxNetPlayers],
+                     g_rsHold[kMaxNetPlayers], g_rsNative[kMaxNetPlayers];
+void NetTakeReplayStats(int slot, long* ok, long* fail, long* torn, long* hold, long* native)
+{
+    if (slot < 0 || slot >= kMaxNetPlayers) return;
+    *ok = _InterlockedExchange(&g_rsOk[slot], 0);     *fail = _InterlockedExchange(&g_rsFail[slot], 0);
+    *torn = _InterlockedExchange(&g_rsTorn[slot], 0); *hold = _InterlockedExchange(&g_rsHold[slot], 0);
+    *native = _InterlockedExchange(&g_rsNative[slot], 0);
+}
+
 // Frame clock for the anim thread's staleness ladder, published once per frame
 // by NetAnimTickEarly below. A plain monotonic MILLISECOND counter, NOT
 // GetTickCount64 called from the anim job -- the anim path must stay
@@ -138,6 +149,7 @@ static uintptr_t __fastcall hk_CreateAnimCmds(uintptr_t a1, uintptr_t a2, uintpt
             _ReadWriteBarrier();                                   // finish the copy before re-reading gen
             if (rep.rxGen == gen0) {                               // no writer lapped us -> copy is untorn
                 uintptr_t hdr = ReplayOntoNpc(a1, a2, a3, rep.rxScratch, (int)len, rxSlot);
+                _InterlockedIncrement(hdr ? &g_rsOk[rxSlot] : &g_rsFail[rxSlot]);
                 if (!hdr && rep.ownRig) {
                     static volatile long s_ownReplayFails = 0;
                     if (_InterlockedIncrement(&s_ownReplayFails) <= 6)
@@ -162,6 +174,7 @@ static uintptr_t __fastcall hk_CreateAnimCmds(uintptr_t a1, uintptr_t a2, uintpt
                 }
             }
             // else: writer lapped mid-copy -> the copy may be torn -> fall through to HOLD LAST-GOOD.
+            else _InterlockedIncrement(&g_rsTorn[rxSlot]);
         }
         // HOLD LAST-GOOD (ND's underrun rule): re-emit the last cleanly-replayed list rather than a
         // bind pose. Holding the previous pose for one frame is invisible; the bind-pose snap was the
@@ -187,12 +200,14 @@ static uintptr_t __fastcall hk_CreateAnimCmds(uintptr_t a1, uintptr_t a2, uintpt
                 TO1_LOG("[anim] slot%d RELEASED to native anims (no accepted list for %ldms)\n",
                         rxSlot, ageMs);
             }
+            _InterlockedIncrement(&g_rsNative[rxSlot]);
             // Run the ENGINE's own CreateAnimCmds. NOT `return 0` -- the caller dereferences the
             // returned header-count pointer. A puppet is never the local player, so the sender
             // capture at the tail of this function would be a no-op for it anyway.
             return g_hkCreateAnimCmds.call<uintptr_t>(a1, a2, a3);
         }
         if (rep.rxLastLen > 0) {
+            _InterlockedIncrement(&g_rsHold[rxSlot]);
             uintptr_t hdr = ReplayOntoNpc(a1, a2, a3, rep.rxLast, (int)rep.rxLastLen, rxSlot);
             if (hdr) return hdr;
         }

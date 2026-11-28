@@ -1413,7 +1413,10 @@ namespace coop {
             NetSetSlotStreamAlive(kMirrorSlot, true);
             if (g_clock >= g_selfMirrorNextLog) {
                 g_selfMirrorNextLog = g_clock + 3.0f;
-                TO1_LOG("[selfmirror] lists %d (last %u bits, skel %08X)\n", g_selfMirrorLists, bits, skelId);
+                long ok = 0, fail = 0, torn = 0, hold = 0, native = 0;
+                NetTakeReplayStats(kMirrorSlot, &ok, &fail, &torn, &hold, &native);
+                TO1_LOG("[selfmirror] lists %d (last %u bits, skel %08X) | 3 s: replayed %ld, failed %ld, torn %ld, held %ld, native %ld | smoothing %s\n",
+                    g_selfMirrorLists, bits, skelId, ok, fail, torn, hold, native, g_animInterp ? "on" : "off");
             }
         }
 
@@ -1733,8 +1736,10 @@ namespace coop {
                 }
             }
             else if (Pressed(VK_F11)) {
-                if (!g_testPuppet || !ENTITY::DOES_EXIST(g_testPuppet)) Flash("F11: press F10 first to spawn the test Ellie");
-                else if (g_sweepIdx < 0) { TO1_LOG("[movetest] sweep start\n"); g_sweepIdx = 0; StartMoveVariant(0); }
+                // F11 (testing): the partner-copy pose smoothing (Twelve Weeks' interpolator) on / off
+                g_animInterp = g_animInterp ? 0 : 1;
+                TO1_LOG("[coop] F11: animation smoothing %s\n", g_animInterp ? "ON" : "OFF");
+                Flash(g_animInterp ? "F11: animation smoothing ON" : "F11: animation smoothing OFF");
             }
             if (Pressed(VK_F10)) {
                 if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {

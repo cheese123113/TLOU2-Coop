@@ -44,7 +44,10 @@ void NetSetCaptureSource(uint64_t objSid);
 // SENDER: capture ONE enemy's AnimCmdList on a second channel, alongside the player's (0 = off).
 // NetGetEnemyAnimCmdsRaw packs its newest list raw (no dictionary: any receiver slot can decode
 // it); NetGetObjectSpine reads any character's spine quats. GAME THREAD.
-uint32_t NetAnimClockMs();   // 1 ms capture clock for sendMs stamps (from game start)
+uint32_t NetAnimClockMs();   // (see below)
+// Diagnostics: one replay slot's frames since the last call -- replayed, replay failed, torn copy
+// (held last good), held last good, released to native anims.
+void NetTakeReplayStats(int slot, long* ok, long* fail, long* torn, long* hold, long* native);   // 1 ms capture clock for sendMs stamps (from game start)
 void     NetSetEnemyCaptureSource(uint64_t objSid);
 uint16_t NetGetEnemyAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId);
 bool     NetGetObjectSpine(uint64_t objSid, float* spine20);
