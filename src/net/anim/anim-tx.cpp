@@ -154,8 +154,40 @@ void NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, 
     *lastUnknownOp = _InterlockedExchange(&g_tsLastOp[chan], -1);
 }
 
+// Diagnostics (grab A-pose): per channel, lists published, how many of them had NO clip at all
+// (only blank / bind-pose producers -- the pose then comes from something we do not ship), and
+// which plugin steps were dropped (by SID, with counts).
+static volatile long g_tlLists[2], g_tlNoClip[2], g_tlEmpties[2];
+static volatile long long g_tlPlugSid[2][8];
+static volatile long g_tlPlugN[2][8];
+void NetTakeTxListStats(int chan, long* lists, long* noClip, long* empties, uint64_t* sids8, long* counts8)
+{
+    if (chan < 0 || chan > 1) return;
+    *lists = _InterlockedExchange(&g_tlLists[chan], 0);
+    *noClip = _InterlockedExchange(&g_tlNoClip[chan], 0);
+    *empties = _InterlockedExchange(&g_tlEmpties[chan], 0);
+    for (int k = 0; k < 8; ++k) {
+        sids8[k] = static_cast<uint64_t>(g_tlPlugSid[chan][k]);
+        counts8[k] = _InterlockedExchange(&g_tlPlugN[chan][k], 0);
+    }
+}
+static void NotePluginDropped(int chan, uint64_t sid)
+{
+    for (int k = 0; k < 8; ++k) {
+        if (static_cast<uint64_t>(g_tlPlugSid[chan][k]) == sid) { _InterlockedIncrement(&g_tlPlugN[chan][k]); return; }
+        if (g_tlPlugSid[chan][k] == 0) {
+            if (_InterlockedCompareExchange64(&g_tlPlugSid[chan][k], static_cast<long long>(sid), 0) == 0) {
+                _InterlockedIncrement(&g_tlPlugN[chan][k]);
+                return;
+            }
+            if (static_cast<uint64_t>(g_tlPlugSid[chan][k]) == sid) { _InterlockedIncrement(&g_tlPlugN[chan][k]); return; }
+        }
+    }
+}
+
 void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxChan* ch) {
     const int tsChan = (ch == &g_txEnemy) ? 1 : 0;
+    uint32_t tlClips = 0, tlEmpties = 0;
     _InterlockedIncrement(&g_tsFrames[tsChan]);
     if (cursorOut <= cursorIn) { TxPublishTo(ch, nullptr, 0); return; }
     uint32_t n = cursorOut - cursorIn;
@@ -188,6 +220,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             break;
 
         case OP_CLIP: {                                        // ptr d2:d3 -> precomputed nameId
+            ++tlClips;
             uintptr_t p = (uintptr_t)(*reinterpret_cast<uint64_t*>(&t[i + 2]));
             // ND resolves the ANIM OVERLAY before reading the identity (0x1409E27E1), so their
             // wire carries the post-overlay anim. Shipping the raw pointer's fields instead is
@@ -282,7 +315,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             // frame on an NPC, but never on the player (the player route emits no
             // command at all), so this is not the reason puppets lacked grip IK -- the
             // receiver synthesises that instead. See SID_WEAPONIKFTHR in anim-internal.hpp.
-            if (!carry) break;
+            if (!carry) { NotePluginDropped(tsChan, sid); break; }
 
             // Size is authoritative from d0's high half and is NOT always 10 (subsystem-ik-node
             // is 16). Refuse anything off-spec rather than desync the stream.
@@ -321,6 +354,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             break;
 
         case OP_BLEND: case OP_FLIP: case OP_MIRROR: case OP_EMPTY: case OP_0F:
+            if (op == OP_EMPTY) ++tlEmpties;
             memcpy(&out[o], &t[i], (size_t)sz * 4); o += sz;   // pointer-free
             break;
 
@@ -334,6 +368,10 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
 
     if (headers != 1 || terms != 1) { TxPublishTo(ch, nullptr, 0); return; }
     if (CmdOp(out[o - 2]) != OP_TERM) { TxPublishTo(ch, nullptr, 0); return; }  // 0x04 must be last
+
+    _InterlockedIncrement(&g_tlLists[tsChan]);
+    if (tlClips == 0) _InterlockedIncrement(&g_tlNoClip[tsChan]);
+    if (tlEmpties) _InterlockedExchangeAdd(&g_tlEmpties[tsChan], static_cast<long>(tlEmpties));
 
     TxPublishTo(ch, out, (long)o);
 }

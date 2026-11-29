@@ -2137,6 +2137,38 @@ namespace coop {
         // partner copy's A-pose during executions shows up whatever its cause.
         const bool focus = net::session::IsRunning() && coop::enemies::MeleeStreamActive();
         s_next = g_clock + (focus ? 0.25f : 1.0f);
+        // SENDER side: lists with no animation clip at all (their pose comes from a step we do not
+        // ship -> blank / A-pose on the partner's copy), and the dropped plugin steps by name.
+        // Logged when such lists appear, during a stream, or when a never-seen step shows up.
+        for (int chan = 0; chan < 2; ++chan) {
+            static uint64_t s_seen[2][16] = {};
+            long lists = 0, noClip = 0, empties = 0;
+            uint64_t sids[8] = {}; long counts[8] = {};
+            NetTakeTxListStats(chan, &lists, &noClip, &empties, sids, counts);
+            bool fresh = false;
+            for (int k = 0; k < 8; ++k) {
+                if (!sids[k] || !counts[k]) continue;
+                bool known = false;
+                for (uint64_t v : s_seen[chan]) if (v == sids[k]) known = true;
+                if (!known) {
+                    fresh = true;
+                    for (uint64_t& v : s_seen[chan]) if (!v) { v = sids[k]; break; }
+                }
+            }
+            if (!(noClip > 0 || fresh || (focus && lists > 0))) continue;
+            ++s_lines;
+            char drops[512] = "";
+            size_t at = 0;
+            for (int k = 0; k < 8 && at < sizeof(drops) - 64; ++k) {
+                if (!sids[k] || !counts[k]) continue;
+                const char* nm = NdGameSdk::Sidbase::g_bSidbaseAvailable ? NdGameSdk::Sidbase::StringIdToStringInternal(static_cast<StringId64>(sids[k])) : nullptr;
+                at += snprintf(drops + at, sizeof(drops) - at, " %s x%ld", (nm && nm[0]) ? nm : "?", counts[k]);
+                if (!(nm && nm[0])) at += snprintf(drops + at, sizeof(drops) - at, "(%016llX)", static_cast<unsigned long long>(sids[k]));
+            }
+            TO1_LOG("[capture] %s lists %ld, WITH NO CLIP %ld, blank producers %ld | steps not sent:%s\n",
+                chan ? "enemy" : "you", lists, noClip, empties, at ? drops : " none");
+        }
+
         // SENDER side: what our own capture could not carry (each one = a bind pose / A-pose in
         // that slot on the partner's copy of us), and frames dropped whole.
         for (int chan = 0; chan < 2; ++chan) {
