@@ -140,7 +140,23 @@ volatile long g_txOverlayRemap = 1;
 // translate it into a portable template: clip ptr -> clip SID, feather ptrs -> 0
 // (the receiver re-derives them). Any unknown opcode -- which may hide a pointer --
 // voids the whole frame.
+// Diagnostics (partner A-pose): per channel (0 player, 1 enemy), commands the capture could not
+// carry and replaced with a bind pose in their slot, and whole frames it dropped.
+static volatile long g_tsFrames[2], g_tsJoint[2], g_tsRaw[2], g_tsUnnamed[2], g_tsDropped[2], g_tsLastOp[2];
+void NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, long* unnamed, long* dropped, long* lastUnknownOp)
+{
+    if (chan < 0 || chan > 1) return;
+    *frames = _InterlockedExchange(&g_tsFrames[chan], 0);
+    *jointPose = _InterlockedExchange(&g_tsJoint[chan], 0);
+    *rawPtr = _InterlockedExchange(&g_tsRaw[chan], 0);
+    *unnamed = _InterlockedExchange(&g_tsUnnamed[chan], 0);
+    *dropped = _InterlockedExchange(&g_tsDropped[chan], 0);
+    *lastUnknownOp = _InterlockedExchange(&g_tsLastOp[chan], -1);
+}
+
 void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxChan* ch) {
+    const int tsChan = (ch == &g_txEnemy) ? 1 : 0;
+    _InterlockedIncrement(&g_tsFrames[tsChan]);
     if (cursorOut <= cursorIn) { TxPublishTo(ch, nullptr, 0); return; }
     uint32_t n = cursorOut - cursorIn;
     uintptr_t buf = Rd<uintptr_t>(a3);
@@ -157,7 +173,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
     uint32_t o = 0;
     uint32_t headers = 0, terms = 0;
 
-#define TX_SKIP() do { TxPublishTo(ch, nullptr, 0); return; } while (0)
+#define TX_SKIP() do { _InterlockedIncrement(&g_tsDropped[tsChan]); TxPublishTo(ch, nullptr, 0); return; } while (0)
 
     for (uint32_t i = 0; i < n; ) {
         uint32_t sz = CmdSize(t[i]);
@@ -197,6 +213,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             }
             else {
                 // unnameable clip -> bind pose IN PLACE, same dest slot (d4).
+                _InterlockedIncrement(&g_tsUnnamed[tsChan]);
                 out[o] = MakeCmd(OP_EMPTY, 2); out[o + 1] = t[i + 4]; o += 2;
             }
             break;
@@ -231,6 +248,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
 
         case OP_JOINTPOSE: {                                   // 3 raw joint-pose ptrs
             // ND's own translation: a bind-pose clip at phase 0 into the same slot.
+            _InterlockedIncrement(&g_tsJoint[tsChan]);
             out[o] = MakeCmd(OP_CLIP, 6);
             out[o + 1] = 0;
             *reinterpret_cast<uint64_t*>(&out[o + 2]) = SID_FALLBACK_CLIP;
@@ -241,6 +259,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
         }
 
         case OP_20: case OP_21: case OP_22:                    // raw ptrs, dest slot at d1
+            _InterlockedIncrement(&g_tsRaw[tsChan]);
             out[o] = MakeCmd(OP_EMPTY, 2); out[o + 1] = t[i + 1]; o += 2;
             break;
 
@@ -306,6 +325,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             break;
 
         default:
+            _InterlockedExchange(&g_tsLastOp[tsChan], static_cast<long>(op));
             TX_SKIP();                                         // unknown -> never guess
         }
         i += sz;

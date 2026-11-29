@@ -59,6 +59,7 @@ bool     NetGetObjectSpine(uint64_t objSid, float* spine20);
 bool     NetGetObjectJoints(uint64_t objSid, int count, float* out);   // diagnostics: first joints, 8 floats each
 void     NetTakePostAnimStats(int slot, long* frames, long* bigPost, float* maxPostDeg, long* bigPre, float* maxPreDeg);
 void     NetResetPostAnimLog();
+void     NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, long* unnamed, long* dropped, long* lastUnknownOp);   // chan 0 player, 1 enemy
 void     NetTakeRootStats(int slot, long* jumps, float* maxMoveM, float* maxTurnDeg);
 void     NetTakePoseStats(int slot, long* joints, long* spikes, float* maxDeg, long* maxJoint);
 // RECEIVER: make a replay slot target an NPC with its OWN rig (the copying enemy's skeleton and

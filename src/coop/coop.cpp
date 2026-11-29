@@ -2083,8 +2083,19 @@ namespace coop {
     {
         static float s_next = 0.0f;
         static int   s_lines = 0;
-        if (!net::session::IsRunning() || g_clock < s_next || s_lines >= 400) return;
+        if (!(net::session::IsRunning() || g_testPuppet) || g_clock < s_next || s_lines >= 400) return;
         s_next = g_clock + 1.0f;
+        // SENDER side: what our own capture could not carry (each one = a bind pose / A-pose in
+        // that slot on the partner's copy of us), and frames dropped whole.
+        for (int chan = 0; chan < 2; ++chan) {
+            long fr = 0, jp = 0, raw = 0, un = 0, dr = 0, op = -1;
+            NetTakeTxSubstStats(chan, &fr, &jp, &raw, &un, &dr, &op);
+            if (jp == 0 && raw == 0 && un == 0 && dr == 0) continue;
+            ++s_lines;
+            TO1_LOG("[capture] %s last 1 s: %ld frames | sent as bind pose: joint-pose %ld, raw-pointer %ld, unnamed clip %ld | frames dropped %ld%s\n",
+                chan ? "enemy" : "you", fr, jp, raw, un, dr, (dr > 0 && op >= 0) ? " (unknown command seen)" : "");
+            if (dr > 0 && op >= 0) TO1_LOG("[capture]   unknown command 0x%02lX\n", op);
+        }
         for (NetPlayer& p : NetPlayers::Remotes()) {
             if (!p.spawned || p.netSlot >= kMaxNetPlayers) continue;
             long ok = 0, fail = 0, torn = 0, hold = 0, native = 0;

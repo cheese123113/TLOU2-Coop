@@ -199,8 +199,11 @@ namespace coop::enemies {
                 if (g_txAnimDeadSince < 0.0f) {
                     g_txAnimDeadSince = g_clock;
                     g_txAnimUntil = (std::max)(g_txAnimUntil, g_txAnimHitAt + kFinisherSec);
-                    TO1_LOG("[enemy-anim] %016llX died from the hit -> streaming its death animation too (finisher), kill report held\n",
-                        static_cast<unsigned long long>(g_txAnimNpc));
+                    const Transform tv = LOCATOR::GET_TRANSFORM(g_txAnimNpc), tp = LOCATOR::GET_TRANSFORM(SID("player"));
+                    const float dx = tv.Position.x - tp.Position.x, dz = tv.Position.z - tp.Position.z;
+                    TO1_LOG("[enemy-anim] %016llX died from the hit -> streaming its death animation too (finisher), kill report held | victim %.2f m from you (at %.2f %.2f %.2f, you at %.2f %.2f %.2f)\n",
+                        static_cast<unsigned long long>(g_txAnimNpc), std::sqrt(dx * dx + dz * dz),
+                        tv.Position.x, tv.Position.y, tv.Position.z, tp.Position.x, tp.Position.y, tp.Position.z);
                 }
                 if (g_clock - g_txAnimLastList > kFinisherIdleStop) { StopTxEnemyAnim("death animation over"); return; }
             }
@@ -234,6 +237,8 @@ namespace coop::enemies {
         float g_rxAnimLast = 0.0f;
         int   g_rxAnimLists = 0;
         bool  g_rxHavePlace = false;
+        uint8_t g_rxSender = 0xFF;
+        float   g_rxNextPosLog = 0.0f;
         float g_rxPos[3] = {}, g_rxRot[4] = {};
 
         void StopRxEnemyAnim(const char* why)
@@ -252,6 +257,20 @@ namespace coop::enemies {
             if (!ENTITY::DOES_EXIST(g_rxAnimNpc)) { StopRxEnemyAnim("gone"); return; }
             if (IsDead(g_rxAnimNpc)) { StopRxEnemyAnim("dead"); return; }
             if (g_clock - g_rxAnimLast > kRxTimeout) { StopRxEnemyAnim("stream ended"); return; }
+            // Diagnostics (finisher sync): the partner's copy vs the enemy here, twice a second.
+            if (g_rxHavePlace && g_clock >= g_rxNextPosLog) {
+                g_rxNextPosLog = g_clock + 0.5f;
+                StringId64 mate = 0;
+                for (NetPlayer& p : NetPlayers::Remotes()) if (p.netSlot == g_rxSender && p.npcSid) mate = p.npcSid;
+                const Transform te = LOCATOR::GET_TRANSFORM(g_rxAnimNpc);
+                const float ex = te.Position.x - g_rxPos[0], ez = te.Position.z - g_rxPos[2];
+                if (mate && ENTITY::DOES_EXIST(mate)) {
+                    const Transform tm = LOCATOR::GET_TRANSFORM(mate);
+                    const float dx = g_rxPos[0] - tm.Position.x, dz = g_rxPos[2] - tm.Position.z;
+                    TO1_LOG("[enemy-anim]   sync: enemy held %.2f m from the partner's copy (copy at %.2f %.2f %.2f) | enemy %.2f m off the sender's spot\n",
+                        std::sqrt(dx * dx + dz * dz), tm.Position.x, tm.Position.y, tm.Position.z, std::sqrt(ex * ex + ez * ez));
+                }
+            }
             // placed where the sender's enemy is (a finisher pulls the victim next to the attacker)
             if (g_rxHavePlace)
                 LOCATOR::SET_OBJECT_LOCATOR(g_rxAnimNpc, MEMORY::ALLOC_BOUND_FRAME(
@@ -669,7 +688,6 @@ namespace coop::enemies {
 
     void OnEnemyAnim(uint8_t senderSlot, const uint8_t* data, size_t size)
     {
-        (void)senderSlot;
         if (size < kCoopEnemyAnimHeader) return;
         static CoopEnemyAnimPayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
@@ -682,6 +700,8 @@ namespace coop::enemies {
             g_rxAnimNpc = pkt.npc;
             g_rxAnimLists = 0;
             g_rxHavePlace = false;
+            g_rxSender = senderSlot;
+            g_rxNextPosLog = 0.0f;
             TO1_LOG("[enemy-anim] partner's melee reaction on %016llX -> replaying it here\n", static_cast<unsigned long long>(pkt.npc));
         }
         g_rxAnimLast = g_clock;
