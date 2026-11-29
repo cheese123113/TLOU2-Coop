@@ -208,6 +208,28 @@ namespace coop::update {
         std::thread(DownloadThread).detach();
     }
 
+    // Relaunch through Steam once this process is gone (Steam will not start a second copy while
+    // this one runs), then end this process. The waiter is PowerShell's Wait-Process.
+    bool RestartGame()
+    {
+        constexpr unsigned kAppId = 2531310;           // The Last of Us Part II Remastered on Steam
+        wchar_t cmd[512];
+        swprintf_s(cmd, L"powershell.exe -NoProfile -NonInteractive -Command \"Wait-Process -Id %lu -Timeout 120 -ErrorAction SilentlyContinue; Start-Process 'steam://rungameid/%u'\"",
+            GetCurrentProcessId(), kAppId);
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        PROCESS_INFORMATION pi{};
+        BOOL ok = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW | CREATE_BREAKAWAY_FROM_JOB,
+            nullptr, nullptr, &si, &pi);
+        if (!ok) ok = CreateProcessW(nullptr, cmd, nullptr, nullptr, FALSE, CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+        if (!ok) { TO1_LOG("[update] could not start the restart waiter (error %lu)\n", GetLastError()); return false; }
+        CloseHandle(pi.hThread);
+        CloseHandle(pi.hProcess);
+        TO1_LOG("[update] restarting the game through Steam\n");
+        TerminateProcess(GetCurrentProcess(), 0);
+        return true;
+    }
+
     State       GetState() { return g_state.load(std::memory_order_acquire); }
     const char* LatestName() { return g_latest; }
     const char* LastError() { return g_error; }

@@ -1838,7 +1838,7 @@ namespace coop {
             switch (coop::update::GetState()) {
             case coop::update::State::Available:   snprintf(upd, sizeof(upd), "   UPDATE %s available - press F4", coop::update::LatestName()); break;
             case coop::update::State::Downloading: snprintf(upd, sizeof(upd), "   downloading %s...", coop::update::LatestName()); break;
-            case coop::update::State::Done:        snprintf(upd, sizeof(upd), "   updated to %s - restart the game", coop::update::LatestName()); break;
+            case coop::update::State::Done:        snprintf(upd, sizeof(upd), "   updated to %s - restarting the game...", coop::update::LatestName()); break;
             case coop::update::State::Failed:
                 if (std::strncmp(coop::update::LastError(), "update:", 7) == 0) snprintf(upd, sizeof(upd), "   update failed (see log)");
                 break;
@@ -1969,6 +1969,18 @@ namespace coop {
         TickGuestLife();
         TickGodMode();
         TickPartnerAnimDiag();
+        // the update is in place: restart the game 3 s later (time to read the status line)
+        {
+            static float s_doneAt = -1.0f;
+            static bool  s_restartFailed = false;
+            if (coop::update::GetState() == coop::update::State::Done && !s_restartFailed) {
+                if (s_doneAt < 0.0f) s_doneAt = g_clock;
+                else if (g_clock - s_doneAt >= 3.0f && !coop::update::RestartGame()) {
+                    s_restartFailed = true;
+                    Flash("Update installed - restart the game yourself");
+                }
+            }
+        }
         coop::logshare::Tick(g_clock);
 
         // Guest save block: on while joined to someone else's game (or forced for testing).

@@ -22,8 +22,8 @@ your own copy of the game on Steam.
 
 **Updates (M3.29 and later):** when the game starts, the mod asks GitHub whether a newer build
 exists. If there is one, the status line in the top-left corner says `UPDATE ... available - press
-F4`; F4 downloads it and it loads the next time you start the game. Nothing is downloaded unless
-you press F4, and `update_check=0` in `tlou2-coop.ini` turns the check off.
+F4`; F4 downloads it and a few seconds later the game restarts through Steam with the new version
+(from M3.31 on; unsaved progress is lost, like quitting). Nothing is downloaded unless you press F4, and `update_check=0` in `tlou2-coop.ini` turns the check off.
 
 **Logs:** while connected, each game sends its `tlou2-coop.log` to the other player, whose game
 saves it as `tlou2-coop-partner.log` in the game folder, so one PC has both logs of a test.

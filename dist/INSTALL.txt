@@ -50,8 +50,10 @@ WHAT WORKS IN THIS TEST
 
 UPDATES
 From M3.29 on, the mod checks GitHub for a newer build when the game starts. If there is one,
-the status line in the top-left corner says "UPDATE ... available - press F4". F4 downloads it
-and it loads the next time you start the game. Nothing is downloaded unless you press F4.
+the status line in the top-left corner says "UPDATE ... available - press F4". F4 downloads it,
+and a few seconds later the game restarts by itself through Steam with the new version (from
+M3.31 on; progress since your last save is lost, like quitting). Nothing is downloaded unless
+you press F4.
 update_check=0 in tlou2-coop.ini turns the check off.
 
 UNINSTALL
