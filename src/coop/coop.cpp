@@ -2318,22 +2318,31 @@ namespace coop {
                 const uint64_t raw = DC::Call<"wait-raycast-t">(h.ray);
                 const bool pending = raw == static_cast<uint64_t>(-1);
                 if (pending && h.frames < 6) { ++i; continue; }
+                char why[160] = "";
                 if (!pending && std::bit_cast<float>(static_cast<uint32_t>(raw)) >= 0.0f) {
-                    // it hit something: clear only if that is (next to) our character
-                    clear = false;
+                    // It hit something. Cover only if that is well clear of both ends: at least
+                    // 1 m in front of the enemy (its own gun / arm) and at least 1.5 m before us
+                    // (our body, things we are standing next to, uneven ground at our feet).
                     if (const uint64_t loc = DC::Call<"wait-raycast">(h.ray)) {
                         const Vector3* hp = DC::Call<"get-locator-position", const Vector3>(loc);
                         const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
+                        const Transform en = LOCATOR::GET_TRANSFORM(h.attacker);
                         if (hp) {
-                            const float dx = hp->x - me.Position.x, dz = hp->z - me.Position.z;
-                            const float dy = hp->y - (me.Position.y + 1.0f);
-                            clear = std::sqrt(dx * dx + dy * dy + dz * dz) < 0.9f;
+                            auto d3 = [](float ax, float ay, float az, float bx, float by, float bz) {
+                                const float x = ax - bx, y = ay - by, z = az - bz; return std::sqrt(x * x + y * y + z * z); };
+                            const float fromEnemy = d3(hp->x, hp->y, hp->z, en.Position.x, en.Position.y + 1.45f, en.Position.z);
+                            const float toMe = d3(hp->x, hp->y, hp->z, me.Position.x, me.Position.y + 1.2f, me.Position.z);
+                            const float line = d3(en.Position.x, en.Position.y + 1.45f, en.Position.z, me.Position.x, me.Position.y + 1.2f, me.Position.z);
+                            clear = !(fromEnemy > 1.0f && toMe > 1.5f);
+                            const uint64_t obj = DC::Call<"wait-raycast-get-object">(h.ray);
+                            snprintf(why, sizeof(why), " | ray hit %.1f m from the enemy, %.1f m before you (line %.1f m) at %.1f %.1f %.1f, object %llX",
+                                fromEnemy, toMe, line, hp->x, hp->y, hp->z, static_cast<unsigned long long>(obj));
                         }
                     }
                 }
-                if (clear) ApplyHurt(h.amount, h.sender, " (the enemy had a clear shot here)");
-                else TO1_LOG("[coop] hit for %.1f from %016llX in slot %d's game -> IGNORED: behind cover on this screen\n",
-                    h.amount, static_cast<unsigned long long>(h.attacker), h.sender);
+                if (clear) ApplyHurt(h.amount, h.sender, why[0] ? why : " (the enemy had a clear shot here)");
+                else TO1_LOG("[coop] hit for %.1f from %016llX in slot %d's game -> IGNORED: behind cover on this screen%s\n",
+                    h.amount, static_cast<unsigned long long>(h.attacker), h.sender, why);
                 g_pendingHurts.erase(g_pendingHurts.begin() + i);
             }
         }
