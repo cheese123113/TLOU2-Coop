@@ -17,6 +17,7 @@
 #include <cstring>
 #include <unordered_map>
 #include <vector>
+#include <mutex>
 #include <algorithm>
 
 namespace coop::enemies {
@@ -497,6 +498,7 @@ namespace coop::enemies {
         std::atomic<uint32_t> g_shotHead{ 0 };
         uint32_t g_shotTail = 0;
         std::vector<std::pair<uint32_t, StringId64>> g_enemyIds;   // host: process id -> enemy name
+        std::mutex g_enemyIdsLock;           // RefreshEnemyIds / FlushEnemyShots vs EnemyByProcessId (damage hook)
     }
 
     // ---------------------------------------------------------------------- late-join reconcile
@@ -597,6 +599,7 @@ namespace coop::enemies {
         // enemy shots the hook queued since the last tick.
         void RefreshEnemyIds()
         {
+            std::lock_guard<std::mutex> lk(g_enemyIdsLock);
             g_enemyIds.clear();
             for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
                 const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(npc));
@@ -608,6 +611,7 @@ namespace coop::enemies {
 
         void FlushEnemyShots()
         {
+            std::lock_guard<std::mutex> lk(g_enemyIdsLock);
             const uint32_t head = g_shotHead.load(std::memory_order_acquire);
             if (head - g_shotTail > kShotRing) g_shotTail = head - kShotRing;   // overflow: keep the newest
             for (; g_shotTail != head; ++g_shotTail) {
@@ -616,6 +620,14 @@ namespace coop::enemies {
                     if (eid == id) { net::session::SendEvent(NEVT_COOP_ENEMY_FIRE, npc); break; }
             }
         }
+    }
+
+    StringId64 EnemyByProcessId(uint32_t pid)
+    {
+        if (!pid) return 0;
+        std::lock_guard<std::mutex> lk(g_enemyIdsLock);
+        for (const auto& [eid, npc] : g_enemyIds) if (eid == pid) return npc;
+        return 0;
     }
 
     void OnEnemyFire(uint8_t senderSlot, const uint8_t* data, uint8_t size)

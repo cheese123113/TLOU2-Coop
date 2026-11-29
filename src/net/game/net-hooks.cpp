@@ -1346,6 +1346,16 @@ namespace net::hooks {
             // no damage, so no hurt event is sent to the partner
             const bool friendly = attacker && victim && attacker == NetPlayers::LocalPtr() && RemoteByPtr(victim)
                 && !coop::FriendlyFire();
+            // an enemy's bullet on a partner's puppet: remember who fired it, so the hurt event
+            // can name the enemy and the partner's game can check it really had a clear shot
+            if (attacker && victim && !replayed && attacker != NetPlayers::LocalPtr()) {
+                if (NetPlayer* vp = RemoteByPtr(victim)) {
+                    uint32_t pid = 0;
+                    __try { pid = *reinterpret_cast<const uint32_t*>(attacker + 0x94); }
+                    __except (EXCEPTION_EXECUTE_HANDLER) { pid = 0; }
+                    if (pid) coop::NotePuppetShotBy(vp->netSlot, pid);
+                }
+            }
             if ((replayed && !g_allowReplayDamage.load(std::memory_order_relaxed)) || friendly) {
                 __try { *reinterpret_cast<float*>(attackInfo + 64) = 0.0f; }   // AttackInfo damage
                 __except (EXCEPTION_EXECUTE_HANDLER) {}

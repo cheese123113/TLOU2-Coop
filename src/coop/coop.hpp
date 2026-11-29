@@ -52,6 +52,7 @@ namespace coop {
     // killed us" flag -> respawn beside the host on the next frame.
     uintptr_t GuestHealthComponent();
     void NoteGuestDowned();
+    void NotePuppetShotBy(int slot, uint32_t enemyProcessId);   // bullet hook: an enemy's bullet hit this slot's puppet
     void TickGuestLife();              // main thread, from Tick
     void TickGodMode();                // main thread, from Tick
     void TickPartnerAnimDiag();        // main thread, from Tick: partner copy clip / replay problems to the log

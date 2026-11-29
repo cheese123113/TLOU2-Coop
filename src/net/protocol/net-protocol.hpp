@@ -9,7 +9,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 54;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck
+constexpr uint16_t kProtocolVersion = 55;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 4;
@@ -187,9 +187,10 @@ struct CoopSidList {
 // Damage the partner's puppet took on this machine (an enemy shot it, mostly). The puppet itself
 // takes none -- the amount is sent to the player it stands for, who takes it for real.
 struct CoopHurtEvent {
-    float amount;
+    float    amount;
+    NetSid64 attacker;   // the enemy whose bullet hit the puppet (0 = unknown: melee, explosion, ...)
 };
-static_assert(sizeof(CoopHurtEvent) == 4, "CoopHurtEvent layout");
+static_assert(sizeof(CoopHurtEvent) == 12, "CoopHurtEvent layout");
 
 // Where the host is: the story task (task-play-debug! takes graph node + task) and the host's
 // position. Sent every 2 s while a partner is connected; the partner loads the task if it is

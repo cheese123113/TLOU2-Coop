@@ -41,6 +41,8 @@ WHAT WORKS IN THIS TEST
   Finishers (stealth kills, executions): the enemy's death animation is copied too, and it only
   dies on your screen once that animation is over (new in M3.25, untested).
 - Enemies see and attack both players; their hits on your partner's character hurt your partner.
+  A gunshot only counts if the enemy that fired has a clear line to you on YOUR screen, so
+  cover you are behind in your own game protects you (new in M3.36).
 - Friendly fire is off: your bullets do not hurt your partner. The host can turn it on with
   friendlyfire=1 in tlou2-coop.ini (the host's setting counts for both players).
   This covers bullets only so far: arrows, explosions and melee can still hurt your partner.

@@ -27,7 +27,8 @@ namespace coop::enemies {
     // to the partner (CoopEnemyAnim); the partner's copy replays it, whatever weapon or move
     // caused it, then goes back to its own animation.
     void OnEnemyAnim(uint8_t senderSlot, const uint8_t* data, size_t size);
-    bool MeleeStreamActive();                              // a melee reaction / finisher is being sent or replayed right now
+    bool MeleeStreamActive();
+    StringId64 EnemyByProcessId(uint32_t pid);             // host: the enemy with this process id (0 = not known)                              // a melee reaction / finisher is being sent or replayed right now
     void Reset();                                          // session start / end
 
     // Engine-thread safe: is this process one of our followers? (root-locator guard)

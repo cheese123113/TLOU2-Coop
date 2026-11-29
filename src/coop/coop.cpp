@@ -31,6 +31,7 @@
 #include <vector>
 #include <unordered_map>
 #include <atomic>
+#include <bit>
 #include <algorithm>
 #include <cmath>
 #include <intrin.h>   // _ReturnAddress
@@ -1853,6 +1854,8 @@ namespace coop {
         }
     }
 
+    namespace { void TickPendingHurts(); }   // below, with OnHurt
+
     void Tick()
     {
         static bool init = false;
@@ -1968,6 +1971,7 @@ namespace coop {
         TickWhereClient();
         TickGuestLife();
         TickGodMode();
+        TickPendingHurts();
         TickPartnerAnimDiag();
         // the update is in place: restart the game 3 s later (time to read the status line)
         {
@@ -2249,12 +2253,90 @@ namespace coop {
         Flash("You went down - respawned next to your partner");
     }
 
+    namespace {
+        std::atomic<uint32_t> g_puppetShotBy[kMaxNetPlayers];
+        std::atomic<uint64_t> g_puppetShotAt[kMaxNetPlayers];
+    }
+    void NotePuppetShotBy(int slot, uint32_t enemyProcessId)
+    {
+        if (slot < 0 || slot >= kMaxNetPlayers) return;
+        g_puppetShotBy[slot].store(enemyProcessId, std::memory_order_relaxed);
+        g_puppetShotAt[slot].store(GetTickCount64(), std::memory_order_relaxed);
+    }
+
     void OnPuppetDamaged(int ownerSlot, float amount)
     {
         if (ownerSlot < 0 || ownerSlot >= kMaxNetPlayers || !(amount > 0.0f) || amount > 1.0e5f) return;
-        CoopHurtEvent e{ amount };
+        CoopHurtEvent e{ amount, 0 };
+        // a bullet from an enemy hit the puppet just now -> name that enemy
+        if (GetTickCount64() - g_puppetShotAt[ownerSlot].load(std::memory_order_relaxed) < 300)
+            e.attacker = coop::enemies::EnemyByProcessId(g_puppetShotBy[ownerSlot].load(std::memory_order_relaxed));
         net::session::SendEvent(NEVT_COOP_HURT, e, static_cast<uint8_t>(ownerSlot));   // the event ring is thread safe
         TO1_LOG("[coop] partner slot %d hit here for %.1f -> sent to them\n", ownerSlot, amount);
+    }
+
+    namespace {
+        // Through the engine's own damage path (hit reaction, death when it runs out), like a
+        // bullet from the enemy that fired it on the other machine.
+        void ApplyHurt(float amount, int senderSlot, const char* why)
+        {
+            const uintptr_t me = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
+            if (!me) return;
+            const bool ok = net::engine::FireAttack(me, me, SID("pistol-beretta"), 0, amount);
+            if (!ok) {
+                const int h = PLAYER::GET_HEALTH();
+                PLAYER::SET_HEALTH((std::max)(0, h - static_cast<int>(amount + 0.5f)));
+            }
+            TO1_LOG("[coop] hit for %.1f in slot %d's game -> applied %s%s\n", amount, senderSlot, ok ? "as an attack" : "to health", why);
+        }
+
+        // A bullet hit our character in the host's game, where our character trails a little
+        // behind. Before taking it, check that the enemy that fired has a clear line to where we
+        // really are HERE (a ray from its chest to ours, resolved the next frame): behind cover
+        // on our screen means no hit.
+        constexpr uint64_t kLosRayMask = 6919;     // the mask barrel-check's aim ray uses
+        struct PendingHurt { float amount; StringId64 attacker; uint64_t ray; int frames; int sender; };
+        std::vector<PendingHurt> g_pendingHurts;
+
+        uint64_t KickLosRay(StringId64 enemy)
+        {
+            const uint64_t eLoc = DC::Call<"get-object-locator">(enemy);
+            const uint64_t pLoc = DC::Call<"get-object-locator">(SID("player"));
+            const uint64_t up1 = MEMORY::ALLOC_VECTOR({ 0.0f, 1.45f, 0.0f });
+            const uint64_t up2 = MEMORY::ALLOC_VECTOR({ 0.0f, 1.2f, 0.0f });
+            const uint64_t from = (eLoc && up1) ? DC::Call<"offset-locator">(eLoc, up1) : 0;
+            const uint64_t to = (pLoc && up2) ? DC::Call<"offset-locator">(pLoc, up2) : 0;
+            return (from && to) ? DC::Call<"kick-raycast">(from, to, enemy, kLosRayMask) : 0;
+        }
+
+        void TickPendingHurts()
+        {
+            for (size_t i = 0; i < g_pendingHurts.size();) {
+                PendingHurt& h = g_pendingHurts[i];
+                if (++h.frames < 2) { ++i; continue; }               // the ray resolves next frame
+                bool clear = true;
+                const uint64_t raw = DC::Call<"wait-raycast-t">(h.ray);
+                const bool pending = raw == static_cast<uint64_t>(-1);
+                if (pending && h.frames < 6) { ++i; continue; }
+                if (!pending && std::bit_cast<float>(static_cast<uint32_t>(raw)) >= 0.0f) {
+                    // it hit something: clear only if that is (next to) our character
+                    clear = false;
+                    if (const uint64_t loc = DC::Call<"wait-raycast">(h.ray)) {
+                        const Vector3* hp = DC::Call<"get-locator-position", const Vector3>(loc);
+                        const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
+                        if (hp) {
+                            const float dx = hp->x - me.Position.x, dz = hp->z - me.Position.z;
+                            const float dy = hp->y - (me.Position.y + 1.0f);
+                            clear = std::sqrt(dx * dx + dy * dy + dz * dz) < 0.9f;
+                        }
+                    }
+                }
+                if (clear) ApplyHurt(h.amount, h.sender, " (the enemy had a clear shot here)");
+                else TO1_LOG("[coop] hit for %.1f from %016llX in slot %d's game -> IGNORED: behind cover on this screen\n",
+                    h.amount, static_cast<unsigned long long>(h.attacker), h.sender);
+                g_pendingHurts.erase(g_pendingHurts.begin() + i);
+            }
+        }
     }
 
     void OnHurt(uint8_t senderSlot, const uint8_t* data, uint8_t size)
@@ -2263,16 +2345,14 @@ namespace coop {
         CoopHurtEvent e;
         memcpy(&e, data, sizeof(e));
         if (!(e.amount > 0.0f) || e.amount > 1.0e5f) return;
-        const uintptr_t me = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
-        if (!me) return;
-        // Through the engine's own damage path (hit reaction, death when it runs out), like a
-        // bullet from the enemy that fired it on the other machine.
-        const bool ok = net::engine::FireAttack(me, me, SID("pistol-beretta"), 0, e.amount);
-        if (!ok) {
-            const int h = PLAYER::GET_HEALTH();
-            PLAYER::SET_HEALTH((std::max)(0, h - static_cast<int>(e.amount + 0.5f)));
+        const StringId64 enemy = static_cast<StringId64>(e.attacker);
+        if (enemy && ENTITY::DOES_EXIST(enemy) && g_pendingHurts.size() < 32) {
+            if (const uint64_t ray = KickLosRay(enemy)) {
+                g_pendingHurts.push_back({ e.amount, enemy, ray, 0, senderSlot });
+                return;
+            }
         }
-        TO1_LOG("[coop] hit for %.1f in slot %d's game -> applied %s\n", e.amount, senderSlot, ok ? "as an attack" : "to health");
+        ApplyHurt(e.amount, senderSlot, enemy ? " (no line check possible)" : "");
     }
 
     const char* LocalCharacterLook()
