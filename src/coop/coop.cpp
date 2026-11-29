@@ -2148,6 +2148,24 @@ namespace coop {
                 chan ? "enemy" : "you", focus ? "0.25 s" : "1 s", fr, jp, raw, un, dr, (dr > 0 && op >= 0) ? " (unknown command seen)" : "");
             if (dr > 0 && op >= 0) TO1_LOG("[capture]   unknown command 0x%02lX\n", op);
         }
+        // RECEIVER side, the enemy replaying the partner's melee reaction / finisher (slot 3)
+        if (focus) {
+            constexpr int kEnemySlot = kMaxNetPlayers - 1;
+            long ok = 0, fail = 0, torn = 0, hold = 0, native = 0;
+            NetTakeReplayStats(kEnemySlot, &ok, &fail, &torn, &hold, &native);
+            long cOk = 0, cMiss = 0, fEmpty = 0;
+            uint64_t ids[8] = {};
+            NetTakeClipStats(kEnemySlot, &cOk, &cMiss, &fEmpty, ids);
+            if (ok || fail || native || cMiss) {
+                ++s_lines;
+                TO1_LOG("[enemy-anim]   replay last 0.25 s: replayed %ld, refused %ld (own animation instead %ld) | clips found %ld, MISSING %ld\n",
+                    ok, fail, native, cOk, cMiss);
+                if (cMiss > 0)
+                    TO1_LOG("[enemy-anim]   missing clip ids: %016llX %016llX %016llX %016llX\n",
+                        static_cast<unsigned long long>(ids[0]), static_cast<unsigned long long>(ids[1]),
+                        static_cast<unsigned long long>(ids[2]), static_cast<unsigned long long>(ids[3]));
+            }
+        }
         for (NetPlayer& p : NetPlayers::Remotes()) {
             if (!p.spawned || p.netSlot >= kMaxNetPlayers) continue;
             long ok = 0, fail = 0, torn = 0, hold = 0, native = 0;

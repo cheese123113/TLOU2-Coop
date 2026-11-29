@@ -176,6 +176,12 @@ static uintptr_t __fastcall hk_CreateAnimCmds(uintptr_t a1, uintptr_t a2, uintpt
             // else: writer lapped mid-copy -> the copy may be torn -> fall through to HOLD LAST-GOOD.
             else _InterlockedIncrement(&g_rsTorn[rxSlot]);
         }
+        // Co-op enemy copy with no usable list this frame: its OWN animation, never a held or
+        // bind pose (an enemy is a real NPC here, its native animation is always valid).
+        if (rep.ownRig) {
+            _InterlockedIncrement(&g_rsNative[rxSlot]);
+            return g_hkCreateAnimCmds.call<uintptr_t>(a1, a2, a3);
+        }
         // HOLD LAST-GOOD (ND's underrun rule): re-emit the last cleanly-replayed list rather than a
         // bind pose. Holding the previous pose for one frame is invisible; the bind-pose snap was the
         // flicker. Only BEFORE the very first packet (no last-good yet) do we fall to the bind pose.

@@ -716,6 +716,13 @@ uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
                     ++fxN;
                 }
             }
+            else if (repRig.ownRig) {
+                // Co-op enemy copy: the partner's enemy is playing an animation this machine
+                // never loaded for it (e.g. the victim half of a stealth grab). A bind pose in
+                // its slot is the A-pose seen during grabs, so the whole list is refused and
+                // the copy keeps its own animation this frame (hk_CreateAnimCmds).
+                return 0;
+            }
             else {
                 // Unresolvable clip -> bind pose IN PLACE, same dest slot. This is a
                 // legal substitution (0x0D is a real producer with an all-ones mask,

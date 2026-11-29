@@ -169,6 +169,20 @@ namespace coop::enemies {
             g_txAnimDeadSince = -1.0f;
         }
 
+        // A dead enemy whose body has gone to ragdoll physics: its death animation is over.
+        // (Ragdoll composite at obj+0x898 -> controller +0x140 -> "on" byte +0x44, as NetPlayer uses.)
+        bool IsRagdolling(StringId64 npc)
+        {
+            const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(npc));
+            if (!obj) return false;
+            __try {
+                const uintptr_t comp = *reinterpret_cast<const uintptr_t*>(obj + 0x898);
+                const uintptr_t ctrl = comp ? *reinterpret_cast<const uintptr_t*>(comp + 0x140) : 0;
+                return ctrl && *reinterpret_cast<const uint8_t*>(ctrl + 0x44) != 0;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
         // TickDamage holds back the kill of the enemy whose finisher death is still streaming.
         bool KillReportHeld(StringId64 npc) { return npc && npc == g_txAnimNpc; }
 
@@ -206,6 +220,7 @@ namespace coop::enemies {
                         tv.Position.x, tv.Position.y, tv.Position.z, tp.Position.x, tp.Position.y, tp.Position.z);
                 }
                 if (g_clock - g_txAnimLastList > kFinisherIdleStop) { StopTxEnemyAnim("death animation over"); return; }
+                if (g_clock - g_txAnimDeadSince > 0.3f && IsRagdolling(g_txAnimNpc)) { StopTxEnemyAnim("went ragdoll"); return; }
             }
 
             static CoopEnemyAnimPayload pkt;
