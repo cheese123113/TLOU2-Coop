@@ -1,6 +1,8 @@
 #include "coop/coop.hpp"
 #include "coop/enemysync.hpp"
 #include "coop/worldsync.hpp"
+#include "coop/update.hpp"
+#include "coop/version.hpp"
 
 #include "engine/script.hpp"
 #include "engine/structs.hpp"
@@ -48,6 +50,7 @@ namespace coop {
             bool nametags = true;               // partner name above their character
             bool friendlyFire = false;          // players' bullets hurt each other (the host's setting counts)
             bool godMode = false;               // test only: godmode=1, the local player takes no damage (F3 toggles)
+            bool updateCheck = true;            // update_check=0: never ask GitHub for a newer build
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
@@ -86,13 +89,15 @@ namespace coop {
                  "; overlay = 1 shows the co-op status line in the top-left corner\n"
                  "; nametags = 1 shows your partner's name above their character\n"
                  "; friendlyfire = 1 lets your shots hurt your partner (the host's setting counts for both)\n"
+                 "; update_check = 1 checks GitHub for a newer build at startup (F4 installs it; 0 = never check)\n"
                  "name=Player\n"
                  "look=auto\n"
                  "join_ip=\n"
                  "spawner=\n"
                  "overlay=1\n"
                  "nametags=1\n"
-                 "friendlyfire=0\n";
+                 "friendlyfire=0\n"
+                 "update_check=1\n";
         }
 
         void LoadConfig()
@@ -119,6 +124,7 @@ namespace coop {
                 else if (key == "nametags")               g_cfg.nametags = (val != "0");
                 else if (key == "friendlyfire")           g_cfg.friendlyFire = (val == "1");
                 else if (key == "godmode")                g_cfg.godMode = (val == "1");
+                else if (key == "update_check")           g_cfg.updateCheck = (val != "0");
                 else if (key == "boot_task") {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
@@ -1823,9 +1829,19 @@ namespace coop {
                 for (NetPlayer& p : NetPlayers::Remotes())
                     if (p.PingMs() >= 0) { snprintf(ping, sizeof(ping), " - ping %d ms", p.PingMs()); break; }
             }
-            snprintf(line, sizeof(line), "CO-OP: %s%s%s   [F7 host  F8 join%s%s  F6 leave]", state, ping,
+            char upd[96] = "";
+            switch (coop::update::GetState()) {
+            case coop::update::State::Available:   snprintf(upd, sizeof(upd), "   UPDATE %s available - press F4", coop::update::LatestName()); break;
+            case coop::update::State::Downloading: snprintf(upd, sizeof(upd), "   downloading %s...", coop::update::LatestName()); break;
+            case coop::update::State::Done:        snprintf(upd, sizeof(upd), "   updated to %s - restart the game", coop::update::LatestName()); break;
+            case coop::update::State::Failed:
+                if (std::strncmp(coop::update::LastError(), "update:", 7) == 0) snprintf(upd, sizeof(upd), "   update failed (see log)");
+                break;
+            default: break;
+            }
+            snprintf(line, sizeof(line), "CO-OP %s: %s%s%s   [F7 host  F8 join%s%s  F6 leave]%s", coop::version::kName, state, ping,
                 g_blockSaves.load(std::memory_order_relaxed) ? " - saving off" : "",
-                g_cfg.joinIp.empty() ? "" : " ", g_cfg.joinIp.c_str());
+                g_cfg.joinIp.empty() ? "" : " ", g_cfg.joinIp.c_str(), upd);
             DebugDrawCommon::DrawTextPrintV(20.0f, 20.0f, 0.6f, _rgb(235, 235, 235), "%s", line);
             if (g_flash[0] && g_clock < g_flashUntil)
                 DebugDrawCommon::DrawTextPrintV(20.0f, 40.0f, 0.6f, _rgb(255, 210, 120), "%s", g_flash);
@@ -1842,7 +1858,10 @@ namespace coop {
             InstallSaveBlock();
             InstallRogueSeedHooks();
             net::hooks::InstallMeleeProbe();
-            TO1_LOG("[coop] ready. F7 host, F8 join, F6 leave, F9 discovery probe\n");
+            coop::update::CleanupOld();
+            if (g_cfg.updateCheck) coop::update::StartCheck();
+            TO1_LOG("[coop] %s ready. F7 host, F8 join, F6 leave, F9 discovery probe%s\n", coop::version::kName,
+                g_cfg.updateCheck ? ", checking GitHub for updates" : "");
         }
 
         const float dt = TIME::GET_DELTA_TIME();
@@ -1905,6 +1924,12 @@ namespace coop {
                 g_animSpineOverlay = g_animSpineOverlay ? 0 : 1;
                 TO1_LOG("[coop] F11: aim-spine overlay %s\n", g_animSpineOverlay ? "ON" : "OFF");
                 Flash(g_animSpineOverlay ? "F11: spine overlay ON" : "F11: spine overlay OFF");
+            }
+            if (Pressed(VK_F4) && !(GetAsyncKeyState(VK_MENU) & 0x8000)
+                && coop::update::GetState() == coop::update::State::Available) {
+                coop::update::StartDownload();
+                TO1_LOG("[coop] F4: downloading %s\n", coop::update::LatestName());
+                Flash("F4: downloading the update...");
             }
             if (Pressed(VK_F3)) {
                 // F3 (testing): god mode on / off -- the local player takes no damage.

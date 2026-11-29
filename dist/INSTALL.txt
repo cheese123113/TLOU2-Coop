@@ -48,7 +48,14 @@ WHAT WORKS IN THIS TEST
 - Test key: F3 = god mode (you take no damage; F3 again turns it off).
 - Both players need this same build (older builds refuse to connect).
 
+UPDATES
+From M3.29 on, the mod checks GitHub for a newer build when the game starts. If there is one,
+the status line in the top-left corner says "UPDATE ... available - press F4". F4 downloads it
+and it loads the next time you start the game. Nothing is downloaded unless you press F4.
+update_check=0 in tlou2-coop.ini turns the check off.
+
 UNINSTALL
-Delete winmm.dll and tlou2-coop.ini (rename winmm.dll.bak back if you had one).
+Delete winmm.dll and tlou2-coop.ini (and winmm.dll.old if there is one; rename winmm.dll.bak
+back if you had one).
 
 If something goes wrong, send tlou2-coop.log from the game folder.

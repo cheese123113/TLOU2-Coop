@@ -164,7 +164,7 @@ target_compile_options(tlou-ii-mp PRIVATE
     -Wno-reorder-ctor
     -Wno-microsoft-unqualified-friend)
 
-target_link_libraries(tlou-ii-mp PRIVATE safetyhook ws2_32 iphlpapi bcrypt winmm-thunks)
+target_link_libraries(tlou-ii-mp PRIVATE safetyhook ws2_32 iphlpapi bcrypt winhttp winmm-thunks)
 
 set_target_properties(tlou-ii-mp PROPERTIES
     OUTPUT_NAME "winmm"

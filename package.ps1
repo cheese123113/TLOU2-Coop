@@ -17,6 +17,11 @@ $guide = Join-Path $root "dist\INSTALL.txt"
 $lic   = Join-Path $root "LICENSE"
 foreach ($f in @($dll, $ini, $guide, $lic)) { if (-not (Test-Path $f)) { throw "Missing $f" } }
 
+# the version baked into the DLL (src/coop/version.hpp) must be the one being packaged
+$verHpp = Get-Content (Join-Path $root "src\coop\version.hpp") -Raw
+if ($verHpp -notmatch 'kName = "([^"]+)"') { throw "No kName in src/coop/version.hpp" }
+if ($Matches[1] -ne $Version) { throw "src/coop/version.hpp says $($Matches[1]), not $Version - bump it and rebuild." }
+
 $zip = Join-Path $root ("dist\TLOU2-Coop-" + $Version + "-test.zip")
 if (Test-Path $zip) { throw "$zip already exists - pick a new version." }
 

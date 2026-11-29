@@ -20,7 +20,13 @@ your own copy of the game on Steam.
 4. Copy `winmm.dll` and `tlou2-coop.ini` from the zip into that folder.
 5. Start the game from Steam (not from the Twelve Weeks launcher, which puts its own `winmm.dll` back).
 
-To uninstall, delete `winmm.dll` and `tlou2-coop.ini` (and rename `winmm.dll.bak` back if you had one).
+**Updates (M3.29 and later):** when the game starts, the mod asks GitHub whether a newer build
+exists. If there is one, the status line in the top-left corner says `UPDATE ... available - press
+F4`; F4 downloads it and it loads the next time you start the game. Nothing is downloaded unless
+you press F4, and `update_check=0` in `tlou2-coop.ini` turns the check off.
+
+To uninstall, delete `winmm.dll` and `tlou2-coop.ini` (and `winmm.dll.old` if there is one; rename
+`winmm.dll.bak` back if you had one).
 
 ## How to play
 
