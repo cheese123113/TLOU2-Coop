@@ -158,6 +158,13 @@ void NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, 
 // (only blank / bind-pose producers -- the pose then comes from something we do not ship), and
 // which plugin steps were dropped (by SID, with counts).
 static volatile long g_tlLists[2], g_tlNoClip[2], g_tlEmpties[2];
+static volatile long g_tlD1Set[2], g_tlD1Last[2];
+void NetTakeTxClipD1(int chan, long* count, long* last)
+{
+    if (chan < 0 || chan > 1) return;
+    *count = _InterlockedExchange(&g_tlD1Set[chan], 0);
+    *last = _InterlockedExchange(&g_tlD1Last[chan], 0);
+}
 static volatile long long g_tlPlugSid[2][8];
 static volatile long g_tlPlugN[2][8];
 void NetTakeTxListStats(int chan, long* lists, long* noClip, long* empties, uint64_t* sids8, long* counts8)
@@ -221,6 +228,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
 
         case OP_CLIP: {                                        // ptr d2:d3 -> precomputed nameId
             ++tlClips;
+            if (t[i + 1] != 0) { _InterlockedIncrement(&g_tlD1Set[tsChan]); _InterlockedExchange(&g_tlD1Last[tsChan], static_cast<long>(t[i + 1])); }
             uintptr_t p = (uintptr_t)(*reinterpret_cast<uint64_t*>(&t[i + 2]));
             // ND resolves the ANIM OVERLAY before reading the identity (0x1409E27E1), so their
             // wire carries the post-overlay anim. Shipping the raw pointer's fields instead is

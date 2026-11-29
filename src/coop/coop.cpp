@@ -1925,10 +1925,10 @@ namespace coop {
                 }
             }
             else if (f11) {
-                // F11 (testing): the post-anim aim-spine overlay onto partner copies on / off.
-                g_animSpineOverlay = g_animSpineOverlay ? 0 : 1;
-                TO1_LOG("[coop] F11: aim-spine overlay %s\n", g_animSpineOverlay ? "ON" : "OFF");
-                Flash(g_animSpineOverlay ? "F11: spine overlay ON" : "F11: spine overlay OFF");
+                // F11 (testing): replay experiment -- clear the clip commands' spare word on copies.
+                g_animClipD1Zero = g_animClipD1Zero ? 0 : 1;
+                TO1_LOG("[coop] F11: clip spare-word clearing %s\n", g_animClipD1Zero ? "ON" : "OFF");
+                Flash(g_animClipD1Zero ? "F11: experiment ON (clip word cleared)" : "F11: experiment OFF");
             }
             if (Pressed(VK_F4) && !(GetAsyncKeyState(VK_MENU) & 0x8000)
                 && coop::update::GetState() == coop::update::State::Available) {
@@ -2155,7 +2155,12 @@ namespace coop {
                     for (uint64_t& v : s_seen[chan]) if (!v) { v = sids[k]; break; }
                 }
             }
-            if (!(noClip > 0 || fresh || (focus && lists > 0))) continue;
+            long d1n = 0, d1last = 0;
+            NetTakeTxClipD1(chan, &d1n, &d1last);
+            static int s_d1Lines = 0;
+            const bool d1Show = d1n > 0 && s_d1Lines < 30;
+            if (!(noClip > 0 || fresh || (focus && lists > 0) || d1Show)) continue;
+            if (d1Show) ++s_d1Lines;
             ++s_lines;
             char drops[512] = "";
             size_t at = 0;
@@ -2165,8 +2170,8 @@ namespace coop {
                 at += snprintf(drops + at, sizeof(drops) - at, " %s x%ld", (nm && nm[0]) ? nm : "?", counts[k]);
                 if (!(nm && nm[0])) at += snprintf(drops + at, sizeof(drops) - at, "(%016llX)", static_cast<unsigned long long>(sids[k]));
             }
-            TO1_LOG("[capture] %s lists %ld, WITH NO CLIP %ld, blank producers %ld | steps not sent:%s\n",
-                chan ? "enemy" : "you", lists, noClip, empties, at ? drops : " none");
+            TO1_LOG("[capture] %s lists %ld, WITH NO CLIP %ld, blank producers %ld, clips with their spare word set %ld (last %08lX) | steps not sent:%s\n",
+                chan ? "enemy" : "you", lists, noClip, empties, d1n, d1last, at ? drops : " none");
         }
 
         // SENDER side: what our own capture could not carry (each one = a bind pose / A-pose in

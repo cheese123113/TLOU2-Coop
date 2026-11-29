@@ -568,6 +568,10 @@ static volatile long g_csOk[kMaxNetPlayers], g_csMiss[kMaxNetPlayers], g_csFeath
 static volatile long g_csForeign[kMaxNetPlayers];
 static volatile long g_csForeignIds[4];
 static volatile long g_csForeignIdx = 0;
+// Experiment (F11): clear the clip command's d1 (it carries the sender's clip skelId on the wire)
+// before it runs on a copy, in case paired animations read it.
+volatile long g_animClipD1Zero = 0;
+
 void NetTakeClipForeign(int slot, long* count, uint32_t* ids4)
 {
     if (slot < 0 || slot >= kMaxNetPlayers) return;
@@ -706,6 +710,7 @@ uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
             if (p) {
                 for (uint32_t k = 0; k < sz; ++k) out[oi + k] = in[i + k];
                 *reinterpret_cast<uint64_t*>(&out[oi + 2]) = (uint64_t)p;
+                if (g_animClipD1Zero) out[oi + 1] = 0;
                 oi += sz;
                 // Record it for effect regeneration: {identity, resolved anim, phase in frames}.
                 // Emission order is part of the identity test, so append in list order.

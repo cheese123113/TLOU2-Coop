@@ -49,7 +49,9 @@ uint32_t NetAnimClockMs();   // (see below)
 // (held last good), held last good, released to native anims.
 void NetTakeReplayStats(int slot, long* ok, long* fail, long* torn, long* hold, long* native);
 void NetTakeClipStats(int slot, long* ok, long* miss, long* featherEmpty, uint64_t* ids8);
-void NetTakeClipForeign(int slot, long* count, uint32_t* ids4);   // found clips of another rig than the copy's   // clips resolved / missing (+ last missing names)
+void NetTakeClipForeign(int slot, long* count, uint32_t* ids4);
+extern volatile long g_animClipD1Zero;   // experiment (F11): clear clip d1 before replay
+void NetTakeTxClipD1(int chan, long* count, long* last);   // sender: clips whose d1 was non-zero   // found clips of another rig than the copy's   // clips resolved / missing (+ last missing names)
 void NetTakeCaptureStats(long* caps, long* jumps, long* empties);
 void NetTakeRejectStats(int slot, long* received, long* decode, long* rig, long* invalid);   // lists dropped at ingest, by reason
 void NetDiagPlayerLayers(void (*logfn)(const char*));   // game thread: log the local player's anim layers
