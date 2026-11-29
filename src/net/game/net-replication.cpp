@@ -279,6 +279,8 @@ namespace net::replication {
         }
         const PingEvent ping{ NowMs(), hostPing, 0 };
         net::session::SendEvent(NEVT_PING, ping);
+        static int s_sent = 0;
+        if (++s_sent <= 3) TO1_LOG("[NET] ping sent (%u)\n", ping.sendMs);
     }
 
     static void StartRespawnCountdown()
@@ -1909,7 +1911,9 @@ namespace net::replication {
 
         case NEVT_PING: {
             PingEvent evt;
-            if (!ReadPod(data, size, evt)) break;
+            if (!ReadPod(data, size, evt)) { TO1_LOG("[NET] ping event of %u bytes unreadable\n", size); break; }
+            static int s_got = 0;
+            if (++s_got <= 6) TO1_LOG("[NET] ping %s from slot %u (sent %u, now %u)\n", evt.reply ? "reply" : "request", senderSlot, evt.sendMs, NowMs());
             if (!evt.reply) {
                 sender.reportedPingMs = evt.hostPingMs;
                 evt.reply = 1;

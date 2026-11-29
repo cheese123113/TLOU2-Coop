@@ -2087,17 +2087,20 @@ namespace coop {
     {
         static float s_next = 0.0f;
         static int   s_lines = 0;
-        if (!(net::session::IsRunning() || g_testPuppet) || g_clock < s_next || s_lines >= 400) return;
-        s_next = g_clock + 1.0f;
+        if (!(net::session::IsRunning() || g_testPuppet) || g_clock < s_next || s_lines >= 600) return;
+        // During a melee reaction / finisher stream everything is logged, 4 times a second, so the
+        // partner copy's A-pose during executions shows up whatever its cause.
+        const bool focus = net::session::IsRunning() && coop::enemies::MeleeStreamActive();
+        s_next = g_clock + (focus ? 0.25f : 1.0f);
         // SENDER side: what our own capture could not carry (each one = a bind pose / A-pose in
         // that slot on the partner's copy of us), and frames dropped whole.
         for (int chan = 0; chan < 2; ++chan) {
             long fr = 0, jp = 0, raw = 0, un = 0, dr = 0, op = -1;
             NetTakeTxSubstStats(chan, &fr, &jp, &raw, &un, &dr, &op);
-            if (jp == 0 && raw == 0 && un == 0 && dr == 0) continue;
+            if (jp == 0 && raw == 0 && un == 0 && dr == 0 && !(focus && chan == 0)) continue;
             ++s_lines;
-            TO1_LOG("[capture] %s last 1 s: %ld frames | sent as bind pose: joint-pose %ld, raw-pointer %ld, unnamed clip %ld | frames dropped %ld%s\n",
-                chan ? "enemy" : "you", fr, jp, raw, un, dr, (dr > 0 && op >= 0) ? " (unknown command seen)" : "");
+            TO1_LOG("[capture] %s last %s: %ld frames | sent as bind pose: joint-pose %ld, raw-pointer %ld, unnamed clip %ld | frames dropped %ld%s\n",
+                chan ? "enemy" : "you", focus ? "0.25 s" : "1 s", fr, jp, raw, un, dr, (dr > 0 && op >= 0) ? " (unknown command seen)" : "");
             if (dr > 0 && op >= 0) TO1_LOG("[capture]   unknown command 0x%02lX\n", op);
         }
         for (NetPlayer& p : NetPlayers::Remotes()) {
@@ -2108,10 +2111,12 @@ namespace coop {
             uint64_t ids[8] = {};
             NetTakeClipStats(p.netSlot, &cOk, &cMiss, &fEmpty, ids);
             fEmpty &= 0xFFFFF;
-            if (cMiss == 0 && fail == 0 && native == 0) continue;
+            long rIn = 0, rDec = 0, rRig = 0, rInv = 0;
+            NetTakeRejectStats(p.netSlot, &rIn, &rDec, &rRig, &rInv);
+            if (cMiss == 0 && fail == 0 && native == 0 && !focus) continue;
             ++s_lines;
-            TO1_LOG("[partner-anim] slot %d last 1 s: replayed %ld, FAILED %ld, torn %ld, held %ld, native %ld | clips found %ld, MISSING %ld, empty feathers %ld\n",
-                p.netSlot, ok, fail, torn, hold, native, cOk, cMiss, fEmpty);
+            TO1_LOG("[partner-anim] slot %d lists in %ld (dropped %ld) | last %s: replayed %ld, FAILED %ld, torn %ld, held %ld, native %ld | clips found %ld, MISSING %ld, empty feathers %ld\n",
+                p.netSlot, rIn, rDec + rRig + rInv, focus ? "0.25 s" : "1 s", ok, fail, torn, hold, native, cOk, cMiss, fEmpty);
             if (cMiss > 0)
                 TO1_LOG("[partner-anim]   missing clip ids: %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX\n",
                     static_cast<unsigned long long>(ids[0]), static_cast<unsigned long long>(ids[1]), static_cast<unsigned long long>(ids[2]),

@@ -684,6 +684,8 @@ namespace coop::enemies {
         }
     }
 
+    bool MeleeStreamActive() { return g_txAnimNpc != 0 || g_rxAnimNpc != 0; }
+
     void NotePartnerShot(uint8_t senderSlot)
     {
         if (senderSlot < kMaxNetPlayers) g_lastPartnerShot[senderSlot] = g_clock;
