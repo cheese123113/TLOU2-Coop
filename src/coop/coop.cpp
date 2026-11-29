@@ -47,6 +47,7 @@ namespace coop {
             bool overlay = true;
             bool nametags = true;               // partner name above their character
             bool friendlyFire = false;          // players' bullets hurt each other (the host's setting counts)
+            bool godMode = false;               // test only: godmode=1, the local player takes no damage (F3 toggles)
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
@@ -117,6 +118,7 @@ namespace coop {
                 else if (key == "overlay")                g_cfg.overlay = (val != "0");
                 else if (key == "nametags")               g_cfg.nametags = (val != "0");
                 else if (key == "friendlyfire")           g_cfg.friendlyFire = (val == "1");
+                else if (key == "godmode")                g_cfg.godMode = (val == "1");
                 else if (key == "boot_task") {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
@@ -680,6 +682,7 @@ namespace coop {
         // by itself (its placement and finished animation are steady; cause not pinned down). The
         // copy stays invisible until that is over: the partner just appears a few seconds later.
         constexpr float kCopyHideSeconds = 15.0f;
+        constexpr bool  kHideNewCopies = false;     // switched off for now (user, 2026-11-29)
         struct HiddenCopy { StringId64 npc; float until; };
         std::vector<HiddenCopy> g_hiddenCopies;
 
@@ -1899,6 +1902,12 @@ namespace coop {
                 TO1_LOG("[coop] F11: aim-spine overlay %s\n", g_animSpineOverlay ? "ON" : "OFF");
                 Flash(g_animSpineOverlay ? "F11: spine overlay ON" : "F11: spine overlay OFF");
             }
+            if (Pressed(VK_F3)) {
+                // F3 (testing): god mode on / off -- the local player takes no damage.
+                g_cfg.godMode = !g_cfg.godMode;
+                TO1_LOG("[coop] F3: god mode %s\n", g_cfg.godMode ? "ON" : "OFF");
+                Flash(g_cfg.godMode ? "F3: god mode ON" : "F3: god mode OFF");
+            }
             if (Pressed(VK_F10)) {
                 if (GetAsyncKeyState(VK_SHIFT) & 0x8000) {
                     // Shift+F10: force the guest save block on / off, to test it without a partner.
@@ -1924,6 +1933,8 @@ namespace coop {
         TickWhereHost();
         TickWhereClient();
         TickGuestLife();
+        TickGodMode();
+        TickPartnerAnimDiag();
 
         // Guest save block: on while joined to someone else's game (or forced for testing).
         const bool guest = net::session::IsRunning() && !net::session::IsHost();
@@ -2047,6 +2058,52 @@ namespace coop {
     }
 
     uintptr_t GuestHealthComponent() { return g_guestHealthComp.load(std::memory_order_relaxed); }
+
+    namespace { std::atomic<uintptr_t> g_godHealthComp{ 0 }; }
+    uintptr_t GodModeHealthComponent() { return g_godHealthComp.load(std::memory_order_relaxed); }
+
+    // Main thread, every frame: while god mode is on, publish the player's health component for
+    // the damage hook (which then zeroes every hit on it) and make sure that hook is installed.
+    void TickGodMode()
+    {
+        uintptr_t comp = 0;
+        if (g_cfg.godMode) {
+            static bool s_hooked = false;
+            if (!s_hooked) { net::hooks::InstallHealthHook(); s_hooked = true; }
+            const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
+            comp = proc ? ReadPtr(proc + 0x610) : 0;
+        }
+        g_godHealthComp.store(comp, std::memory_order_relaxed);
+    }
+
+    // Main thread, once a second in a session: how the partner copy's animation replay went --
+    // logged only when something was wrong (a clip the copy could not find -> that part of the
+    // body falls to the bind / A-pose; a failed replay). Names the missing clips.
+    void TickPartnerAnimDiag()
+    {
+        static float s_next = 0.0f;
+        static int   s_lines = 0;
+        if (!net::session::IsRunning() || g_clock < s_next || s_lines >= 400) return;
+        s_next = g_clock + 1.0f;
+        for (NetPlayer& p : NetPlayers::Remotes()) {
+            if (!p.spawned || p.netSlot >= kMaxNetPlayers) continue;
+            long ok = 0, fail = 0, torn = 0, hold = 0, native = 0;
+            NetTakeReplayStats(p.netSlot, &ok, &fail, &torn, &hold, &native);
+            long cOk = 0, cMiss = 0, fEmpty = 0;
+            uint64_t ids[8] = {};
+            NetTakeClipStats(p.netSlot, &cOk, &cMiss, &fEmpty, ids);
+            fEmpty &= 0xFFFFF;
+            if (cMiss == 0 && fail == 0 && native == 0) continue;
+            ++s_lines;
+            TO1_LOG("[partner-anim] slot %d last 1 s: replayed %ld, FAILED %ld, torn %ld, held %ld, native %ld | clips found %ld, MISSING %ld, empty feathers %ld\n",
+                p.netSlot, ok, fail, torn, hold, native, cOk, cMiss, fEmpty);
+            if (cMiss > 0)
+                TO1_LOG("[partner-anim]   missing clip ids: %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX\n",
+                    static_cast<unsigned long long>(ids[0]), static_cast<unsigned long long>(ids[1]), static_cast<unsigned long long>(ids[2]),
+                    static_cast<unsigned long long>(ids[3]), static_cast<unsigned long long>(ids[4]), static_cast<unsigned long long>(ids[5]),
+                    static_cast<unsigned long long>(ids[6]), static_cast<unsigned long long>(ids[7]));
+        }
+    }
     void NoteGuestDowned() { g_guestDowned.store(true, std::memory_order_relaxed); }
 
     // Main thread, every frame: publish the guest's health component for the damage hook, and
@@ -2157,7 +2214,7 @@ namespace coop {
                 s.name.c_str(), s.art.c_str(), look ? look : "", f0, f1, static_cast<unsigned long long>(npc),
                 npc ? (withLook ? " (with look)" : " (spawner's own look)") : "",
                 reused ? " WARNING: reused the level's own NPC" : (npc ? " (new copy)" : ""));
-            if (npc) { HideNewCopy(npc); return npc; }
+            if (npc) { if (kHideNewCopies) HideNewCopy(npc); return npc; }
         }
         TO1_LOG("[coop] partner spawn: all %d tries failed (at %.1f %.1f %.1f)\n", tried, pos.x, pos.y, pos.z);
         return 0;

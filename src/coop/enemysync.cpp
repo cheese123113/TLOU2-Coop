@@ -145,18 +145,32 @@ namespace coop::enemies {
         // SENDER: the enemy our melee hit landed on is captured on the anim engine's enemy channel
         // and streamed for kStreamSec after the newest hit (each hit extends it).
         constexpr float kStreamSec = 2.0f;
+        // A finisher (stealth kill, execution) kills at once but the victim plays its half of the
+        // paired animation for seconds. Its death is streamed too, for up to kFinisherSec after
+        // the hit, and the kill is only reported to the partner once that stream ends (so the
+        // partner's copy plays the same death instead of dropping at the first frame).
+        constexpr float kFinisherSec = 5.0f;
+        constexpr float kFinisherIdleStop = 0.5f;      // dead and no anim list for this long -> done
         StringId64 g_txAnimNpc = 0;
         float      g_txAnimUntil = 0.0f;
+        float      g_txAnimHitAt = 0.0f;
+        float      g_txAnimDeadSince = -1.0f;
+        float      g_txAnimLastList = 0.0f;
         uint32_t   g_txAnimSeq = 0;
         int        g_txAnimPackets = 0;
 
         void StopTxEnemyAnim(const char* why)
         {
             if (!g_txAnimNpc) return;
-            TO1_LOG("[enemy-anim] stop streaming %016llX (%s, %d packets)\n", static_cast<unsigned long long>(g_txAnimNpc), why, g_txAnimPackets);
+            TO1_LOG("[enemy-anim] stop streaming %016llX (%s, %d packets)%s\n", static_cast<unsigned long long>(g_txAnimNpc), why, g_txAnimPackets,
+                g_txAnimDeadSince >= 0.0f ? " -> its kill is reported now" : "");
             NetSetEnemyCaptureSource(0);
             g_txAnimNpc = 0;
+            g_txAnimDeadSince = -1.0f;
         }
+
+        // TickDamage holds back the kill of the enemy whose finisher death is still streaming.
+        bool KillReportHeld(StringId64 npc) { return npc && npc == g_txAnimNpc; }
 
         void TickTxEnemyAnim()
         {
@@ -169,23 +183,40 @@ namespace coop::enemies {
                         StopTxEnemyAnim("a new melee target");
                         g_txAnimNpc = hit;
                         g_txAnimPackets = 0;
+                        g_txAnimDeadSince = -1.0f;
+                        g_txAnimLastList = g_clock;
                         NetSetEnemyCaptureSource(hit);
                         TO1_LOG("[enemy-anim] melee hit %016llX -> streaming its reaction\n", static_cast<unsigned long long>(hit));
                     }
                     g_txAnimUntil = g_clock + kStreamSec;
+                    g_txAnimHitAt = g_clock;
                 }
             }
             if (!g_txAnimNpc) return;
             if (g_clock > g_txAnimUntil) { StopTxEnemyAnim("reaction window over"); return; }
             if (!ENTITY::DOES_EXIST(g_txAnimNpc)) { StopTxEnemyAnim("gone"); return; }
-            if (IsDead(g_txAnimNpc)) { StopTxEnemyAnim("dead"); return; }
+            if (IsDead(g_txAnimNpc)) {
+                if (g_txAnimDeadSince < 0.0f) {
+                    g_txAnimDeadSince = g_clock;
+                    g_txAnimUntil = (std::max)(g_txAnimUntil, g_txAnimHitAt + kFinisherSec);
+                    TO1_LOG("[enemy-anim] %016llX died from the hit -> streaming its death animation too (finisher), kill report held\n",
+                        static_cast<unsigned long long>(g_txAnimNpc));
+                }
+                if (g_clock - g_txAnimLastList > kFinisherIdleStop) { StopTxEnemyAnim("death animation over"); return; }
+            }
 
             static CoopEnemyAnimPayload pkt;
             uint32_t skelId = 0;
             const size_t room = kCoopEnemyAnimMaxWire - kCoopEnemyAnimHeader;
             const uint16_t bits = NetGetEnemyAnimCmdsRaw(pkt.data, static_cast<uint16_t>(room), &skelId);
             if (!bits || !skelId) return;
+            g_txAnimLastList = g_clock;
             pkt.npc = g_txAnimNpc;
+            {
+                const Transform t = LOCATOR::GET_TRANSFORM(g_txAnimNpc);
+                pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
+                pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
+            }
             pkt.seq = ++g_txAnimSeq;
             pkt.skelId = skelId;
             pkt.sendMs = NetAnimClockMs();
@@ -202,6 +233,8 @@ namespace coop::enemies {
         constexpr float kRxTimeout = 0.4f;
         float g_rxAnimLast = 0.0f;
         int   g_rxAnimLists = 0;
+        bool  g_rxHavePlace = false;
+        float g_rxPos[3] = {}, g_rxRot[4] = {};
 
         void StopRxEnemyAnim(const char* why)
         {
@@ -218,7 +251,11 @@ namespace coop::enemies {
             if (!g_rxAnimNpc) return;
             if (!ENTITY::DOES_EXIST(g_rxAnimNpc)) { StopRxEnemyAnim("gone"); return; }
             if (IsDead(g_rxAnimNpc)) { StopRxEnemyAnim("dead"); return; }
-            if (g_clock - g_rxAnimLast > kRxTimeout) StopRxEnemyAnim("stream ended");
+            if (g_clock - g_rxAnimLast > kRxTimeout) { StopRxEnemyAnim("stream ended"); return; }
+            // placed where the sender's enemy is (a finisher pulls the victim next to the attacker)
+            if (g_rxHavePlace)
+                LOCATOR::SET_OBJECT_LOCATOR(g_rxAnimNpc, MEMORY::ALLOC_BOUND_FRAME(
+                    Vector3{ g_rxPos[0], g_rxPos[1], g_rxPos[2] }, Quaternion{ g_rxRot[0], g_rxRot[1], g_rxRot[2], g_rxRot[3] }));
         }
 
         void TickDamage(float dt)
@@ -239,6 +276,7 @@ namespace coop::enemies {
                 if (it == g_known.end()) { g_known[npc] = { h, dead }; continue; }   // first sight
                 Known& k = it->second;
                 const bool newlyDead = dead && !k.dead;
+                if (newlyDead && KillReportHeld(npc)) continue;   // its finisher death is still streaming
                 const bool hurt = !dead && k.health >= 0.0f && h < k.health - 0.01f;
                 if (newlyDead || hurt) {
                     changes.push_back({ npc, h, static_cast<uint8_t>(dead ? 1 : 0) });
@@ -254,6 +292,7 @@ namespace coop::enemies {
             // directly: still there and dead (or at 0 health) -> that is a kill to report.
             for (auto& [npc, k] : g_known) {
                 if (k.dead || std::find(seen.begin(), seen.end(), npc) != seen.end()) continue;
+                if (KillReportHeld(npc)) continue;                // reported when its finisher stream ends
                 if (!ENTITY::DOES_EXIST(npc)) continue;            // despawned by a script: not a kill
                 if (IsDead(npc) || ENTITY::GET_HEALTH(npc) <= 0.0f) {
                     changes.push_back({ npc, 0.0f, 1 });
@@ -377,6 +416,7 @@ namespace coop::enemies {
                 Follower& f = it->second;
                 if (!ENTITY::DOES_EXIST(npc) || g_clock - f.lastSeen > kFollowerTimeout) { it = g_followers.erase(it); continue; }
                 if (IsDead(npc) || !f.haveTarget) { ++it; continue; }    // a corpse ragdolls on its own
+                if (npc == g_rxAnimNpc) { ++it; continue; }              // playing the partner's melee / finisher stream
 
                 if (!f.aiOff) { TakeOver(npc); f.aiOff = true; }
                 const Transform t = LOCATOR::GET_TRANSFORM(npc);
@@ -450,6 +490,7 @@ namespace coop::enemies {
             for (StringId64 npc : complete ? FEDRA::GET_ALL_ENEMIES() : std::vector<StringId64>{}) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
                 if (g_alive.enemies.count(npc)) continue;
+                if (npc == g_rxAnimNpc) continue;              // mid-finisher: the host's kill report follows its stream
                 ENTITY::KILL_ENTITY(npc);
                 g_known[npc] = { 0.0f, true };            // not reported back as our own kill
                 g_followers.erase(npc);
@@ -574,8 +615,8 @@ namespace coop::enemies {
     {
         if (!(dt > 0.0f) || dt > 1.0f) return;             // paused / loading
         g_clock += dt;
+        TickTxEnemyAnim();      // first: a melee victim must be known before TickDamage sees it die
         TickDamage(dt);
-        TickTxEnemyAnim();
         TickRxEnemyAnim();
         if (net::session::IsHost()) {
             TickHostPositions(dt);
@@ -640,9 +681,15 @@ namespace coop::enemies {
             NetAnimClearSlot(kRxAnimSlot);                 // fresh sequence baseline / banks
             g_rxAnimNpc = pkt.npc;
             g_rxAnimLists = 0;
+            g_rxHavePlace = false;
             TO1_LOG("[enemy-anim] partner's melee reaction on %016llX -> replaying it here\n", static_cast<unsigned long long>(pkt.npc));
         }
         g_rxAnimLast = g_clock;
+        if (std::isfinite(pkt.pos[0]) && std::isfinite(pkt.pos[1]) && std::isfinite(pkt.pos[2]) && std::isfinite(pkt.rot[3])) {
+            memcpy(g_rxPos, pkt.pos, sizeof g_rxPos);
+            memcpy(g_rxRot, pkt.rot, sizeof g_rxRot);
+            g_rxHavePlace = true;
+        }
         if (!NetSetSlotOwnRig(kRxAnimSlot, pkt.npc)) return;   // rig learned next frame
         if (NetAnimRxIngest(kRxAnimSlot, pkt.seq)) {
             NetSetRemoteAnimCmds(kRxAnimSlot, pkt.data, pkt.bits, pkt.skelId, 0, pkt.sendMs);

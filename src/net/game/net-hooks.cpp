@@ -1300,6 +1300,9 @@ namespace net::hooks {
     static char __fastcall hk_CoopHealthApplyDamage(uintptr_t health, float amount,
         char a3, char a4, char a5, char a6)
     {
+        // God mode (testing, F3 / godmode=1): the local player takes no damage at all.
+        if (amount > 0.0f && health && health == coop::GodModeHealthComponent())
+            amount = 0.0f;
         if (amount > 0.0f) {
             if (NetPlayer* puppet = PuppetOwningHealth(health)) {
                 coop::OnPuppetDamaged(puppet->netSlot, amount);
@@ -1404,12 +1407,21 @@ namespace net::hooks {
         TO1_LOG("[melee-probe] attack dispatch hook %s\n", g_hkMeleeProbe ? "installed" : "FAILED");
     }
 
+    // The health damage hook alone (co-op damage routing, guest no-death, god mode). God mode
+    // needs it in solo play too, without the rest of the co-op hooks. Idempotent.
+    void InstallHealthHook()
+    {
+        if (g_hkHealthApplyDamage) return;
+        g_hkHealthApplyDamage = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x1FEB9A0), reinterpret_cast<void*>(hk_CoopHealthApplyDamage));
+        TO1_LOG("[HOOKS] health damage hook %s\n", g_hkHealthApplyDamage ? "installed" : "FAILED");
+    }
+
     void InstallCoopHooks()
     {
         if (g_installed) return;
         g_installed = true;
 
-        g_hkHealthApplyDamage = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x1FEB9A0), reinterpret_cast<void*>(hk_CoopHealthApplyDamage));
+        InstallHealthHook();
 
         // Player gunshot sync (Twelve Weeks' PvP shot path): capture our shots, replay the
         // partner's on its puppet (with the player fire sound and bow launch speed), and make

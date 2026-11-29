@@ -12,7 +12,8 @@ namespace net::hooks {
 	// The weapon / melee class / move of the last real melee attack the local player landed (0s: none yet).
 	void LastLocalMelee(uint64_t& weapon, uint32_t& meleeClass, uint64_t& move);       // co-op: log the first real melee attacks the local player lands (layout discovery)  // co-op: let our own replayed hit through the puppet-attacker zeroing
 	void SetGuardedTestPuppet(uintptr_t npc);   // co-op test: the F10 copy gets the partner-copy body guards (0 = none)
-	void InstallCoopHooks();        // co-op: puppet guards only (removed by RemoveMultiplayerHooks)
+	void InstallCoopHooks();
+	void InstallHealthHook();       // the health damage hook only (god mode in solo play; part of InstallCoopHooks)        // co-op: puppet guards only (removed by RemoveMultiplayerHooks)
 	void RemoveMultiplayerHooks();
 
 	void ReportWithheldMeleeKill(int netSlot, uint64_t weapon, float damage);

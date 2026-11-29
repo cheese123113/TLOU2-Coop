@@ -52,6 +52,9 @@ namespace coop {
     uintptr_t GuestHealthComponent();
     void NoteGuestDowned();
     void TickGuestLife();              // main thread, from Tick
+    void TickGodMode();                // main thread, from Tick
+    void TickPartnerAnimDiag();        // main thread, from Tick: partner copy clip / replay problems to the log
+    uintptr_t GodModeHealthComponent();  // the local player's health component while god mode is on, else 0
 
     // Partner puppet spawn gate: false while the level is not ready or a recent attempt
     // failed (retries every few seconds instead of every frame).
