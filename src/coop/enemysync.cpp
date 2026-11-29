@@ -244,6 +244,7 @@ namespace coop::enemies {
         void StopRxEnemyAnim(const char* why)
         {
             if (!g_rxAnimNpc) return;
+            net::hooks::SetGuardedReplayEnemy(0);
             NetClearRemoteAnim(kRxAnimSlot, true);
             NetClearSlotOwnRig(kRxAnimSlot);
             NetSetSlotStreamAlive(kRxAnimSlot, false);
@@ -271,7 +272,9 @@ namespace coop::enemies {
                         std::sqrt(dx * dx + dz * dz), tm.Position.x, tm.Position.y, tm.Position.z, std::sqrt(ex * ex + ez * ez));
                 }
             }
-            // placed where the sender's enemy is (a finisher pulls the victim next to the attacker)
+            // placed where the sender's enemy is (a finisher pulls the victim next to the attacker),
+            // with the partner-copy body guards so the engine does not move it back
+            if (g_rxHavePlace) net::hooks::SetGuardedReplayEnemy(static_cast<uintptr_t>(DcManager::LookupObject(g_rxAnimNpc)));
             if (g_rxHavePlace)
                 LOCATOR::SET_OBJECT_LOCATOR(g_rxAnimNpc, MEMORY::ALLOC_BOUND_FRAME(
                     Vector3{ g_rxPos[0], g_rxPos[1], g_rxPos[2] }, Quaternion{ g_rxRot[0], g_rxRot[1], g_rxRot[2], g_rxRot[3] }));

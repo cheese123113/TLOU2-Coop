@@ -1815,11 +1815,15 @@ namespace coop {
             if (!g_cfg.overlay) return;
             char line[256];
             const char* state = g_searching ? "looking for a hosting friend..." : "idle";
+            char ping[32] = "";
             if (net::session::IsRunning()) {
                 if (net::session::IsConnected()) state = net::session::IsHost() ? "hosting, partner connected" : "connected to host";
                 else state = net::session::IsHost() ? "hosting, waiting for partner" : "joining...";
+                // round-trip time to the partner (NEVT_PING once a second)
+                for (NetPlayer& p : NetPlayers::Remotes())
+                    if (p.PingMs() >= 0) { snprintf(ping, sizeof(ping), " - ping %d ms", p.PingMs()); break; }
             }
-            snprintf(line, sizeof(line), "CO-OP: %s%s   [F7 host  F8 join%s%s  F6 leave]", state,
+            snprintf(line, sizeof(line), "CO-OP: %s%s%s   [F7 host  F8 join%s%s  F6 leave]", state, ping,
                 g_blockSaves.load(std::memory_order_relaxed) ? " - saving off" : "",
                 g_cfg.joinIp.empty() ? "" : " ", g_cfg.joinIp.c_str());
             DebugDrawCommon::DrawTextPrintV(20.0f, 20.0f, 0.6f, _rgb(235, 235, 235), "%s", line);

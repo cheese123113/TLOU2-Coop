@@ -882,6 +882,17 @@ namespace net::replication {
 
     void CoopTick(float dt)
     {
+        // Round-trip time to the partner, once a second (Twelve Weeks' NEVT_PING); shown on the
+        // co-op status line and logged every 10 s.
+        TickPing(dt);
+        {
+            static float s_pingLogAt = 0.0f;
+            if (NowSec() >= s_pingLogAt) {
+                s_pingLogAt = NowSec() + 10.0f;
+                for (NetPlayer& p : NetPlayers::Remotes())
+                    if (p.PingMs() >= 0) TO1_LOG("[NET] ping to slot %d: %d ms\n", p.netSlot, p.PingMs());
+            }
+        }
         for (NetPlayer& p : NetPlayers::Remotes()) {
             const float silent = NowSec() - p.lastPacketTime;
             if (p.hasState && silent > kPartnerStaleSeconds) s_partnerStale[p.netSlot] = true;

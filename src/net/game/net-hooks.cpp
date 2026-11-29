@@ -599,9 +599,14 @@ namespace net::hooks {
     // copy, so it shows exactly what the partner sees.
     static std::atomic<uintptr_t> g_guardedTestPuppet{ 0 };
     void SetGuardedTestPuppet(uintptr_t npc) { g_guardedTestPuppet.store(npc, std::memory_order_relaxed); }
+    // co-op: the enemy currently replaying the partner's melee reaction / finisher stream -- held
+    // where the partner's game has it, so the engine must not move it meanwhile
+    static std::atomic<uintptr_t> g_guardedReplayEnemy{ 0 };
+    void SetGuardedReplayEnemy(uintptr_t npc) { g_guardedReplayEnemy.store(npc, std::memory_order_relaxed); }
     static bool Guarded(uintptr_t npc)
     {
-        return npc && (LivePuppet(npc) || npc == g_guardedTestPuppet.load(std::memory_order_relaxed));
+        return npc && (LivePuppet(npc) || npc == g_guardedTestPuppet.load(std::memory_order_relaxed)
+            || npc == g_guardedReplayEnemy.load(std::memory_order_relaxed));
     }
 
     enum GuardId {
