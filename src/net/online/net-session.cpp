@@ -13,6 +13,7 @@
 #include "net-matchmaking.hpp"
 #include "net-account.hpp"
 #include "net-debug.hpp"
+#include "coop/logshare.hpp"
 #include "coop/enemysync.hpp"
 
 namespace net::session {
@@ -98,6 +99,8 @@ namespace net::session {
         case NetPacketType::CoopEnemies: return "CoopEnemies";
         case NetPacketType::CoopAlive: return "CoopAlive";
         case NetPacketType::CoopEnemyAnim: return "CoopEnemyAnim";
+        case NetPacketType::CoopLogChunk: return "CoopLogChunk";
+        case NetPacketType::CoopLogAck: return "CoopLogAck";
         default:                     return "?";
         }
     }
@@ -557,6 +560,14 @@ namespace net::session {
                 (g_role == NetRole::Host && PeerForAddr(from)))
                 coop::enemies::OnEnemyAnim(hdr.senderSlot, body, bodyLen);
             break;
+        case NetPacketType::CoopLogChunk:
+        case NetPacketType::CoopLogAck:
+            if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
+                (g_role == NetRole::Host && PeerForAddr(from))) {
+                if (static_cast<NetPacketType>(hdr.type) == NetPacketType::CoopLogChunk) coop::logshare::OnChunk(hdr.senderSlot, body, bodyLen);
+                else coop::logshare::OnAck(hdr.senderSlot, body, bodyLen);
+            }
+            break;
         default: break;
         }
     }
@@ -574,6 +585,17 @@ namespace net::session {
     void SendCoopEnemies(const void* payload, size_t len) { SendCoopToPeers(NetPacketType::CoopEnemies, payload, len); }
     void SendCoopAlive(const void* payload, size_t len)   { SendCoopToPeers(NetPacketType::CoopAlive, payload, len); }
     // Co-op, both ways (unlike the two above): every connected peer, unreliable.
+    // Co-op log sharing: to one partner (a client only ever talks to its host, g_peers[0]).
+    void SendCoopLog(bool ack, uint8_t targetSlot, const void* payload, size_t len)
+    {
+        if (!IsConnected()) return;
+        NetPeer* peer = nullptr;
+        if (g_role == NetRole::Client) peer = &g_peers[0];
+        else if (g_role == NetRole::Host && targetSlot < kMaxNetPlayers) peer = &g_peers[targetSlot];
+        if (!peer || !peer->active) return;
+        SendRaw(*peer, ack ? NetPacketType::CoopLogAck : NetPacketType::CoopLogChunk, static_cast<uint8_t>(g_mySlot), 0, payload, len);
+    }
+
     void SendCoopEnemyAnim(const void* payload, size_t len)
     {
         if (!IsConnected()) return;

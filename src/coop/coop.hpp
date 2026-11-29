@@ -34,6 +34,7 @@ namespace coop {
     // Players' bullets hurt each other: the host's friendlyfire setting (sent to the partner
     // with NEVT_COOP_WHERE), off by default. Read by the bullet hook.
     bool FriendlyFire();
+    bool ShareLog();                   // share_log (default on): stream our log to the partner
 
     // World sync helpers: every pickup item of the loaded levels (spawners of the same process
     // type as "item-pickup-*" / "coll-*" / "collectible-*"), and how many levels are loaded.

@@ -9,7 +9,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 53;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot
+constexpr uint16_t kProtocolVersion = 54;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 4;
@@ -35,6 +35,8 @@ enum class NetPacketType : uint8_t {
     CoopEnemies = 8, // host -> all  : CoopEnemiesPayload -- co-op: where the host's enemies are
     CoopAlive = 9,   // host -> all  : CoopAlivePayload -- co-op: every enemy alive on the host (late-join reconcile)
     CoopEnemyAnim = 10, // both ways : CoopEnemyAnimPayload -- co-op: an enemy's animation while it reacts to our melee
+    CoopLogChunk = 11,  // both ways : CoopLogChunkPayload -- co-op: a piece of the sender's tlou2-coop.log
+    CoopLogAck = 12,    // both ways : CoopLogAckPayload -- co-op: "I have your log up to this byte"
 };
 
 enum class NetRejectReason : uint8_t {
@@ -250,6 +252,19 @@ struct CoopEnemyAnimPayload {
 };
 constexpr size_t kCoopEnemyAnimHeader = offsetof(CoopEnemyAnimPayload, data);
 constexpr size_t kCoopEnemyAnimMaxWire = 3900;   // session buffers hold 4 KB
+
+// Log sharing (coop/logshare.cpp): the sender's log in byte-offset chunks, confirmed in order.
+constexpr size_t kCoopLogChunkBytes = 1100;       // keeps each datagram under the 1472 B MTU
+struct CoopLogChunkPayload {
+    uint32_t logId;          // changes when the sender's game restarts (a new log)
+    uint32_t offset;         // byte offset of data[0] in the sender's log
+    uint16_t len;
+    uint8_t  data[kCoopLogChunkBytes];
+};
+struct CoopLogAckPayload {
+    uint32_t logId;
+    uint32_t nextOffset;     // everything before this byte has been written on the receiver
+};
 
 struct CoopAliveEntry {
     NetSid64 npc;

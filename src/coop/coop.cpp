@@ -2,6 +2,7 @@
 #include "coop/enemysync.hpp"
 #include "coop/worldsync.hpp"
 #include "coop/update.hpp"
+#include "coop/logshare.hpp"
 #include "coop/version.hpp"
 
 #include "engine/script.hpp"
@@ -51,6 +52,7 @@ namespace coop {
             bool friendlyFire = false;          // players' bullets hurt each other (the host's setting counts)
             bool godMode = false;               // test only: godmode=1, the local player takes no damage (F3 toggles)
             bool updateCheck = true;            // update_check=0: never ask GitHub for a newer build
+            bool shareLog = true;               // share_log=0: do not stream our log to the partner
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
@@ -90,6 +92,7 @@ namespace coop {
                  "; nametags = 1 shows your partner's name above their character\n"
                  "; friendlyfire = 1 lets your shots hurt your partner (the host's setting counts for both)\n"
                  "; update_check = 1 checks GitHub for a newer build at startup (F4 installs it; 0 = never check)\n"
+                 "; share_log = 1 sends your tlou2-coop.log to your partner while connected (0 = never)\n"
                  "name=Player\n"
                  "look=auto\n"
                  "join_ip=\n"
@@ -97,7 +100,8 @@ namespace coop {
                  "overlay=1\n"
                  "nametags=1\n"
                  "friendlyfire=0\n"
-                 "update_check=1\n";
+                 "update_check=1\n"
+                 "share_log=1\n";
         }
 
         void LoadConfig()
@@ -125,6 +129,7 @@ namespace coop {
                 else if (key == "friendlyfire")           g_cfg.friendlyFire = (val == "1");
                 else if (key == "godmode")                g_cfg.godMode = (val == "1");
                 else if (key == "update_check")           g_cfg.updateCheck = (val != "0");
+                else if (key == "share_log")              g_cfg.shareLog = (val != "0");
                 else if (key == "boot_task") {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
@@ -746,7 +751,7 @@ namespace coop {
             if (!g_hooksOn) { net::hooks::InstallCoopHooks(); g_hooksOn = true; }
             multiplayer = true;
             g_spawnFails = 0;
-            coop::enemies::Reset();
+            coop::enemies::Reset(); coop::logshare::Reset();
             coop::world::Reset();
             g_lastSpawnTry = -100.0f;
 
@@ -976,7 +981,7 @@ namespace coop {
                 g_where.loadAt = g_clock;
                 g_where.placed = false;
                 g_where.playerSince = g_clock;
-                coop::enemies::Reset();
+                coop::enemies::Reset(); coop::logshare::Reset();
                 coop::world::Reset();
                 TO1_LOG("[coop] host life %u -> reloading the host's task with it\n", g_where.life);
                 Flash("The host respawned - reloading with them...");
@@ -1116,7 +1121,7 @@ namespace coop {
                 net::session::Leave();
             }
             multiplayer = false;
-            coop::enemies::Reset();
+            coop::enemies::Reset(); coop::logshare::Reset();
             coop::world::Reset();
             g_where = WhereState{};
             g_hostFriendlyFire = false;
@@ -1964,6 +1969,7 @@ namespace coop {
         TickGuestLife();
         TickGodMode();
         TickPartnerAnimDiag();
+        coop::logshare::Tick(g_clock);
 
         // Guest save block: on while joined to someone else's game (or forced for testing).
         const bool guest = net::session::IsRunning() && !net::session::IsHost();
@@ -2025,6 +2031,8 @@ namespace coop {
     }
 
     bool IsPlacedWithHost() { return g_where.placed; }
+
+    bool ShareLog() { return g_cfg.shareLog; }
 
     bool FriendlyFire()
     {

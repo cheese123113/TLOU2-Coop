@@ -58,4 +58,9 @@ UNINSTALL
 Delete winmm.dll and tlou2-coop.ini (and winmm.dll.old if there is one; rename winmm.dll.bak
 back if you had one).
 
+LOGS
+While you are connected, each game sends its log (tlou2-coop.log) to the other player, whose
+game saves it in the game folder as tlou2-coop-partner.log. So whoever is fixing problems has
+both logs without anyone sending files. share_log=0 in tlou2-coop.ini stops sending yours.
+
 If something goes wrong, send tlou2-coop.log from the game folder.

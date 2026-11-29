@@ -25,6 +25,10 @@ exists. If there is one, the status line in the top-left corner says `UPDATE ...
 F4`; F4 downloads it and it loads the next time you start the game. Nothing is downloaded unless
 you press F4, and `update_check=0` in `tlou2-coop.ini` turns the check off.
 
+**Logs:** while connected, each game sends its `tlou2-coop.log` to the other player, whose game
+saves it as `tlou2-coop-partner.log` in the game folder, so one PC has both logs of a test.
+`share_log=0` in `tlou2-coop.ini` stops sending yours.
+
 To uninstall, delete `winmm.dll` and `tlou2-coop.ini` (and `winmm.dll.old` if there is one; rename
 `winmm.dll.bak` back if you had one).
 
