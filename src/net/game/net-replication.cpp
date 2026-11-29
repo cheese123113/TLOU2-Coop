@@ -888,9 +888,11 @@ namespace net::replication {
         // co-op status line and logged every 10 s.
         TickPing(dt);
         {
-            static float s_pingLogAt = 0.0f;
-            if (NowSec() >= s_pingLogAt) {
-                s_pingLogAt = NowSec() + 10.0f;
+            // wall clock: the match clock (NowSec) does not run in co-op
+            static ULONGLONG s_pingLogAt = 0;
+            const ULONGLONG nowMs = GetTickCount64();
+            if (nowMs >= s_pingLogAt) {
+                s_pingLogAt = nowMs + 10000;
                 for (NetPlayer& p : NetPlayers::Remotes())
                     if (p.PingMs() >= 0) TO1_LOG("[NET] ping to slot %d: %d ms\n", p.netSlot, p.PingMs());
             }

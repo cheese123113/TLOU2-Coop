@@ -563,6 +563,17 @@ static int EmitBlendTail(uint32_t* out, SnapNode& n, int slot) {
 // Diagnostics (copy jumps): per slot, clips resolved / not resolved (a missing clip is
 // replayed as the bind pose in its slot), and the last few missing clip names.
 static volatile long g_csOk[kMaxNetPlayers], g_csMiss[kMaxNetPlayers], g_csFeatherEmpty[kMaxNetPlayers];
+// Clips found that belong to ANOTHER skeleton than the copy's rig (e.g. a paired / execution
+// animation authored for a different rig): found, but they cannot drive this skeleton.
+static volatile long g_csForeign[kMaxNetPlayers];
+static volatile long g_csForeignIds[4];
+static volatile long g_csForeignIdx = 0;
+void NetTakeClipForeign(int slot, long* count, uint32_t* ids4)
+{
+    if (slot < 0 || slot >= kMaxNetPlayers) return;
+    *count = _InterlockedExchange(&g_csForeign[slot], 0);
+    for (int k = 0; k < 4; ++k) ids4[k] = static_cast<uint32_t>(_InterlockedExchange(&g_csForeignIds[k], 0));
+}
 static volatile uint64_t g_csMissIds[8];
 static volatile long g_csMissIdx = 0;
 void NetTakeClipStats(int slot, long* ok, long* miss, long* featherEmpty, uint64_t* ids8)
@@ -679,6 +690,13 @@ uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
                 if (p && rxSlot >= 0 && rxSlot < kMaxNetPlayers) _InterlockedIncrement(&g_csFoundOther[rxSlot]);
             }
             if (rxSlot >= 0 && rxSlot < kMaxNetPlayers) {
+                if (p && !repRig.ownRig && srcSkelId && San(g_localSkel) && srcSkelId != Rd<uint32_t>(g_localSkel + 52)) {
+                    _InterlockedIncrement(&g_csForeign[rxSlot]);
+                    // remember distinct foreign rig ids (best effort)
+                    bool known = false;
+                    for (int k = 0; k < 4; ++k) if (static_cast<uint32_t>(g_csForeignIds[k]) == srcSkelId) known = true;
+                    if (!known) g_csForeignIds[_InterlockedIncrement(&g_csForeignIdx) & 3] = static_cast<long>(srcSkelId);
+                }
                 if (p) _InterlockedIncrement(&g_csOk[rxSlot]);
                 else {
                     _InterlockedIncrement(&g_csMiss[rxSlot]);

@@ -2158,10 +2158,15 @@ namespace coop {
             fEmpty &= 0xFFFFF;
             long rIn = 0, rDec = 0, rRig = 0, rInv = 0;
             NetTakeRejectStats(p.netSlot, &rIn, &rDec, &rRig, &rInv);
-            if (cMiss == 0 && fail == 0 && native == 0 && !focus) continue;
+            long foreign = 0; uint32_t fIds[4] = {};
+            NetTakeClipForeign(p.netSlot, &foreign, fIds);
+            if (cMiss == 0 && fail == 0 && native == 0 && foreign == 0 && !focus) continue;
             ++s_lines;
             TO1_LOG("[partner-anim] slot %d lists in %ld (dropped %ld) | last %s: replayed %ld, FAILED %ld, torn %ld, held %ld, native %ld | clips found %ld, MISSING %ld, empty feathers %ld\n",
                 p.netSlot, rIn, rDec + rRig + rInv, focus ? "0.25 s" : "1 s", ok, fail, torn, hold, native, cOk, cMiss, fEmpty);
+            if (foreign > 0)
+                TO1_LOG("[partner-anim]   %ld clips of ANOTHER skeleton (rig ids %08X %08X %08X %08X) - they cannot drive the copy\n",
+                    foreign, fIds[0], fIds[1], fIds[2], fIds[3]);
             if (cMiss > 0)
                 TO1_LOG("[partner-anim]   missing clip ids: %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX\n",
                     static_cast<unsigned long long>(ids[0]), static_cast<unsigned long long>(ids[1]), static_cast<unsigned long long>(ids[2]),
