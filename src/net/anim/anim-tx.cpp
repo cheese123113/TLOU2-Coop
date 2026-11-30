@@ -9,6 +9,8 @@
 // ============================================================================
 #include "anim.hpp"
 #include "anim-internal.hpp"
+#include "net-debug.hpp"
+#include <algorithm>
 
 static const uint64_t SID_base = 0x9A7CE19BAA54C278ull; // SID("base")
 static uint64_t GetLayer(uint64_t obj, uint64_t nameSID) {
@@ -602,6 +604,13 @@ namespace animcodec {
     // So a keyframe is just a packet where every bit happens to be 1. No protocol bump.
     static uint64_t g_txKeyframeMs = 0;
     static bool     g_txForceDefs = false;   // set for one packet by NetGetLocalAnimCmds
+    // M3.61: a full keyframe (64 bits on EVERY reference at once) pushed player packets over
+    // the MTU. Each keyframe now re-defines a QUARTER of the indices (idx & 3 == phase), one
+    // every interval/4 -- the same full repair cycle and bandwidth, a quarter of the spike.
+    static uint32_t g_txKfPhase = 0;
+    // Bitstream bytes that fit one 1472 B datagram: minus the 12 B packet header, the 11 B
+    // AnimCmdPayload fixed part, and 16 B headroom for a relay header.
+    static constexpr uint16_t kAnimMtuBudgetBytes = 1472 - 12 - 11 - 16;
 
     void TxDictReset() {
         g_txCount = 0;
@@ -638,7 +647,7 @@ namespace animcodec {
 
         // Keyframe: define EVERY reference regardless of how many times it has been sent.
         // This is what makes a receiver that missed all 8 original copies recoverable.
-        if (g_txForceDefs) {
+        if (g_txForceDefs && (idx & 3u) == g_txKfPhase) {
             needDef = true;
             if (g_txPendN < TXPEND_MAX) g_txPend[g_txPendN++] = idx;
             return idx;
@@ -676,7 +685,7 @@ uint16_t NetGetLocalAnimCmds(uint8_t* out, uint16_t maxBytes,
     // If this frame then bails before the encode it stays armed, which is what we want --
     // we still owe a keyframe. It cannot stick on, because the timer is only stamped once
     // a keyframe has actually been encoded and returned.
-    g_txForceDefs = (nowMs - g_txKeyframeMs) >= kAnimKeyframeIntervalMs;
+    g_txForceDefs = (nowMs - g_txKeyframeMs) >= kAnimKeyframeIntervalMs / 4;   // a quarter each time
 
     // Snapshot the anim-thread capture buffer into a game-thread-private copy BEFORE encoding.
     // Encoding g_txCmd LIVE and bailing at the tail (return 0 -> send NOTHING) whenever the anim
@@ -707,10 +716,27 @@ uint16_t NetGetLocalAnimCmds(uint8_t* out, uint16_t maxBytes,
     if (outSkelId) *outSkelId = Rd<uint32_t>(skel + 52); // ArtItemSkeleton id
 
     uint8_t epoch = 0;
-    uint32_t bits = NetAnimEncode(txSnap, (uint32_t)n, out, maxBytes, &epoch);
+    // MTU first (M3.61): a packet over ~1472 B is split by IP, and losing either half loses the
+    // frame. Try the frame within one datagram; if a keyframe quarter does not fit, send the
+    // frame without it (the keyframe stays owed, next frame); only a frame that cannot fit at
+    // all goes out at full size as before.
+    static uint32_t s_fit = 0, s_kfLate = 0, s_big = 0, s_raw = 0, s_maxBytes = 0;
+    const uint16_t budget = (std::min)(maxBytes, kAnimMtuBudgetBytes);
+    uint32_t bits = NetAnimEncode(txSnap, (uint32_t)n, out, budget, &epoch);
+    if (bits == 0 && g_txForceDefs) {
+        g_txForceDefs = false;
+        ++s_kfLate;
+        bits = NetAnimEncode(txSnap, (uint32_t)n, out, budget, &epoch);
+    }
+    if (bits) ++s_fit;
+    else if (maxBytes > budget) {
+        bits = NetAnimEncode(txSnap, (uint32_t)n, out, maxBytes, &epoch);
+        if (bits) ++s_big;
+    }
     // txSnap is a stable private copy, so there is no mid-encode race to abort on.
 
     if (bits == 0) {
+        ++s_raw;
         // Packer refused (or ran out of room): ship the raw dwords instead. Same data,
         // old size. Correctness first -- the codec must never cost us a frame. NOTE the
         // raw dump carries NO dictionary definitions, so the pending budget must be
@@ -732,9 +758,18 @@ uint16_t NetGetLocalAnimCmds(uint8_t* out, uint16_t maxBytes,
     // A keyframe only counts once it has actually been encoded and is being returned for
     // transmission. Stamping it earlier would let a frame that bailed (packer refused,
     // no rig, oversized list) reset the timer without any definitions reaching the wire.
-    if (g_txForceDefs) g_txKeyframeMs = nowMs;
+    if (g_txForceDefs) { g_txKeyframeMs = nowMs; g_txKfPhase = (g_txKfPhase + 1u) & 3u; }
     g_txForceDefs = false;
 
+    s_maxBytes = (std::max)(s_maxBytes, (bits + 7u) / 8u);
+    static uint64_t s_statAt = 0;
+    if (nowMs - s_statAt >= 10000) {
+        if (s_statAt && (s_big || s_raw || s_kfLate))
+            TO1_LOG("[anim-tx] player frames last 10 s: %u fit one packet, %u too big (sent split), %u raw, %u keyframes postponed; biggest %u B\n",
+                s_fit, s_big, s_raw, s_kfLate, s_maxBytes);
+        s_statAt = nowMs;
+        s_fit = s_kfLate = s_big = s_raw = s_maxBytes = 0;
+    }
     return (uint16_t)bits;
 }
 

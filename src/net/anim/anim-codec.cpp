@@ -195,8 +195,11 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
             PutRef(w, *reinterpret_cast<const uint64_t*>(&c[2]));
             PutSlot(w, c[4], top);                            // top-relative: 2 bits, else 8
             PutPhase(w, c[5]);                                // Q8.8: 17 bits, else 33 exact
-            // the engine's own d1 (7-dword form): 1 bit present, then 1 bit small (8) / 32
-            if (sz == 7) {
+            // the engine's own d1 (7-dword form): 1 bit present, then 1 bit small (8) / 32.
+            // d1 == 0 goes as "absent": the decoder then builds the 6-dword clip, whose d1 the
+            // replay also sets to 0 -- same result, 9 bits less per clip (most clips have 0;
+            // M3.59 log: player packets over the MTU since the 7-dword form).
+            if (sz == 7 && c[6] != 0u) {
                 w.put(1, 1);
                 if (c[6] < 256u) { w.put(1, 1); w.put(c[6], 8); }
                 else             { w.put(0, 1); w.put(c[6], 32); }

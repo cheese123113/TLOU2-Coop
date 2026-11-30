@@ -821,11 +821,19 @@ namespace coop {
         uint64_t g_hostShortGoneAtMs = 0;              // host player came back after a short gap
         uint64_t g_puppetLostAtMs = 0;                 // our partner copy vanished with the level
 
+        // After the host's world went back to a checkpoint, the partner's game still runs the
+        // old fight until our "reload" reaches it: kills, damage and hits from it would land on
+        // the fresh enemies (M3.59 test: a partner execution killed a respawned enemy 2.7 s
+        // after the restart). Their enemy events are ignored this long.
+        constexpr uint64_t kRestartFenceMs = 6000;
+        uint64_t g_restartFenceUntilMs = 0;
+
         void BumpHostLife(const char* why)
         {
             static float s_lastBump = -100.0f;              // one count per event, even if several signals fire
             if (g_clock - s_lastBump <= 5.0f) return;
             s_lastBump = g_clock;
+            g_restartFenceUntilMs = GetTickCount64() + kRestartFenceMs;
             ++g_hostLife;
             g_nextWhere = 0.0f;                          // tell the partner right away
             coop::world::OnHostWorldReset();             // taken pickups / opened doors since the checkpoint are back
@@ -2702,6 +2710,7 @@ namespace coop {
         CoopHurtEvent e;
         memcpy(&e, data, sizeof(e));
         if (!(e.amount > 0.0f) || e.amount > 1.0e5f) return;
+        if (InRestartFence("an enemy hit from the partner's game")) return;
         const StringId64 enemy = static_cast<StringId64>(e.attacker);
         if (enemy && ENTITY::DOES_EXIST(enemy) && g_pendingHurts.size() < 32) {
             if (const uint64_t ray = KickLosRay(enemy)) {
@@ -2723,6 +2732,20 @@ namespace coop {
     void Notify(const char* msg)
     {
         if (msg && msg[0]) Flash(msg);
+    }
+
+    bool InRestartFence(const char* what)
+    {
+        if (!net::session::IsHost() || !g_restartFenceUntilMs) return false;
+        const uint64_t nowMs = GetTickCount64();
+        if (nowMs >= g_restartFenceUntilMs) return false;
+        static uint64_t s_loggedAt = 0;
+        if (nowMs - s_loggedAt > 500) {
+            s_loggedAt = nowMs;
+            TO1_LOG("[coop] ignored %s: the host just restarted (%.1f s left)\n", what,
+                (g_restartFenceUntilMs - nowMs) / 1000.0);
+        }
+        return true;
     }
 
     void OnPartnerPuppetLostWithLevel()

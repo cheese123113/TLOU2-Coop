@@ -1104,6 +1104,7 @@ namespace coop::enemies {
     void OnEvent(uint8_t senderSlot, const uint8_t* data, uint8_t size)
     {
         const size_t n = size / sizeof(CoopEnemyEntry);
+        if (n && coop::InRestartFence("enemy damage / kills from the partner")) return;
         for (size_t i = 0; i < n; ++i) {
             CoopEnemyEntry e;
             memcpy(&e, data + i * sizeof(CoopEnemyEntry), sizeof(e));
