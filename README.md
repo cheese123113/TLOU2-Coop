@@ -108,7 +108,7 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 | Maybe | Theater versus mode: the Abby vs Ellie fight played by the two players against each other (host as Abby, partner as Ellie, the AI Ellie removed, player-vs-player damage on) | idea |
 
 Test keys still in the builds (will be removed): **F10** spawns a test copy of yourself that copies your animation (what your partner sees)
-(Shift+F10: save-block test), **Shift+F6** an animation mirror test (the 2nd nearest enemy copies the nearest one's animation), **F2** makes enemies ignore you (blind and deaf; F2 again undoes it). **F3** god mode: you take no damage (**Shift+F3** gives 3 trap mines) (F3 again undoes it; `godmode=1` in tlou2-coop.ini starts with it on). `boot_task=<node>/<task>` in tlou2-coop.ini loads that story part straight from the main menu, with saving off, **F9** writes a spawner dump to the log (Shift+F9: chapter reload
+(Shift+F10: save-block test), **Shift+F6** an animation mirror test (the 2nd nearest enemy copies the nearest one's animation), **F2** makes enemies ignore you (blind and deaf; F2 again undoes it). **F3** god mode: you take no damage (**Shift+F3** gives 3 trap mines, **Shift+F4** tries the enemy aim functions on the nearest enemy) (F3 again undoes it; `godmode=1` in tlou2-coop.ini starts with it on). `boot_task=<node>/<task>` in tlou2-coop.ini loads that story part straight from the main menu, with saving off, **F9** writes a spawner dump to the log (Shift+F9: chapter reload
 test), **F11** switches the partner copy to the old (pre-M3.39) animation playback, for comparing (testing).
 
 ## Building

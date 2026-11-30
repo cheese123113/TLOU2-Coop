@@ -1904,7 +1904,17 @@ namespace coop {
         }
 
         const float dt = TIME::GET_DELTA_TIME();
-        if (dt > 0.0f && dt < 1.0f) g_clock += dt;
+        // Co-op timers (where-I-am broadcasts, joining, status) run on real time when the game's
+        // own clock stands still -- pause menu, tabbed out -- so a partner can join a paused host.
+        {
+            static LARGE_INTEGER s_freq{}, s_last{};
+            LARGE_INTEGER now; QueryPerformanceCounter(&now);
+            if (!s_freq.QuadPart) { QueryPerformanceFrequency(&s_freq); s_last = now; }
+            const float realDt = static_cast<float>(static_cast<double>(now.QuadPart - s_last.QuadPart) / static_cast<double>(s_freq.QuadPart));
+            s_last = now;
+            if (dt > 0.0f && dt < 1.0f) g_clock += dt;
+            else if (realDt > 0.0f && realDt < 1.0f) g_clock += realDt;
+        }
 
         if (GameFocused()) {
             if (Pressed(VK_F7)) {
@@ -1965,7 +1975,30 @@ namespace coop {
                 TO1_LOG("[coop] F11: old clip word (before M3.39) %s\n", g_animClipD1Zero ? "ON" : "OFF");
                 Flash(g_animClipD1Zero ? "F11: OLD animation playback (compare)" : "F11: normal animation playback");
             }
-            if (Pressed(VK_F4) && !(GetAsyncKeyState(VK_MENU) & 0x8000)
+            if (Pressed(VK_F4) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && ENTITY::DOES_EXIST(SID("player"))) {
+                // Shift+F4 (testing): try the aim functions on the nearest enemy, once, to learn
+                // whether they take these inputs (they will drive the partner's enemy copies).
+                const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
+                StringId64 best = 0; float bestD = 1.0e9f;
+                for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                    if (!npc || !ENTITY::DOES_EXIST(npc)) continue;
+                    const Transform t = LOCATOR::GET_TRANSFORM(npc);
+                    const float dx = t.Position.x - me.Position.x, dz = t.Position.z - me.Position.z;
+                    const float d = dx * dx + dz * dz;
+                    if (d < bestD) { bestD = d; best = npc; }
+                }
+                if (best) {
+                    TO1_LOG("[aimtest] nearest enemy %016llX at %.1f m -- calling npc-get-target-entity-object\n",
+                        static_cast<unsigned long long>(best), std::sqrt(bestD));
+                    const uint64_t tgt = DC::Call<"npc-get-target-entity-object">(best);
+                    TO1_LOG("[aimtest]   target = %016llX -- calling npc-aim-at-object(enemy, player)\n", static_cast<unsigned long long>(tgt));
+                    const uint64_t r = DC::Call<"npc-aim-at-object">(best, SID("player"));
+                    TO1_LOG("[aimtest]   npc-aim-at-object returned %llX (no crash)\n", static_cast<unsigned long long>(r));
+                    Flash("Shift+F4: aim test done (see log)");
+                }
+                else Flash("Shift+F4: no enemy found");
+            }
+            else if (Pressed(VK_F4) && !(GetAsyncKeyState(VK_MENU) & 0x8000)
                 && coop::update::GetState() == coop::update::State::Available) {
                 coop::update::StartDownload();
                 TO1_LOG("[coop] F4: downloading %s\n", coop::update::LatestName());
