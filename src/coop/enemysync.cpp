@@ -45,7 +45,7 @@ namespace coop::enemies {
         };
         std::unordered_map<StringId64, Known> g_known;
         float g_dmgAccum = 0.0f;
-        constexpr float kDamageInterval = 0.1f;            // 10 Hz
+        constexpr float kDamageInterval = 1.0f / 30.0f;    // 30 Hz: a kill reaches the partner at most ~33 ms after it happens here
 
         void FlushDamage(std::vector<CoopEnemyEntry>& out)
         {
@@ -185,7 +185,9 @@ namespace coop::enemies {
         }
 
         // TickDamage holds back the kill of the enemy whose finisher death is still streaming.
-        bool KillReportHeld(StringId64 npc) { return npc && npc == g_txAnimNpc; }
+        // (No longer used: holding the kill until the death animation ended made melee kills reach
+        // the partner 0.5-1.8 s late. A kill is now sent the moment it happens, see below.)
+        bool KillReportHeld(StringId64) { return false; }
 
         void TickTxEnemyAnim()
         {
@@ -211,17 +213,19 @@ namespace coop::enemies {
             if (g_clock > g_txAnimUntil) { StopTxEnemyAnim("reaction window over"); return; }
             if (!ENTITY::DOES_EXIST(g_txAnimNpc)) { StopTxEnemyAnim("gone"); return; }
             if (IsDead(g_txAnimNpc)) {
-                if (g_txAnimDeadSince < 0.0f) {
-                    g_txAnimDeadSince = g_clock;
-                    g_txAnimUntil = (std::max)(g_txAnimUntil, g_txAnimHitAt + kFinisherSec);
-                    const Transform tv = LOCATOR::GET_TRANSFORM(g_txAnimNpc), tp = LOCATOR::GET_TRANSFORM(SID("player"));
-                    const float dx = tv.Position.x - tp.Position.x, dz = tv.Position.z - tp.Position.z;
-                    TO1_LOG("[enemy-anim] %016llX died from the hit -> streaming its death animation too (finisher), kill report held | victim %.2f m from you (at %.2f %.2f %.2f, you at %.2f %.2f %.2f)\n",
-                        static_cast<unsigned long long>(g_txAnimNpc), std::sqrt(dx * dx + dz * dz),
-                        tv.Position.x, tv.Position.y, tv.Position.z, tp.Position.x, tp.Position.y, tp.Position.z);
+                // Killed by our hit: tell the partner NOW (not on the next damage tick, and not
+                // after the death animation), so it dies on their screen at the same moment.
+                const StringId64 npc = g_txAnimNpc;
+                Known& k = g_known[npc];
+                if (!k.dead) {
+                    std::vector<CoopEnemyEntry> kill{ { npc, 0.0f, 1 } };
+                    FlushDamage(kill);
+                    k.dead = true;
+                    k.health = 0.0f;
+                    TO1_LOG("[enemies] local kill %016llX (our melee hit) -> sent at once\n", static_cast<unsigned long long>(npc));
                 }
-                if (g_clock - g_txAnimLastList > kFinisherIdleStop) { StopTxEnemyAnim("death animation over"); return; }
-                if (g_clock - g_txAnimDeadSince > 0.3f && IsRagdolling(g_txAnimNpc)) { StopTxEnemyAnim("went ragdoll"); return; }
+                StopTxEnemyAnim("killed by the hit");
+                return;
             }
 
             static CoopEnemyAnimPayload pkt;

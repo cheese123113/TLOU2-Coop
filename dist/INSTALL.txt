@@ -38,8 +38,8 @@ WHAT WORKS IN THIS TEST
   items picked up since the checkpoint come back for both.
 - Melee: an enemy your partner hits with melee plays the same reaction on your screen as on
   theirs (its animation is copied for 2 seconds after each hit, whatever the weapon).
-  Finishers (stealth kills, executions): the enemy's death animation is copied too, and it only
-  dies on your screen once that animation is over (new in M3.25, untested).
+  A kill (gunshot, melee, finisher) reaches the other screen at once: the enemy dies there at
+  the same moment (from M3.38).
 - Enemies see and attack both players; their hits on your partner's character hurt your partner.
   A gunshot only counts if the enemy that fired has a clear line to you on YOUR screen, so
   cover you are behind in your own game protects you (new in M3.36).
