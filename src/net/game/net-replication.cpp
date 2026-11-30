@@ -905,7 +905,10 @@ namespace net::replication {
                 s_partnerStale[p.netSlot] = false;
                 if (p.spawned && !p.dead) DropPuppet(p, "partner was silent (loading screen) and is back");
             }
-            if (p.spawned && !p.dead && !p.Exists()) DropPuppet(p, "its entity is gone (level reload)");
+            if (p.spawned && !p.dead && !p.Exists()) {
+                DropPuppet(p, "its entity is gone (level reload)");
+                coop::OnPartnerPuppetLostWithLevel();
+            }
 
             NetSetSlotStreamAlive(p.netSlot,
                 p.spawned && p.hasState && !p.animDetached &&

@@ -64,6 +64,8 @@ namespace coop {
     // failed (retries every few seconds instead of every frame).
     bool CanSpawnPartner();
     void OnPartnerSpawnAttempt(bool ok);
+    // Our copy of the partner vanished with the level (a reload / restart unloads it).
+    void OnPartnerPuppetLostWithLevel();
 
     // Spawn the partner puppet with `look` at the given frame from an NPC spawner borrowed
     // from the loaded campaign level. 0 on failure (the log says why).

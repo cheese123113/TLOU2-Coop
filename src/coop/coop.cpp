@@ -818,6 +818,19 @@ namespace coop {
         //  - a real reload: a new player process AND the position jumped > 15 m at that moment.
         float   g_hostDeadSince = -1.0f;
         Vector3 g_hostLastPos{};
+        uint64_t g_hostShortGoneAtMs = 0;              // host player came back after a short gap
+        uint64_t g_puppetLostAtMs = 0;                 // our partner copy vanished with the level
+
+        void BumpHostLife(const char* why)
+        {
+            static float s_lastBump = -100.0f;              // one count per event, even if several signals fire
+            if (g_clock - s_lastBump <= 5.0f) return;
+            s_lastBump = g_clock;
+            ++g_hostLife;
+            g_nextWhere = 0.0f;                          // tell the partner right away
+            coop::world::OnHostWorldReset();             // taken pickups / opened doors since the checkpoint are back
+            TO1_LOG("[coop] host %s -> life %u\n", why, g_hostLife);
+        }
 
         void TrackHostLife()
         {
@@ -828,6 +841,10 @@ namespace coop {
             // nearly the same spot, so the 15 m jump test below misses it. Count a player that was
             // SEEN missing for at least 0.7 s and is back. (Real time, and only gaps we watched
             // start: a frozen game while tabbed out never shows a missing player.)
+            // M3.59 test: the game barely ticks during that loading screen, so a restart showed
+            // the player missing for only 0.4 s. A short gap counts too when our copy of the
+            // partner vanished with the level within 3 s of it (OnPartnerPuppetLostWithLevel) --
+            // the two together only happen on a reload.
             static uint64_t s_goneSinceMs = 0;
             static bool     s_hadPlayer = false;
             const uint64_t nowMs = GetTickCount64();
@@ -839,7 +856,10 @@ namespace coop {
             if (s_goneSinceMs) {
                 goneMs = nowMs - s_goneSinceMs;
                 s_goneSinceMs = 0;
-                if (goneMs >= 200) TO1_LOG("[coop] host player was gone for %.1f s\n", goneMs / 1000.0);
+                if (goneMs >= 150) {
+                    g_hostShortGoneAtMs = nowMs;
+                    TO1_LOG("[coop] host player was gone for %.2f s\n", goneMs / 1000.0);
+                }
             }
             s_hadPlayer = true;
 
@@ -848,6 +868,8 @@ namespace coop {
 
             const char* why = nullptr;
             if (goneMs >= 700) why = "restarted / reloaded (loading screen)";
+            else if (goneMs >= 150 && g_puppetLostAtMs && nowMs - g_puppetLostAtMs < 3000)
+                why = "restarted / reloaded (player gone + partner copy unloaded)";
             if (hp <= 0) {
                 if (g_hostDeadSince < 0.0f) g_hostDeadSince = g_clock;
                 if (g_clock - g_hostDeadSince >= 0.5f) g_hostWasDead = true;
@@ -869,14 +891,7 @@ namespace coop {
             g_hostProc = proc;
             g_hostLastPos = pos;
 
-            static float s_lastBump = -100.0f;              // one count per event, even if both signals fire
-            if (why && g_clock - s_lastBump > 5.0f) {
-                s_lastBump = g_clock;
-                ++g_hostLife;
-                g_nextWhere = 0.0f;                          // tell the partner right away
-                coop::world::OnHostWorldReset();             // taken pickups / opened doors since the checkpoint are back
-                TO1_LOG("[coop] host %s -> life %u\n", why, g_hostLife);
-            }
+            if (why) BumpHostLife(why);
         }
 
         void TickWhereHost()
@@ -2708,6 +2723,17 @@ namespace coop {
     void Notify(const char* msg)
     {
         if (msg && msg[0]) Flash(msg);
+    }
+
+    void OnPartnerPuppetLostWithLevel()
+    {
+        if (!net::session::IsHost()) return;
+        const uint64_t nowMs = GetTickCount64();
+        g_puppetLostAtMs = nowMs;
+        TO1_LOG("[coop] our copy of the partner was unloaded with the level\n");
+        // the host player's short gap may have been seen first (TrackHostLife checks the other order)
+        if (g_hostShortGoneAtMs && nowMs - g_hostShortGoneAtMs < 3000)
+            BumpHostLife("restarted / reloaded (player gone + partner copy unloaded)");
     }
 
     bool CanSpawnPartner()
