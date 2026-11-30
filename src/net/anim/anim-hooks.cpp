@@ -226,17 +226,21 @@ static uintptr_t __fastcall hk_CreateAnimCmds(uintptr_t a1, uintptr_t a2, uintpt
     // SENDER: run the original, then snapshot the local player's inner list.
     bool isLocal = (a1 && a1 == g_localAC);
     const bool isEnemySrc = (a1 && a1 == g_enemyCapAC);    // co-op: the enemy being streamed
+    const bool isCombatSrc = (a1 && a1 == g_combatCapAC);  // co-op: the enemy fighting the partner
     if (isLocal) {
         // the player's own ArtItemSkeleton, for skeleton-matched feather masks on replay
         g_localSkel = Rd<uintptr_t>(a2);
     }
     if (isEnemySrc) g_enemyCapSkel = Rd<uintptr_t>(a2);
-    uint32_t cursorIn = (isLocal || isEnemySrc) ? Rd<uint32_t>(a3 + 12) : 0;
+    if (isCombatSrc) g_combatCapSkel = Rd<uintptr_t>(a2);
+    uint32_t cursorIn = (isLocal || isEnemySrc || isCombatSrc) ? Rd<uint32_t>(a3 + 12) : 0;
     uintptr_t r = g_hkCreateAnimCmds.call<uintptr_t>(a1, a2, a3);
     if (isLocal)
         CaptureLocalList(a3, cursorIn, Rd<uint32_t>(a3 + 12));
     else if (isEnemySrc)
         CaptureLocalList(a3, cursorIn, Rd<uint32_t>(a3 + 12), &g_txEnemy);
+    if (isCombatSrc && !isLocal && !isEnemySrc)
+        CaptureLocalList(a3, cursorIn, Rd<uint32_t>(a3 + 12), &g_txCombat);
     return r;
 }
 

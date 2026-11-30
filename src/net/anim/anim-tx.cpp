@@ -64,6 +64,9 @@ struct TxChan {
 };
 TxChan g_txEnemy;
 volatile uintptr_t g_enemyCapAC = 0, g_enemyCapSkel = 0;
+// and one more for the enemy fighting the partner (combat animation streaming, host -> partner)
+TxChan g_txCombat;
+volatile uintptr_t g_combatCapAC = 0, g_combatCapSkel = 0;
 
 // Diagnostics (copy jumps): player captures, and how often a capture's length differs from
 // the previous one by more than a quarter (two different lists alternating would show here).
@@ -205,7 +208,7 @@ static void NotePluginDropped(int chan, uint64_t sid)
 }
 
 void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxChan* ch) {
-    const int tsChan = (ch == &g_txEnemy) ? 1 : 0;
+    const int tsChan = (ch == nullptr) ? 0 : 1;           // 0 = the player, 1 = an enemy channel
     uint32_t tlClips = 0, tlEmpties = 0;
     bool tlPlant = false;
     _InterlockedIncrement(&g_tsFrames[tsChan]);
@@ -462,26 +465,40 @@ void NetSetEnemyCaptureSource(uint64_t objSid)
     }
 }
 
-// The enemy channel's newest list as a RAW packet (the codec's raw-dword format: no shared
+void NetSetCombatCaptureSource(uint64_t objSid)
+{
+    uintptr_t ac = 0;
+    if (objSid) {
+        const uint64_t obj = DcManager::LookupObject(objSid);
+        if (obj) ac = Rd<uintptr_t>((uintptr_t)obj + GO_ANIMCONTROL);
+    }
+    if (!San(ac)) ac = 0;
+    if (ac != g_combatCapAC) {
+        g_combatCapAC = ac;
+        TxPublishTo(&g_txCombat, nullptr, 0);
+    }
+}
+
+// An enemy channel's newest list as a RAW packet (the codec's raw-dword format: no shared
 // dictionary, so it can go to any receiver slot without definitions). 0 = nothing this frame.
-uint16_t NetGetEnemyAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId)
+static uint16_t ChanAnimCmdsRaw(TxChan& ch, uintptr_t capAC, uintptr_t capSkel, uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId)
 {
     if (outSkelId) *outSkelId = 0;
-    if (!g_animSyncEnabled || !g_enemyCapAC) return 0;
+    if (!g_animSyncEnabled || !capAC) return 0;
     static uint32_t snap[kMaxAnimCmdDwords];
     long n = 0;
     for (int tries = 0; ; ++tries) {
-        const uint32_t gen0 = g_txEnemy.gen.load(std::memory_order_acquire);
+        const uint32_t gen0 = ch.gen.load(std::memory_order_acquire);
         if (!(gen0 & 1u)) {
-            n = g_txEnemy.len;
+            n = ch.len;
             if (n <= 0 || n > (long)kMaxAnimCmdDwords) return 0;
-            memcpy(snap, g_txEnemy.cmd, (size_t)n * 4);
+            memcpy(snap, ch.cmd, (size_t)n * 4);
             std::atomic_thread_fence(std::memory_order_acquire);
-            if (g_txEnemy.gen.load(std::memory_order_relaxed) == gen0) break;
+            if (ch.gen.load(std::memory_order_relaxed) == gen0) break;
         }
         if (tries >= 7) return 0;
     }
-    const uintptr_t skel = (uintptr_t)g_enemyCapSkel;
+    const uintptr_t skel = capSkel;
     if (!San(skel)) return 0;
     if (outSkelId) *outSkelId = Rd<uint32_t>(skel + 52);
     animcodec::BitW w(out, maxBytes);                // the codec's own writer (MSB-first), raw format
@@ -489,6 +506,14 @@ uint16_t NetGetEnemyAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSk
     for (long k = 0; k < n; ++k) w.put(snap[k], 32);
     if (!w.ok) return 0;
     return (uint16_t)w.pos;
+}
+uint16_t NetGetEnemyAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId)
+{
+    return ChanAnimCmdsRaw(g_txEnemy, g_enemyCapAC, g_enemyCapSkel, out, maxBytes, outSkelId);
+}
+uint16_t NetGetCombatAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId)
+{
+    return ChanAnimCmdsRaw(g_txCombat, g_combatCapAC, g_combatCapSkel, out, maxBytes, outSkelId);
 }
 
 // spinea..neck local quats of any character (what NetCaptureLocalAnim reads for the player)
