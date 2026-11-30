@@ -2330,35 +2330,23 @@ namespace coop {
         // test), so planting is seen from the trap mine count instead: when it drops by one, one
         // was planted at our feet. 0.8 s later (the planting animation) its spot -- our position
         // plus 0.45 m forward -- goes to the partner, whose game drops the same mine there.
+        // Trap mines are planted through no path the mod can hook and their count is not where
+        // get-total-ammo looks (M3.42-M3.48 tests). What IS seen is the planting animation in our
+        // own animation capture: when it starts, a mine goes down in front of us; when it ends
+        // (no planting frame for 0.3 s), the spot -- our position plus 0.45 m forward -- goes to
+        // the partner, whose game drops the same mine there.
         void TickMineCount()
         {
-            if (!ENTITY::DOES_EXIST(SID("player"))) return;   // menus / loading: no inventory to read
-            static int64_t s_last[1] = { -2 };
-            static float   s_pendingAt = -1.0f;
-            // Which counter holds the trap mine count is not known (get-total-ammo alone did not
-            // move when one was planted): the two the mod already calls safely elsewhere, logged
-            // on every change; a drop by one in either counts as a plant. (M3.46 also tried
-            // get-ammo and get-inventory-item-quantity -- the game crashed at once.)
-            // (M3.47: player-inventory-get-item-quantity crashed the game while a level loaded.)
-            const StringId64 mine = SID("trap-bomb");
-            uint64_t raw[1] = { DC::Call<"get-total-ammo">(mine) };
-            static const char* kNames[1] = { "get-total-ammo" };
-            bool planted = false;
-            for (int k = 0; k < 1; ++k) {
-                // raw value as an int64 (no filtering: what it returns for trap mines is unknown)
-                const int64_t n = static_cast<int64_t>(raw[k]);
-                if (n != s_last[k]) {
-                    static int s_logged = 0;
-                    if (s_logged++ < 40)
-                        TO1_LOG("[placed] trap mine count via %s: %lld -> %lld (raw %llX)\n", kNames[k],
-                            static_cast<long long>(s_last[k]), static_cast<long long>(n), static_cast<unsigned long long>(raw[k]));
-                    if (s_last[k] >= 0 && n >= 0 && n < 1000 && n == s_last[k] - 1) planted = true;
-                    s_last[k] = n;
-                }
+            static bool  s_planting = false;
+            static float s_lastPlantFrame = -10.0f;
+            if (NetTakePlantMineFrames() > 0) {
+                if (!s_planting) TO1_LOG("[placed] trap mine planting animation started\n");
+                s_planting = true;
+                s_lastPlantFrame = g_clock;
             }
-            if (planted && s_pendingAt < 0.0f) s_pendingAt = g_clock + 0.8f;
-            if (s_pendingAt < 0.0f || g_clock < s_pendingAt) return;
-            s_pendingAt = -1.0f;
+            if (!s_planting || g_clock - s_lastPlantFrame < 0.3f) return;
+            s_planting = false;
+            if (!ENTITY::DOES_EXIST(SID("player"))) return;
             const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
             const Quaternion& q = me.Rotation;
             // forward (+Z) rotated by the player's rotation

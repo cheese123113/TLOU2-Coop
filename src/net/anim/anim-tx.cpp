@@ -158,6 +158,18 @@ void NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, 
 // (only blank / bind-pose producers -- the pose then comes from something we do not ship), and
 // which plugin steps were dropped (by SID, with counts).
 static volatile long g_tlLists[2], g_tlNoClip[2], g_tlEmpties[2];
+// Trap mine planting: the planting animations (Ellie / Abby, standing / crouched / prone). Planting
+// goes through no throw / spawn path the mod can hook, but its animation is in our capture.
+static const uint64_t kPlantMineAnims[] = {
+    SID("ellie-plant-trap-mine-ref"), SID("ellie-plant-trap-mine-part"), SID("ellie-plant-trap-mine-add"), SID("ellie-plant-trap-mine-gesture"),
+    SID("ellie-crouch-plant-trap-mine-ref"), SID("ellie-crouch-plant-trap-mine-part"), SID("ellie-crouch-plant-trap-mine-add"), SID("ellie-crouch-plant-trap-mine-gesture"),
+    SID("ellie-prone-plant-trap-mine-ref"), SID("ellie-prone-plant-trap-mine-part"), SID("ellie-prone-plant-trap-mine-add"), SID("ellie-prone-plant-trap-mine-gesture"),
+    SID("abby-plant-trap-mine-ref"), SID("abby-plant-trap-mine-part"), SID("abby-plant-trap-mine-add"), SID("abby-plant-trap-mine-gesture"),
+    SID("abby-crouch-plant-trap-mine-ref"), SID("abby-crouch-plant-trap-mine-part"), SID("abby-crouch-plant-trap-mine-add"), SID("abby-crouch-plant-trap-mine-gesture"),
+    SID("abby-prone-plant-trap-mine-ref"), SID("abby-prone-plant-trap-mine-part"), SID("abby-prone-plant-trap-mine-add"), SID("abby-prone-plant-trap-mine-gesture"),
+};
+static volatile long g_plantMineFrames = 0;     // captured player frames that contained a planting clip
+long NetTakePlantMineFrames() { return _InterlockedExchange(&g_plantMineFrames, 0); }
 static volatile long g_tlD1Set[2], g_tlD1Last[2];
 void NetTakeTxClipD1(int chan, long* count, long* last)
 {
@@ -195,6 +207,7 @@ static void NotePluginDropped(int chan, uint64_t sid)
 void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxChan* ch) {
     const int tsChan = (ch == &g_txEnemy) ? 1 : 0;
     uint32_t tlClips = 0, tlEmpties = 0;
+    bool tlPlant = false;
     _InterlockedIncrement(&g_tsFrames[tsChan]);
     if (cursorOut <= cursorIn) { TxPublishTo(ch, nullptr, 0); return; }
     uint32_t n = cursorOut - cursorIn;
@@ -230,6 +243,11 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             ++tlClips;
             if (t[i + 1] != 0) { _InterlockedIncrement(&g_tlD1Set[tsChan]); _InterlockedExchange(&g_tlD1Last[tsChan], static_cast<long>(t[i + 1])); }
             uintptr_t p = (uintptr_t)(*reinterpret_cast<uint64_t*>(&t[i + 2]));
+            // the planting check also looks at the clip BEFORE the overlay remap
+            if (tsChan == 0 && San(p)) {
+                const uint64_t raw0 = Rd<uint64_t>(p + ANIM_NAMEID);
+                for (uint64_t pm : kPlantMineAnims) if (pm == raw0) { tlPlant = true; break; }
+            }
             // ND resolves the ANIM OVERLAY before reading the identity (0x1409E27E1), so their
             // wire carries the post-overlay anim. Shipping the raw pointer's fields instead is
             // the leading suspect for the residual clip-resolve failures: an overlaid clip is
@@ -241,6 +259,8 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
                 if (San(r)) p = r;
             }
             uint64_t  nameId = San(p) ? Rd<uint64_t>(p + ANIM_NAMEID) : 0;
+            if (tsChan == 0 && nameId)
+                for (uint64_t pm : kPlantMineAnims) if (pm == nameId) { tlPlant = true; break; }
             memcpy(&out[o], &t[i], (size_t)sz * 4);
             if (nameId && sz == 6) {
                 // wire form: 7 dwords, the engine's own d1 kept in d6 (d1 then carries the skelId)
@@ -386,6 +406,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
     if (CmdOp(out[o - 2]) != OP_TERM) { TxPublishTo(ch, nullptr, 0); return; }  // 0x04 must be last
 
     _InterlockedIncrement(&g_tlLists[tsChan]);
+    if (tlPlant) _InterlockedIncrement(&g_plantMineFrames);
     if (tlClips == 0) _InterlockedIncrement(&g_tlNoClip[tsChan]);
     if (tlEmpties) _InterlockedExchangeAdd(&g_tlEmpties[tsChan], static_cast<long>(tlEmpties));
 

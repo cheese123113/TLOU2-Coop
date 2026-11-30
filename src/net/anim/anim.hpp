@@ -62,6 +62,7 @@ bool     NetGetObjectSpine(uint64_t objSid, float* spine20);
 bool     NetGetObjectJoints(uint64_t objSid, int count, float* out);   // diagnostics: first joints, 8 floats each
 void     NetTakePostAnimStats(int slot, long* frames, long* bigPost, float* maxPostDeg, long* bigPre, float* maxPreDeg);
 void     NetResetPostAnimLog();
+long     NetTakePlantMineFrames();   // local player frames with a trap-mine planting animation since the last call
 void     NetTakeTxListStats(int chan, long* lists, long* noClip, long* empties, uint64_t* sids8, long* counts8);   // chan 0 player, 1 enemy
 void     NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, long* unnamed, long* dropped, long* lastUnknownOp);   // chan 0 player, 1 enemy
 void     NetTakeRootStats(int slot, long* jumps, float* maxMoveM, float* maxTurnDeg);
