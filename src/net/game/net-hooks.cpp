@@ -1044,14 +1044,21 @@ namespace net::hooks {
     }
 
     static SafetyHookInline g_hkSpawnProjectile;
+    static bool g_spawnHookForMp = false;   // true when the multiplayer hook set installed it (barrel check)
     static void __fastcall hk_SpawnProjectile(uintptr_t weapon, uintptr_t spawnInfo, uintptr_t* outProcess)
     {
         g_hkSpawnProjectile.fastcall<void>(weapon, spawnInfo, outProcess);
         if (!weapon || !outProcess || !*outProcess) return;
         const uintptr_t local = NetPlayers::LocalPtr();
-        if (local && *reinterpret_cast<uint32_t*>(weapon + 0xDB0 + 0x48) ==
-            *reinterpret_cast<uint32_t*>(local + 0x94))
-            gameplay::barrelcheck::LatchProjectile(*outProcess);
+        bool mine = false;
+        __try {
+            mine = local && *reinterpret_cast<uint32_t*>(weapon + 0xDB0 + 0x48) == *reinterpret_cast<uint32_t*>(local + 0x94);
+        }
+        __except (EXCEPTION_EXECUTE_HANDLER) { mine = false; }
+        if (!mine) return;
+        if (g_spawnHookForMp) gameplay::barrelcheck::LatchProjectile(*outProcess);
+        // co-op: something our character spawned (arrow, trap mine, ...) -> placed-item sync
+        coop::NoteLocalProjectileSpawn(net::engine::GetPlayerWeaponId(local), *outProcess);
     }
 
     static SafetyHookInline g_hkVoxMute;
@@ -1247,7 +1254,9 @@ namespace net::hooks {
 
         g_hkShot = safetyhook::create_mid(reinterpret_cast<void*>(g_base + 0x1182D5B), hk_Shot);
         g_hkWeapon_EmitProjectile = safetyhook::create_mid(reinterpret_cast<void*>(g_base + 0x118CEF0), hkWeapon_EmitProjectile);
-        g_hkSpawnProjectile = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x118F920), reinterpret_cast<void*>(hk_SpawnProjectile));
+        if (!g_hkSpawnProjectile)
+            g_hkSpawnProjectile = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x118F920), reinterpret_cast<void*>(hk_SpawnProjectile));
+        g_spawnHookForMp = true;
         g_dFireCue = 0;
         g_hkFireCue = safetyhook::create_mid(reinterpret_cast<void*>(g_base + 0x1184462), hk_FireCue);
         g_hkProjectileThrow = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x0DC38E0), reinterpret_cast<void*>(hk_ProjectileThrow));
@@ -1453,6 +1462,11 @@ namespace net::hooks {
     // sending to the partner only happens in one). Idempotent.
     void InstallThrowHook()
     {
+        // and the projectile-spawn hook: placed items (trap mines) do not go through the throw path
+        if (!g_hkSpawnProjectile) {
+            g_hkSpawnProjectile = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x118F920), reinterpret_cast<void*>(hk_SpawnProjectile));
+            TO1_LOG("[HOOKS] projectile spawn hook %s\n", g_hkSpawnProjectile ? "installed" : "FAILED");
+        }
         if (g_hkProjectileThrow) return;
         g_hkProjectileThrow = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x0DC38E0), reinterpret_cast<void*>(hk_ProjectileThrow));
         TO1_LOG("[HOOKS] throw hook %s\n", g_hkProjectileThrow ? "installed" : "FAILED");

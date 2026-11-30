@@ -31,6 +31,7 @@
 #include <vector>
 #include <unordered_map>
 #include <atomic>
+#include <mutex>
 #include <bit>
 #include <algorithm>
 #include <cmath>
@@ -1854,7 +1855,7 @@ namespace coop {
         }
     }
 
-    namespace { void TickPendingHurts(); }   // below, with OnHurt
+    namespace { void TickPendingHurts(); void TickPlacedItems(); }   // below
 
     void Tick()
     {
@@ -1974,6 +1975,7 @@ namespace coop {
         TickGuestLife();
         TickGodMode();
         TickPendingHurts();
+        TickPlacedItems();
         TickPartnerAnimDiag();
         // the update is in place: restart the game 3 s later (time to read the status line)
         {
@@ -2253,6 +2255,89 @@ namespace coop {
         PLAYER::SET_HEALTH(PLAYER::GET_MAX_HEALTH());
         TO1_LOG("[coop] guest took a killing hit -> respawned beside the host at full health (no reload)\n");
         Flash("You went down - respawned next to your partner");
+    }
+
+    // ------------------------------------------------------------------ placed items (trap mines)
+    // A trap mine is not thrown through the throw hook: the game spawns it as a projectile of the
+    // held item. Every projectile our character spawns is logged by item; a trap / mine one is
+    // followed until it stops moving, then its spot goes to the partner as a "throw" from just
+    // above it, so their game drops the same item there.
+    namespace {
+        struct Placed { uint64_t item; uintptr_t proc; float born; float lastMove; float pos[3]; bool have; bool sent; };
+        std::vector<Placed> g_placed;
+        std::mutex g_placedLock;
+        std::vector<Placed> g_placedIn;   // from the spawn hook (any thread)
+
+        const char* PlacedName(uint64_t sid)
+        {
+            const char* n = (sid && NdGameSdk::Sidbase::g_bSidbaseAvailable) ? NdGameSdk::Sidbase::StringIdToStringInternal(static_cast<StringId64>(sid)) : nullptr;
+            return (n && n[0]) ? n : "?";
+        }
+        bool IsTrapItem(uint64_t sid)
+        {
+            const char* n = PlacedName(sid);
+            return std::strstr(n, "trap") || std::strstr(n, "mine") || std::strstr(n, "tripwire");
+        }
+        bool ReadProcPos(uintptr_t proc, float* out)
+        {
+            __try {
+                const float* f = reinterpret_cast<const float*>(proc + 0x130);   // object locator (as on characters)
+                out[0] = f[0]; out[1] = f[1]; out[2] = f[2];
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+            return std::isfinite(out[0]) && std::isfinite(out[1]) && std::isfinite(out[2]) &&
+                std::fabs(out[0]) < 1.0e5f && std::fabs(out[1]) < 1.0e5f && std::fabs(out[2]) < 1.0e5f;
+        }
+
+        void TickPlacedItems()
+        {
+            {
+                std::lock_guard<std::mutex> lk(g_placedLock);
+                for (Placed& p : g_placedIn) { p.born = p.lastMove = g_clock; g_placed.push_back(p); }
+                g_placedIn.clear();
+            }
+            for (size_t i = 0; i < g_placed.size();) {
+                Placed& p = g_placed[i];
+                const bool trap = IsTrapItem(p.item);
+                float now[3];
+                const bool ok = ReadProcPos(p.proc, now);
+                if (ok) {
+                    if (!p.have) {
+                        p.have = true;
+                        TO1_LOG("[placed] you spawned %s (%016llX) at %.2f %.2f %.2f%s\n", PlacedName(p.item),
+                            static_cast<unsigned long long>(p.item), now[0], now[1], now[2], trap ? " -- trap: following it until it settles" : "");
+                    }
+                    else {
+                        const float dx = now[0] - p.pos[0], dy = now[1] - p.pos[1], dz = now[2] - p.pos[2];
+                        if (dx * dx + dy * dy + dz * dz > 0.0004f) p.lastMove = g_clock;
+                    }
+                    memcpy(p.pos, now, sizeof p.pos);
+                }
+                const float age = g_clock - p.born;
+                const bool settled = p.have && age > 0.4f && g_clock - p.lastMove > 0.5f;
+                if (trap && !p.sent && (settled || (p.have && age > 6.0f))) {
+                    p.sent = true;
+                    TO1_LOG("[placed] %s settled at %.2f %.2f %.2f%s\n", PlacedName(p.item), p.pos[0], p.pos[1], p.pos[2],
+                        net::session::IsRunning() ? " -> sent to the partner" : " (no session)");
+                    if (net::session::IsRunning()) {
+                        ProjectileThrowEvent evt{};
+                        evt.fromPos[0] = p.pos[0]; evt.fromPos[1] = p.pos[1] + 0.35f; evt.fromPos[2] = p.pos[2];
+                        evt.toPos[0] = p.pos[0];   evt.toPos[1] = p.pos[1];          evt.toPos[2] = p.pos[2];
+                        evt.throwableSID = p.item;
+                        net::session::SendEvent(NEVT_THROWPROJECTILE, evt);
+                    }
+                }
+                if (p.sent || !trap || age > 8.0f || (!ok && age > 1.0f)) { g_placed.erase(g_placed.begin() + i); continue; }
+                ++i;
+            }
+        }
+    }
+
+    void NoteLocalProjectileSpawn(uint64_t itemSid, uintptr_t process)
+    {
+        if (!process) return;
+        std::lock_guard<std::mutex> lk(g_placedLock);
+        if (g_placedIn.size() < 16) g_placedIn.push_back({ itemSid, process, 0.0f, 0.0f, {}, false, false });
     }
 
     namespace {
