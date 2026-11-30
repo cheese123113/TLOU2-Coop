@@ -1976,27 +1976,33 @@ namespace coop {
                 Flash(g_animClipD1Zero ? "F11: OLD animation playback (compare)" : "F11: normal animation playback");
             }
             if (Pressed(VK_F4) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && ENTITY::DOES_EXIST(SID("player"))) {
-                // Shift+F4 (testing): try the aim functions on the nearest enemy, once, to learn
-                // whether they take these inputs (they will drive the partner's enemy copies).
+                // Shift+F4 (testing): the aim functions on the nearest HUMAN enemy, switched to script
+                // control first -- the state the partner's enemy copies are in (their AI is off).
                 const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
                 StringId64 best = 0; float bestD = 1.0e9f;
                 for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
                     if (!npc || !ENTITY::DOES_EXIST(npc)) continue;
+                    const char* nm = NdGameSdk::Sidbase::g_bSidbaseAvailable ? NdGameSdk::Sidbase::StringIdToStringInternal(npc) : nullptr;
+                    if (nm && std::strstr(nm, "dog")) continue;               // dogs do not aim
                     const Transform t = LOCATOR::GET_TRANSFORM(npc);
                     const float dx = t.Position.x - me.Position.x, dz = t.Position.z - me.Position.z;
                     const float d = dx * dx + dz * dz;
                     if (d < bestD) { bestD = d; best = npc; }
                 }
                 if (best) {
-                    TO1_LOG("[aimtest] nearest enemy %016llX at %.1f m -- calling npc-get-target-entity-object\n",
-                        static_cast<unsigned long long>(best), std::sqrt(bestD));
-                    const uint64_t tgt = DC::Call<"npc-get-target-entity-object">(best);
-                    TO1_LOG("[aimtest]   target = %016llX -- calling npc-aim-at-object(enemy, player)\n", static_cast<unsigned long long>(tgt));
-                    const uint64_t r = DC::Call<"npc-aim-at-object">(best, SID("player"));
-                    TO1_LOG("[aimtest]   npc-aim-at-object returned %llX (no crash)\n", static_cast<unsigned long long>(r));
-                    Flash("Shift+F4: aim test done (see log)");
+                    static StringId64 s_taken = 0;
+                    if (s_taken != best) {
+                        s_taken = best;
+                        DC::Call<"npc-set-script-mode">(best, 0x2, 0x1);           // as coop::enemies::TakeOver
+                        TO1_LOG("[aimtest] nearest human enemy %016llX at %.1f m -> script control\n", static_cast<unsigned long long>(best), std::sqrt(bestD));
+                    }
+                    const uint64_t r1 = DC::Call<"npc-aim-at-object">(best, SID("player"));
+                    const uint64_t r2 = DC::Call<"npc-look-aim-at-object">(best, SID("player"));
+                    TO1_LOG("[aimtest]   npc-aim-at-object -> %llX, npc-look-aim-at-object -> %llX (no crash)\n",
+                        static_cast<unsigned long long>(r1), static_cast<unsigned long long>(r2));
+                    Flash("Shift+F4: aim test on the nearest human enemy (see log)");
                 }
-                else Flash("Shift+F4: no enemy found");
+                else Flash("Shift+F4: no human enemy found");
             }
             else if (Pressed(VK_F4) && !(GetAsyncKeyState(VK_MENU) & 0x8000)
                 && coop::update::GetState() == coop::update::State::Available) {
