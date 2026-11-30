@@ -31,8 +31,8 @@ WHAT WORKS IN THIS TEST
 - Shared enemies: the host's game runs the enemies. In the joining player's game the same
   enemies follow the host's positions, and damage and kills from either player apply to both.
   They walk, run and turn with their own animations and fire when the host's enemies fire.
-  The (up to 4) enemies nearest the joined player play the host's real animation on their
-  screen (aiming, shooting, reloading, taking cover) -- since M3.55, 4 at once since M3.57.
+  The (up to 4) enemies nearest the joined player show the host's exact enemy body poses on
+  their screen (aiming, peeking out of cover, shooting, reloading) -- since M3.58.
 - Joining late: enemies the host already killed are removed, and enemies that appeared later
   for the host are added, so both players face the same enemies.
 - Doors and pickups: a door one player opens opens for both, an item one player picks up

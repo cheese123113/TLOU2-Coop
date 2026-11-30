@@ -20,7 +20,8 @@ namespace net::session {
     void SendCoopLog(bool ack, uint8_t targetSlot, const void* payload, size_t len);
     void SendCoopPose(const void* payload, size_t len);
     void SendCoopVictimPose(const void* payload, size_t len);
-    void SendCoopCombatAnim(const void* payload, size_t len);   // co-op host: the animation of the enemy fighting the partner   // co-op: our execution victim's pose to every partner   // co-op: our finished pose to every partner (executions)   // co-op: log sharing chunk / confirmation // co-op: both ways, an enemy's melee reaction animation
+    void SendCoopCombatAnim(const void* payload, size_t len);
+    void SendCoopCombatPose(const void* payload, size_t len);   // co-op host: an enemy-in-combat's pose   // co-op host: the animation of the enemy fighting the partner   // co-op: our execution victim's pose to every partner   // co-op: our finished pose to every partner (executions)   // co-op: log sharing chunk / confirmation // co-op: both ways, an enemy's melee reaction animation
 
     void HostGameRelay(const char* relayIp, uint16_t relayPort, uint32_t sessionId);
     void JoinGameRelay(const char* relayIp, uint16_t relayPort, uint32_t sessionId, uint8_t mySlot);

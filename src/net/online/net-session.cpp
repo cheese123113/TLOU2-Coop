@@ -105,6 +105,7 @@ namespace net::session {
         case NetPacketType::CoopPose: return "CoopPose";
         case NetPacketType::CoopVictimPose: return "CoopVictimPose";
         case NetPacketType::CoopCombatAnim: return "CoopCombatAnim";
+        case NetPacketType::CoopCombatPose: return "CoopCombatPose";
         default:                     return "?";
         }
     }
@@ -568,6 +569,10 @@ namespace net::session {
             if (g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr))
                 coop::enemies::OnCombatAnim(hdr.senderSlot, body, bodyLen);
             break;
+        case NetPacketType::CoopCombatPose:
+            if (g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr))
+                coop::enemies::OnCombatPose(hdr.senderSlot, body, bodyLen);
+            break;
         case NetPacketType::CoopVictimPose:
             if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
                 (g_role == NetRole::Host && PeerForAddr(from)))
@@ -625,6 +630,7 @@ namespace net::session {
     }
 
     void SendCoopCombatAnim(const void* payload, size_t len) { SendCoopToPeers(NetPacketType::CoopCombatAnim, payload, len); }
+    void SendCoopCombatPose(const void* payload, size_t len) { SendCoopToPeers(NetPacketType::CoopCombatPose, payload, len); }
 
     void SendCoopVictimPose(const void* payload, size_t len)
     {

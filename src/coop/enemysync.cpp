@@ -830,7 +830,7 @@ namespace coop::enemies {
         void TickCombatStream()
         {
             if (!net::session::IsHost() || !net::session::IsConnected()) {
-                for (int k = 0; k < kStreams; ++k) if (g_csNpc[k]) { NetSetCombatCaptureSource(k, 0); g_csNpc[k] = 0; }
+                for (int k = 0; k < kStreams; ++k) if (g_csNpc[k]) { NetSetCombatPoseObj(k, 0); g_csNpc[k] = 0; }
                 return;
             }
             if (g_clock >= g_csNextPick) {
@@ -849,7 +849,7 @@ namespace coop::enemies {
                     const StringId64 n = g_csNpc[k];
                     if (!n) continue;
                     if (!mate || !ENTITY::DOES_EXIST(n) || IsDead(n) || n == g_txAnimNpc || n == g_vpNpc || dist2(n) > kKeepRange * kKeepRange) {
-                        NetSetCombatCaptureSource(k, 0);
+                        NetSetCombatPoseObj(k, 0);
                         g_csNpc[k] = 0;
                     }
                 }
@@ -870,41 +870,45 @@ namespace coop::enemies {
                         }
                         if (!best) break;
                         g_csNpc[k] = best;
-                        NetSetCombatCaptureSource(k, best);
+                        NetSetCombatPoseObj(k, static_cast<uintptr_t>(DcManager::LookupObject(best)));
                         TO1_LOG("[combat-anim] channel %d: streaming %016llX's animation to the partner (%.1f m from them)\n",
                             k, static_cast<unsigned long long>(best), std::sqrt(bestD));
                     }
                 }
             }
             if (g_clock < g_csNextSend) return;
-            g_csNextSend = g_clock + 1.0f / 20.0f;
+            g_csNextSend = g_clock + 1.0f / 15.0f;   // interpolated on the partner, so 15 Hz is smooth
             for (int k = 0; k < kStreams; ++k) {
                 if (!g_csNpc[k]) continue;
-                static CoopEnemyAnimPayload pkt;
-                uint32_t skelId = 0;
-                const size_t room = kCoopEnemyAnimMaxWire - kCoopEnemyAnimHeader;
-                const uint16_t bits = NetGetCombatAnimCmdsRaw(k, pkt.data, static_cast<uint16_t>(room), &skelId);
-                if (!bits || !skelId) continue;
+                // the finished pose (works whatever animations the partner's copy has loaded --
+                // cover / peek / aim sets are only loaded once an enemy's own AI is in combat)
+                static float q[kCoopPoseJoints][4];
+                float t0[3];
+                int n = 0;
+                if (!NetGetCombatPose(k, &n, t0, q)) continue;
+                static CoopVictimPosePayload pkt;
                 pkt.npc = g_csNpc[k];
                 pkt.seq = ++g_csSeq[k];
-                pkt.skelId = skelId;
-                pkt.sendMs = NetAnimClockMs();
-                NetGetObjectSpine(g_csNpc[k], pkt.spine);
-                memset(pkt.pos, 0, sizeof pkt.pos);
-                memset(pkt.rot, 0, sizeof pkt.rot);
-                pkt.bits = bits;
-                net::session::SendCoopCombatAnim(&pkt, kCoopEnemyAnimHeader + (bits + 7u) / 8u);
+                const Transform t = LOCATOR::GET_TRANSFORM(g_csNpc[k]);
+                pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
+                pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
+                pkt.count = static_cast<uint16_t>(n);
+                memcpy(pkt.t0, t0, sizeof t0);
+                for (int j = 0; j < n; ++j)
+                    for (int c = 0; c < 4; ++c) {
+                        const float v = (std::max)(-1.0f, (std::min)(1.0f, q[j][c]));
+                        pkt.q[j][c] = static_cast<int16_t>(std::lround(v * 32767.0f));
+                    }
+                net::session::SendCoopCombatPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n);
             }
         }
 
         void StopRxCombat(int k, const char* why)
         {
             if (!g_crNpc[k]) return;
-            const int slot = kFirstStreamSlot + k;
-            NetClearRemoteAnim(slot, true);
-            NetClearSlotOwnRig(slot);
-            NetSetSlotStreamAlive(slot, false);
-            TO1_LOG("[combat-anim] slot %d: stop replaying %016llX (%s, %d lists)\n", slot, static_cast<unsigned long long>(g_crNpc[k]), why, g_crLists[k]);
+            NetClearRemoteCombatPose(k);
+            TO1_LOG("[combat-pose] stream %d: stop posing %016llX (%s, %d poses, %ld frames written)\n", k,
+                static_cast<unsigned long long>(g_crNpc[k]), why, g_crLists[k], NetTakeCombatPoseApplied(k));
             g_crNpc[k] = 0;
         }
 
@@ -921,9 +925,46 @@ namespace coop::enemies {
         }
     }
 
+    void OnCombatPose(uint8_t senderSlot, const uint8_t* data, size_t size)
+    {
+        (void)senderSlot;
+        if (size < offsetof(CoopVictimPosePayload, q)) return;
+        static CoopVictimPosePayload pkt;
+        memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
+        const int n = pkt.count;
+        if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n) return;
+        if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
+        if (pkt.npc == g_rxAnimNpc || pkt.npc == g_rvNpc) return;      // melee / execution streams win
+        int k = -1;
+        for (int i = 0; i < kStreams; ++i) if (g_crNpc[i] == pkt.npc) { k = i; break; }
+        if (k < 0) {
+            for (int i = 0; i < kStreams; ++i) if (!g_crNpc[i]) { k = i; break; }
+            if (k < 0) return;
+            g_crNpc[k] = pkt.npc;
+            g_crLists[k] = 0;
+            NetTakeCombatPoseApplied(k);
+            TO1_LOG("[combat-pose] stream %d: posing our copy of the host's %016llX (fighting us)\n", k, static_cast<unsigned long long>(pkt.npc));
+        }
+        const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(pkt.npc));
+        uintptr_t ac = 0;
+        if (obj) { __try { ac = *reinterpret_cast<const uintptr_t*>(obj + 0x1B8); } __except (EXCEPTION_EXECUTE_HANDLER) { ac = 0; } }
+        if (!ac) return;
+        static float q[kCoopPoseJoints][4];
+        for (int j = 0; j < n; ++j) {
+            float len2 = 0.0f;
+            for (int c = 0; c < 4; ++c) { q[j][c] = pkt.q[j][c] / 32767.0f; len2 += q[j][c] * q[j][c]; }
+            const float inv = len2 > 1.0e-6f ? 1.0f / std::sqrt(len2) : 0.0f;
+            for (int c = 0; c < 4; ++c) q[j][c] *= inv;
+        }
+        NetSetRemoteCombatPose(k, ac, n, pkt.t0, q);
+        g_crLast[k] = g_clock;
+        ++g_crLists[k];
+    }
+
     void OnCombatAnim(uint8_t senderSlot, const uint8_t* data, size_t size)
     {
         (void)senderSlot;
+        return;                                                        // replaced by OnCombatPose (M3.58)
         if (size < kCoopEnemyAnimHeader) return;
         static CoopEnemyAnimPayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
