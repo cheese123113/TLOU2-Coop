@@ -2326,8 +2326,38 @@ namespace coop {
                 std::fabs(out[0]) < 1.0e5f && std::fabs(out[1]) < 1.0e5f && std::fabs(out[2]) < 1.0e5f;
         }
 
+        // Trap mines are planted through neither the throw nor the projectile-spawn path (M3.44
+        // test), so planting is seen from the trap mine count instead: when it drops by one, one
+        // was planted at our feet. 0.8 s later (the planting animation) its spot -- our position
+        // plus 0.45 m forward -- goes to the partner, whose game drops the same mine there.
+        void TickMineCount()
+        {
+            static int64_t s_last = -2;
+            static float   s_pendingAt = -1.0f;
+            const uint64_t raw = DC::Call<"get-total-ammo">(SID("trap-bomb"));
+            const int64_t n = (raw == static_cast<uint64_t>(-1) || raw > 999) ? -1 : static_cast<int64_t>(raw);
+            if (s_last >= 0 && n >= 0 && n == s_last - 1) s_pendingAt = g_clock + 0.8f;
+            s_last = n;
+            if (s_pendingAt < 0.0f || g_clock < s_pendingAt) return;
+            s_pendingAt = -1.0f;
+            const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
+            const Quaternion& q = me.Rotation;
+            // forward (+Z) rotated by the player's rotation
+            const float fx = 2.0f * (q.x * q.z + q.w * q.y), fz = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
+            const float spot[3] = { me.Position.x + fx * 0.45f, me.Position.y, me.Position.z + fz * 0.45f };
+            TO1_LOG("[placed] you planted a trap mine at about %.2f %.2f %.2f%s\n", spot[0], spot[1], spot[2],
+                net::session::IsRunning() ? " -> sent to the partner" : " (no session)");
+            if (!net::session::IsRunning()) return;
+            ProjectileThrowEvent evt{};
+            evt.fromPos[0] = spot[0]; evt.fromPos[1] = spot[1] + 0.35f; evt.fromPos[2] = spot[2];
+            evt.toPos[0] = spot[0];   evt.toPos[1] = spot[1];          evt.toPos[2] = spot[2];
+            evt.throwableSID = SID("trap-bomb");
+            net::session::SendEvent(NEVT_THROWPROJECTILE, evt);
+        }
+
         void TickPlacedItems()
         {
+            TickMineCount();
             {
                 std::lock_guard<std::mutex> lk(g_placedLock);
                 for (Placed& p : g_placedIn) { p.born = p.lastMove = g_clock; g_placed.push_back(p); }
