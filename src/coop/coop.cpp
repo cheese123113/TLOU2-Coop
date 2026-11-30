@@ -2332,12 +2332,31 @@ namespace coop {
         // plus 0.45 m forward -- goes to the partner, whose game drops the same mine there.
         void TickMineCount()
         {
-            static int64_t s_last = -2;
+            static int64_t s_last[4] = { -2, -2, -2, -2 };
             static float   s_pendingAt = -1.0f;
-            const uint64_t raw = DC::Call<"get-total-ammo">(SID("trap-bomb"));
-            const int64_t n = (raw == static_cast<uint64_t>(-1) || raw > 999) ? -1 : static_cast<int64_t>(raw);
-            if (s_last >= 0 && n >= 0 && n == s_last - 1) s_pendingAt = g_clock + 0.8f;
-            s_last = n;
+            // Which counter holds the trap mine count is not known (get-total-ammo alone did not
+            // move when one was planted): four candidates, logged on every change; a drop by one
+            // in any of them counts as a plant.
+            const StringId64 mine = SID("trap-bomb");
+            uint64_t raw[4] = {
+                DC::Call<"get-total-ammo">(mine),
+                DC::Call<"get-ammo">(mine),
+                DC::Call<"get-inventory-item-quantity">(mine),
+                DC::Call<"player-inventory-get-item-quantity">(mine) };
+            static const char* kNames[4] = { "get-total-ammo", "get-ammo", "get-inventory-item-quantity", "player-inventory-get-item-quantity" };
+            bool planted = false;
+            for (int k = 0; k < 4; ++k) {
+                const int64_t n = (raw[k] == static_cast<uint64_t>(-1) || raw[k] > 999) ? -1 : static_cast<int64_t>(raw[k]);
+                if (n != s_last[k]) {
+                    static int s_logged = 0;
+                    if (s_logged++ < 40)
+                        TO1_LOG("[placed] trap mine count via %s: %lld -> %lld (raw %llX)\n", kNames[k],
+                            static_cast<long long>(s_last[k]), static_cast<long long>(n), static_cast<unsigned long long>(raw[k]));
+                    if (s_last[k] >= 0 && n >= 0 && n == s_last[k] - 1) planted = true;
+                    s_last[k] = n;
+                }
+            }
+            if (planted && s_pendingAt < 0.0f) s_pendingAt = g_clock + 0.8f;
             if (s_pendingAt < 0.0f || g_clock < s_pendingAt) return;
             s_pendingAt = -1.0f;
             const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
