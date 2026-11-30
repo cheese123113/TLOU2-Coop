@@ -708,10 +708,13 @@ uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
                 }
             }
             if (p) {
-                for (uint32_t k = 0; k < sz; ++k) out[oi + k] = in[i + k];
+                for (uint32_t k = 0; k < 6; ++k) out[oi + k] = in[i + k];
+                out[oi] = MakeCmd(OP_CLIP, 6);                 // the engine's form
                 *reinterpret_cast<uint64_t*>(&out[oi + 2]) = (uint64_t)p;
-                if (g_animClipD1Zero) out[oi + 1] = 0;
-                oi += sz;
+                // d1: the sender engine's own value (7-dword wire form), 0 for a 6-dword clip.
+                // F11 (experiment) forces the old behaviour: the sender's skeleton id in d1.
+                out[oi + 1] = g_animClipD1Zero ? in[i + 1] : (sz >= 7 ? in[i + 6] : 0u);
+                oi += 6;
                 // Record it for effect regeneration: {identity, resolved anim, phase in frames}.
                 // Emission order is part of the identity test, so append in list order.
                 if (fxN < kMaxTrackedAnims) {

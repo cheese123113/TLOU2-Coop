@@ -184,7 +184,7 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
         switch (op) {
         case OP_CLIP: {
             // {op, srcSkelId, nameLo, nameHi, slot, phase}
-            if (sz != 6 || !slotOk(c[4])) { raw(c, sz); break; }
+            if ((sz != 6 && sz != 7) || !slotOk(c[4])) { raw(c, sz); break; }
             w.put(TAG_CLIP, 2);
             // srcSkelId is USUALLY the hoisted value but not always. Carry a 1-bit
             // flag with a 32-bit escape rather than raw-escaping the whole command:
@@ -195,6 +195,13 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
             PutRef(w, *reinterpret_cast<const uint64_t*>(&c[2]));
             PutSlot(w, c[4], top);                            // top-relative: 2 bits, else 8
             PutPhase(w, c[5]);                                // Q8.8: 17 bits, else 33 exact
+            // the engine's own d1 (7-dword form): 1 bit present, then 1 bit small (8) / 32
+            if (sz == 7) {
+                w.put(1, 1);
+                if (c[6] < 256u) { w.put(1, 1); w.put(c[6], 8); }
+                else             { w.put(0, 1); w.put(c[6], 32); }
+            }
+            else w.put(0, 1);
             top = c[4] + 1;                                   // dest written -> advance cursor
             break;
         }
@@ -312,10 +319,14 @@ uint32_t NetAnimDecode(int senderSlot, const uint8_t* data, uint32_t nBits, uint
             if (!r.ok || !GetRef(senderSlot, r, key)) return 0;
             const uint32_t slot = GetSlot(r, top);
             const uint32_t ph   = GetPhase(r);
-            if (!r.ok || !room(6)) return 0;
-            out[o++] = MakeCmd(OP_CLIP, 6); out[o++] = srcSkel;
+            const bool hasD1 = r.get(1) != 0;
+            uint32_t d1 = 0;
+            if (hasD1) d1 = r.get(1) ? (uint32_t)r.get(8) : (uint32_t)r.get(32);
+            if (!r.ok || !room(hasD1 ? 7 : 6)) return 0;
+            out[o++] = MakeCmd(OP_CLIP, hasD1 ? 7 : 6); out[o++] = srcSkel;
             *reinterpret_cast<uint64_t*>(&out[o]) = key; o += 2;
             out[o++] = slot; out[o++] = ph;
+            if (hasD1) out[o++] = d1;
             top = slot + 1;
             continue;
         }
@@ -426,7 +437,7 @@ bool AnimListValid(const uint32_t* c, uint32_t n)
         switch (op) {
         case OP_HEADER:  if (++headers != 1 || i != 0) return false; break;
         case OP_TERM:    if (++terms   != 1) return false; termLast = true; break;
-        case OP_CLIP:    if (sz != 6  || !slotWrite(c[i + 4])) return false; break;
+        case OP_CLIP:    if ((sz != 6 && sz != 7) || !slotWrite(c[i + 4])) return false; break;
         case OP_BLEND:   if (sz != 6  || !slotRead(c[i + 1]) || !slotRead(c[i + 2])
                                       || !slotWrite(c[i + 3])) return false; break;
         // d1 MUST be bounded. The engine routes 0x08 and 0x09 through the SAME handler

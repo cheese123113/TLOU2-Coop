@@ -110,7 +110,9 @@ static inline uint32_t MakeCmd(uint32_t op, uint32_t sizeDwords) { return (sizeD
 enum : uint32_t {
     OP_HEADER = 0x03,  // {op, poseSlotCount}                       verbatim, exactly one, first
     OP_TERM = 0x04,  // {op, flags}                               verbatim, exactly one, last
-    OP_CLIP = 0x07,  // {op,_,animLo,animHi,slot,phase}           TRANSLATE ptr d2:d3
+    OP_CLIP = 0x07,  // engine: {op,d1,animLo,animHi,slot,phase}. ON THE WIRE (7 dwords): {op,srcSkelId,nameLo,nameHi,slot,phase,engineD1}
+                     // -- d1 is NOT padding (the engine fills it on nearly every clip), so the capture keeps it in d6 and the replay
+                     // puts it back; a 6-dword wire clip (bind-pose substitute) replays with d1 = 0
     OP_BLEND = 0x08,  // {op,srcA,srcB,dst,_,weight}               verbatim (pointer-free)
     OP_FEATHER = 0x09,  // {op,_,slot,slot,mode,w,cntLo,cntHi,facLo,facHi,jointSet,_}  TRANSLATE d6:d7 + d8:d9
     OP_FLIP = 0x0A,  // 2 dwords, pointer-free

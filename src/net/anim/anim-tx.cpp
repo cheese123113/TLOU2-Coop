@@ -242,7 +242,15 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             }
             uint64_t  nameId = San(p) ? Rd<uint64_t>(p + ANIM_NAMEID) : 0;
             memcpy(&out[o], &t[i], (size_t)sz * 4);
-            if (nameId) {
+            if (nameId && sz == 6) {
+                // wire form: 7 dwords, the engine's own d1 kept in d6 (d1 then carries the skelId)
+                out[o] = MakeCmd(OP_CLIP, 7);
+                out[o + 6] = t[i + 1];
+                *reinterpret_cast<uint64_t*>(&out[o + 2]) = nameId;
+                out[o + 1] = San(p) ? Rd<uint32_t>(p + ANIM_SKELID) : 0;
+                o += 7;
+            }
+            else if (nameId) {
                 *reinterpret_cast<uint64_t*>(&out[o + 2]) = nameId;
                 // d1 is unused padding in the engine's clip command, so we reuse it to
                 // carry the anim's OWN SkeletonId. Anims are registered under

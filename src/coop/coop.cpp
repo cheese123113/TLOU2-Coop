@@ -1928,10 +1928,11 @@ namespace coop {
                 }
             }
             else if (f11) {
-                // F11 (testing): replay experiment -- clear the clip commands' spare word on copies.
+                // F11 (testing): compare -- copies get the OLD clip word (the sender's skeleton id)
+                // instead of the engine's real one (M3.39 sends the real one).
                 g_animClipD1Zero = g_animClipD1Zero ? 0 : 1;
-                TO1_LOG("[coop] F11: clip spare-word clearing %s\n", g_animClipD1Zero ? "ON" : "OFF");
-                Flash(g_animClipD1Zero ? "F11: experiment ON (clip word cleared)" : "F11: experiment OFF");
+                TO1_LOG("[coop] F11: old clip word (before M3.39) %s\n", g_animClipD1Zero ? "ON" : "OFF");
+                Flash(g_animClipD1Zero ? "F11: OLD animation playback (compare)" : "F11: normal animation playback");
             }
             if (Pressed(VK_F4) && !(GetAsyncKeyState(VK_MENU) & 0x8000)
                 && coop::update::GetState() == coop::update::State::Available) {
