@@ -1857,6 +1857,32 @@ namespace coop {
 
     namespace { void TickPendingHurts(); void TickPlacedItems(); }   // below
 
+    // Diagnostics (trap mines going off for players): what the game's trap-bomb data holds.
+    // Logs each symbol's value address, its first 16 qwords, and 8 qwords behind the first one.
+    static void DumpDcSymbol(const char* name)
+    {
+        const StringId64 sid = ToStringId64(name);
+        const DcValue* v = DcManager::Lookup(sid);
+        TO1_LOG("[trap-data] %s (%016llX) -> %p\n", name, static_cast<unsigned long long>(sid), static_cast<const void*>(v));
+        if (!v) return;
+        uint64_t q[16] = {};
+        __try { for (int i = 0; i < 16; ++i) q[i] = v->val[i]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { TO1_LOG("[trap-data]   unreadable\n"); return; }
+        for (int i = 0; i < 16; i += 4)
+            TO1_LOG("[trap-data]   +%02X: %016llX %016llX %016llX %016llX\n", i * 8,
+                static_cast<unsigned long long>(q[i]), static_cast<unsigned long long>(q[i + 1]),
+                static_cast<unsigned long long>(q[i + 2]), static_cast<unsigned long long>(q[i + 3]));
+        uint64_t r[8] = {};
+        bool ok = true;
+        __try { for (int i = 0; i < 8; ++i) r[i] = reinterpret_cast<const uint64_t*>(q[0])[i]; }
+        __except (EXCEPTION_EXECUTE_HANDLER) { ok = false; }
+        if (ok)
+            TO1_LOG("[trap-data]   *+00: %016llX %016llX %016llX %016llX %016llX %016llX %016llX %016llX\n",
+                static_cast<unsigned long long>(r[0]), static_cast<unsigned long long>(r[1]), static_cast<unsigned long long>(r[2]),
+                static_cast<unsigned long long>(r[3]), static_cast<unsigned long long>(r[4]), static_cast<unsigned long long>(r[5]),
+                static_cast<unsigned long long>(r[6]), static_cast<unsigned long long>(r[7]));
+    }
+
     void Tick()
     {
         static bool init = false;
@@ -1868,6 +1894,9 @@ namespace coop {
             InstallRogueSeedHooks();
             net::hooks::InstallMeleeProbe();
             net::hooks::InstallThrowHook();
+            for (const char* n : { "*trap-bomb-explosion-factions*", "*trap-bomb-explosion*", "disable-trap-bomb-detonation",
+                                   "enable-trap-bomb", "trap-bomb", "arrow-explosive-factions" })
+                DumpDcSymbol(n);
             coop::update::CleanupOld();
             if (g_cfg.updateCheck) coop::update::StartCheck();
             TO1_LOG("[coop] %s ready. F7 host, F8 join, F6 leave, F9 discovery probe%s\n", coop::version::kName,
@@ -2257,6 +2286,7 @@ namespace coop {
         Flash("You went down - respawned next to your partner");
     }
 
+    static void DumpDcSymbol(const char* name);
     // ------------------------------------------------------------------ placed items (trap mines)
     // A trap mine is not thrown through the throw hook: the game spawns it as a projectile of the
     // held item. Every projectile our character spawns is logged by item; a trap / mine one is
@@ -2299,6 +2329,14 @@ namespace coop {
             for (size_t i = 0; i < g_placed.size();) {
                 Placed& p = g_placed[i];
                 const bool trap = IsTrapItem(p.item);
+                {   // the trap data again once a trap exists (level script modules are loaded by then)
+                    static bool s_dumped = false;
+                    if (trap && !s_dumped) {
+                        s_dumped = true;
+                        for (const char* n : { "*trap-bomb-explosion-factions*", "*trap-bomb-explosion*", "disable-trap-bomb-detonation" })
+                            DumpDcSymbol(n);
+                    }
+                }
                 float now[3];
                 const bool ok = ReadProcPos(p.proc, now);
                 if (ok) {

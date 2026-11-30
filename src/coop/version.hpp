@@ -5,6 +5,6 @@
 // The in-game updater compares the latest GitHub release's tag with this.
 namespace coop::version {
     inline constexpr int kMajor = 3;
-    inline constexpr int kMinor = 42;
-    inline constexpr const char* kName = "M3.42";
+    inline constexpr int kMinor = 43;
+    inline constexpr const char* kName = "M3.43";
 }
