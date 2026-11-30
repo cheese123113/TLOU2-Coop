@@ -480,9 +480,9 @@ namespace coop::enemies {
         // falls more than 4 m behind, and turned on the spot to the host's facing when standing.
         constexpr float kSnapDistance = 4.0f;
 
+        bool IsCombatReplayed(StringId64 npc);   // combat animation streaming (below)
         void TickFollowers(float dt)
         {
-            (void)dt;
             for (auto it = g_followers.begin(); it != g_followers.end();) {
                 const StringId64 npc = it->first;
                 Follower& f = it->second;
@@ -491,6 +491,20 @@ namespace coop::enemies {
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) { ++it; continue; }   // playing the partner's melee stream / posed by it
 
                 if (!f.aiOff) { TakeOver(npc); f.aiOff = true; }
+                if (IsCombatReplayed(npc)) {
+                    // its animation comes from the host: place it straight at the host enemy's
+                    // position / facing (smoothed between the 15 Hz updates), no path steering
+                    const Transform t = LOCATOR::GET_TRANSFORM(npc);
+                    const float a = (std::min)(1.0f, (dt > 0.0f ? dt : 1.0f / 60.0f) * 12.0f);
+                    float cur[3] = { t.Position.x, t.Position.y, t.Position.z };
+                    if (Dist3(cur, f.targetPos) > kSnapDistance) memcpy(cur, f.targetPos, sizeof cur);
+                    for (int i = 0; i < 3; ++i) cur[i] += (f.targetPos[i] - cur[i]) * a;
+                    const float yaw = YawOf(t.Rotation) + WrapAngle(f.targetYaw - YawOf(t.Rotation)) * a;
+                    LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ cur[0], cur[1], cur[2] }, YawQuat(yaw)));
+                    f.lastCmdMode = -1;
+                    ++it;
+                    continue;
+                }
                 const Transform t = LOCATOR::GET_TRANSFORM(npc);
                 const float cur[3] = { t.Position.x, t.Position.y, t.Position.z };
                 const float err = Dist3(cur, f.targetPos);
@@ -789,83 +803,121 @@ namespace coop::enemies {
 
     // ------------------------------------------------------------------ combat animation streaming
     // On the partner's machine our enemies are copies with their AI off: they walk where ours
-    // walk but never aim, shoot-animate, reload or take cover. HOST: the enemy nearest the
-    // partner's character (25 m, re-picked twice a second) is captured on the combat channel and
-    // its animation sent ~30 times a second. PARTNER: replayed on its copy (replay slot 2, its own
-    // rig) while the copy keeps following the host's positions.
+    // walk but never aim, shoot-animate, reload or take cover. HOST: up to kStreams enemies near
+    // the partner's character are captured (one channel each) and their animation sent ~20 times
+    // a second. An enemy keeps its channel until it dies or gets far away (no flipping between
+    // enemies, which dropped copies back to "just walking"). PARTNER: each is replayed on its
+    // copy (replay slots 2..5, own rig) and the copy is placed straight at the host enemy's
+    // position and facing (smoothed) -- steering it on top of the replayed turns made it spin.
     namespace {
-        constexpr int   kCombatSlot = 2;              // never a real player's slot in a 2-player game
-        StringId64 g_csNpc = 0;                       // host: being streamed
+        constexpr int   kStreams = 4;
+        constexpr int   kFirstStreamSlot = 2;         // replay slots 2..5
+        constexpr float kPickRange = 25.0f, kKeepRange = 32.0f;
+        StringId64 g_csNpc[kStreams] = {};            // host: streamed on channel k
         float      g_csNextPick = 0.0f, g_csNextSend = 0.0f;
-        uint32_t   g_csSeq = 0;
-        StringId64 g_crNpc = 0;                       // partner: being replayed
-        float      g_crLast = 0.0f;
-        int        g_crLists = 0;
+        uint32_t   g_csSeq[kStreams] = {};
+        StringId64 g_crNpc[kStreams] = {};            // partner: replayed in slot 2+k
+        float      g_crLast[kStreams] = {};
+        int        g_crLists[kStreams] = {};
+
+        bool IsCombatReplayed(StringId64 npc)
+        {
+            if (!npc) return false;
+            for (StringId64 n : g_crNpc) if (n == npc) return true;
+            return false;
+        }
 
         void TickCombatStream()
         {
             if (!net::session::IsHost() || !net::session::IsConnected()) {
-                if (g_csNpc) { NetSetCombatCaptureSource(0); g_csNpc = 0; }
+                for (int k = 0; k < kStreams; ++k) if (g_csNpc[k]) { NetSetCombatCaptureSource(k, 0); g_csNpc[k] = 0; }
                 return;
             }
             if (g_clock >= g_csNextPick) {
                 g_csNextPick = g_clock + 0.5f;
                 StringId64 mate = 0;
                 for (NetPlayer& p : NetPlayers::Remotes()) if (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) { mate = p.npcSid; break; }
-                StringId64 best = 0;
-                if (mate) {
-                    const Transform tm = LOCATOR::GET_TRANSFORM(mate);
-                    float bestD = 25.0f * 25.0f;
-                    for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
-                        if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
-                        if (npc == g_txAnimNpc || npc == g_vpNpc) continue;        // melee / execution streams have it
-                        const Transform t = LOCATOR::GET_TRANSFORM(npc);
-                        const float dx = t.Position.x - tm.Position.x, dy = t.Position.y - tm.Position.y, dz = t.Position.z - tm.Position.z;
-                        const float d = dx * dx + dy * dy + dz * dz;
-                        if (d < bestD) { bestD = d; best = npc; }
+                Vector3 mp{};
+                if (mate) mp = LOCATOR::GET_TRANSFORM(mate).Position;
+                auto dist2 = [&](StringId64 npc) {
+                    const Transform t = LOCATOR::GET_TRANSFORM(npc);
+                    const float dx = t.Position.x - mp.x, dy = t.Position.y - mp.y, dz = t.Position.z - mp.z;
+                    return dx * dx + dy * dy + dz * dz;
+                };
+                // drop the ones that died, left, went far, or a melee / execution stream took over
+                for (int k = 0; k < kStreams; ++k) {
+                    const StringId64 n = g_csNpc[k];
+                    if (!n) continue;
+                    if (!mate || !ENTITY::DOES_EXIST(n) || IsDead(n) || n == g_txAnimNpc || n == g_vpNpc || dist2(n) > kKeepRange * kKeepRange) {
+                        NetSetCombatCaptureSource(k, 0);
+                        g_csNpc[k] = 0;
                     }
                 }
-                if (best != g_csNpc) {
-                    g_csNpc = best;
-                    NetSetCombatCaptureSource(best);
-                    if (best) TO1_LOG("[combat-anim] streaming %016llX's animation to the partner (nearest enemy to them)\n", static_cast<unsigned long long>(best));
+                // fill free channels with the nearest enemies not streamed yet
+                if (mate) {
+                    for (int k = 0; k < kStreams; ++k) {
+                        if (g_csNpc[k]) continue;
+                        StringId64 best = 0;
+                        float bestD = kPickRange * kPickRange;
+                        for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                            if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
+                            if (npc == g_txAnimNpc || npc == g_vpNpc) continue;
+                            bool taken = false;
+                            for (StringId64 n : g_csNpc) if (n == npc) taken = true;
+                            if (taken) continue;
+                            const float d = dist2(npc);
+                            if (d < bestD) { bestD = d; best = npc; }
+                        }
+                        if (!best) break;
+                        g_csNpc[k] = best;
+                        NetSetCombatCaptureSource(k, best);
+                        TO1_LOG("[combat-anim] channel %d: streaming %016llX's animation to the partner (%.1f m from them)\n",
+                            k, static_cast<unsigned long long>(best), std::sqrt(bestD));
+                    }
                 }
             }
-            if (!g_csNpc || g_clock < g_csNextSend) return;
-            g_csNextSend = g_clock + 1.0f / 30.0f;
-            static CoopEnemyAnimPayload pkt;
-            uint32_t skelId = 0;
-            const size_t room = kCoopEnemyAnimMaxWire - kCoopEnemyAnimHeader;
-            const uint16_t bits = NetGetCombatAnimCmdsRaw(pkt.data, static_cast<uint16_t>(room), &skelId);
-            if (!bits || !skelId) return;
-            pkt.npc = g_csNpc;
-            pkt.seq = ++g_csSeq;
-            pkt.skelId = skelId;
-            pkt.sendMs = NetAnimClockMs();
-            NetGetObjectSpine(g_csNpc, pkt.spine);
-            memset(pkt.pos, 0, sizeof pkt.pos);
-            memset(pkt.rot, 0, sizeof pkt.rot);
-            pkt.bits = bits;
-            net::session::SendCoopCombatAnim(&pkt, kCoopEnemyAnimHeader + (bits + 7u) / 8u);
+            if (g_clock < g_csNextSend) return;
+            g_csNextSend = g_clock + 1.0f / 20.0f;
+            for (int k = 0; k < kStreams; ++k) {
+                if (!g_csNpc[k]) continue;
+                static CoopEnemyAnimPayload pkt;
+                uint32_t skelId = 0;
+                const size_t room = kCoopEnemyAnimMaxWire - kCoopEnemyAnimHeader;
+                const uint16_t bits = NetGetCombatAnimCmdsRaw(k, pkt.data, static_cast<uint16_t>(room), &skelId);
+                if (!bits || !skelId) continue;
+                pkt.npc = g_csNpc[k];
+                pkt.seq = ++g_csSeq[k];
+                pkt.skelId = skelId;
+                pkt.sendMs = NetAnimClockMs();
+                NetGetObjectSpine(g_csNpc[k], pkt.spine);
+                memset(pkt.pos, 0, sizeof pkt.pos);
+                memset(pkt.rot, 0, sizeof pkt.rot);
+                pkt.bits = bits;
+                net::session::SendCoopCombatAnim(&pkt, kCoopEnemyAnimHeader + (bits + 7u) / 8u);
+            }
         }
 
-        void StopRxCombat(const char* why)
+        void StopRxCombat(int k, const char* why)
         {
-            if (!g_crNpc) return;
-            NetClearRemoteAnim(kCombatSlot, true);
-            NetClearSlotOwnRig(kCombatSlot);
-            NetSetSlotStreamAlive(kCombatSlot, false);
-            TO1_LOG("[combat-anim] stop replaying %016llX (%s, %d lists)\n", static_cast<unsigned long long>(g_crNpc), why, g_crLists);
-            g_crNpc = 0;
+            if (!g_crNpc[k]) return;
+            const int slot = kFirstStreamSlot + k;
+            NetClearRemoteAnim(slot, true);
+            NetClearSlotOwnRig(slot);
+            NetSetSlotStreamAlive(slot, false);
+            TO1_LOG("[combat-anim] slot %d: stop replaying %016llX (%s, %d lists)\n", slot, static_cast<unsigned long long>(g_crNpc[k]), why, g_crLists[k]);
+            g_crNpc[k] = 0;
         }
 
         void TickRxCombat()
         {
-            if (!g_crNpc) return;
-            if (!ENTITY::DOES_EXIST(g_crNpc)) { StopRxCombat("gone"); return; }
-            if (IsDead(g_crNpc)) { StopRxCombat("dead"); return; }
-            if (g_crNpc == g_rxAnimNpc || g_crNpc == g_rvNpc) { StopRxCombat("a melee / execution stream has it"); return; }
-            if (g_clock - g_crLast > 0.5f) StopRxCombat("stream ended");
+            for (int k = 0; k < kStreams; ++k) {
+                const StringId64 n = g_crNpc[k];
+                if (!n) continue;
+                if (!ENTITY::DOES_EXIST(n)) { StopRxCombat(k, "gone"); continue; }
+                if (IsDead(n)) { StopRxCombat(k, "dead"); continue; }
+                if (n == g_rxAnimNpc || n == g_rvNpc) { StopRxCombat(k, "a melee / execution stream has it"); continue; }
+                if (g_clock - g_crLast[k] > 0.6f) StopRxCombat(k, "stream ended");
+            }
         }
     }
 
@@ -879,21 +931,26 @@ namespace coop::enemies {
         if (!pkt.npc || !pkt.bits || size < need) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
         if (pkt.npc == g_rxAnimNpc || pkt.npc == g_rvNpc) return;      // melee / execution streams win
-        if (pkt.npc != g_crNpc) {
-            StopRxCombat("another enemy");
-            NetAnimClearSlot(kCombatSlot);
-            g_crNpc = pkt.npc;
-            g_crLists = 0;
-            TO1_LOG("[combat-anim] replaying the host's %016llX (fighting us) on our copy\n", static_cast<unsigned long long>(pkt.npc));
+        int k = -1;
+        for (int i = 0; i < kStreams; ++i) if (g_crNpc[i] == pkt.npc) { k = i; break; }
+        if (k < 0) {
+            for (int i = 0; i < kStreams; ++i) if (!g_crNpc[i]) { k = i; break; }
+            if (k < 0) return;                                             // all slots busy
+            const int slot = kFirstStreamSlot + k;
+            NetAnimClearSlot(slot);
+            g_crNpc[k] = pkt.npc;
+            g_crLists[k] = 0;
+            TO1_LOG("[combat-anim] slot %d: replaying the host's %016llX (fighting us) on our copy\n", slot, static_cast<unsigned long long>(pkt.npc));
         }
-        g_crLast = g_clock;
-        if (!NetSetSlotOwnRig(kCombatSlot, pkt.npc)) return;          // rig learned next frame
-        if (NetAnimRxIngest(kCombatSlot, pkt.seq)) {
-            NetSetRemoteAnimCmds(kCombatSlot, pkt.data, pkt.bits, pkt.skelId, 0, pkt.sendMs);
-            ++g_crLists;
+        const int slot = kFirstStreamSlot + k;
+        g_crLast[k] = g_clock;
+        if (!NetSetSlotOwnRig(slot, pkt.npc)) return;                  // rig learned next frame
+        if (NetAnimRxIngest(slot, pkt.seq)) {
+            NetSetRemoteAnimCmds(slot, pkt.data, pkt.bits, pkt.skelId, 0, pkt.sendMs);
+            ++g_crLists[k];
         }
-        NetApplyRemoteAnim(kCombatSlot, pkt.npc, pkt.spine);
-        NetSetSlotStreamAlive(kCombatSlot, true);
+        NetApplyRemoteAnim(slot, pkt.npc, pkt.spine);
+        NetSetSlotStreamAlive(slot, true);
     }
 
     void Reset()

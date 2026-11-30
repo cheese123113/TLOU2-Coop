@@ -65,8 +65,9 @@ struct TxChan {
 TxChan g_txEnemy;
 volatile uintptr_t g_enemyCapAC = 0, g_enemyCapSkel = 0;
 // and one more for the enemy fighting the partner (combat animation streaming, host -> partner)
-TxChan g_txCombat;
-volatile uintptr_t g_combatCapAC = 0, g_combatCapSkel = 0;
+TxChan g_txCombat[kCombatChans];
+volatile uintptr_t g_combatCapAC[kCombatChans] = {}, g_combatCapSkel[kCombatChans] = {};
+TxChan* CombatChan(int k) { return (k >= 0 && k < kCombatChans) ? &g_txCombat[k] : nullptr; }
 
 // Diagnostics (copy jumps): player captures, and how often a capture's length differs from
 // the previous one by more than a quarter (two different lists alternating would show here).
@@ -465,17 +466,18 @@ void NetSetEnemyCaptureSource(uint64_t objSid)
     }
 }
 
-void NetSetCombatCaptureSource(uint64_t objSid)
+void NetSetCombatCaptureSource(int chan, uint64_t objSid)
 {
+    if (chan < 0 || chan >= kCombatChans) return;
     uintptr_t ac = 0;
     if (objSid) {
         const uint64_t obj = DcManager::LookupObject(objSid);
         if (obj) ac = Rd<uintptr_t>((uintptr_t)obj + GO_ANIMCONTROL);
     }
     if (!San(ac)) ac = 0;
-    if (ac != g_combatCapAC) {
-        g_combatCapAC = ac;
-        TxPublishTo(&g_txCombat, nullptr, 0);
+    if (ac != g_combatCapAC[chan]) {
+        g_combatCapAC[chan] = ac;
+        TxPublishTo(&g_txCombat[chan], nullptr, 0);
     }
 }
 
@@ -511,9 +513,10 @@ uint16_t NetGetEnemyAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSk
 {
     return ChanAnimCmdsRaw(g_txEnemy, g_enemyCapAC, g_enemyCapSkel, out, maxBytes, outSkelId);
 }
-uint16_t NetGetCombatAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId)
+uint16_t NetGetCombatAnimCmdsRaw(int chan, uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId)
 {
-    return ChanAnimCmdsRaw(g_txCombat, g_combatCapAC, g_combatCapSkel, out, maxBytes, outSkelId);
+    if (chan < 0 || chan >= kCombatChans) return 0;
+    return ChanAnimCmdsRaw(g_txCombat[chan], g_combatCapAC[chan], g_combatCapSkel[chan], out, maxBytes, outSkelId);
 }
 
 // spinea..neck local quats of any character (what NetCaptureLocalAnim reads for the player)

@@ -58,8 +58,8 @@ void NetDiagPlayerLayers(void (*logfn)(const char*));   // game thread: log the 
 uint64_t NetDiagFindClipLayer(uint64_t nameId);          // game thread: which other layer resolves a clip (0 = none)   // player captures, big length changes, empty captures   // 1 ms capture clock for sendMs stamps (from game start)
 void     NetSetEnemyCaptureSource(uint64_t objSid);
 uint16_t NetGetEnemyAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId);
-void     NetSetCombatCaptureSource(uint64_t objSid);                                    // host: the enemy fighting the partner (0 = none)
-uint16_t NetGetCombatAnimCmdsRaw(uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId);
+void     NetSetCombatCaptureSource(int chan, uint64_t objSid);                          // host: an enemy fighting the partner (0 = none), chan 0..3
+uint16_t NetGetCombatAnimCmdsRaw(int chan, uint8_t* out, uint16_t maxBytes, uint32_t* outSkelId);
 bool     NetGetObjectSpine(uint64_t objSid, float* spine20);
 bool     NetGetObjectJoints(uint64_t objSid, int count, float* out);   // diagnostics: first joints, 8 floats each
 void     NetTakePostAnimStats(int slot, long* frames, long* bigPost, float* maxPostDeg, long* bigPre, float* maxPreDeg);

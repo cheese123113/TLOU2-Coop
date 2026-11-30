@@ -378,8 +378,10 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
 // Co-op enemy capture channel: one enemy whose list is captured alongside the player's.
 extern TxChan g_txEnemy;
 extern volatile uintptr_t g_enemyCapAC, g_enemyCapSkel;
-extern TxChan g_txCombat;
-extern volatile uintptr_t g_combatCapAC, g_combatCapSkel;
+constexpr int kCombatChans = 4;      // enemies streamed at once (host -> partner)
+extern TxChan g_txCombat[kCombatChans];
+extern volatile uintptr_t g_combatCapAC[kCombatChans], g_combatCapSkel[kCombatChans];
+TxChan* CombatChan(int k);           // (TxChan is opaque outside anim-tx.cpp)
 
 // ---- defined in anim-rx.cpp -----------------------------------------------
 uintptr_t ReplayOntoNpc(uintptr_t ac, uintptr_t ctx, uintptr_t a3,
