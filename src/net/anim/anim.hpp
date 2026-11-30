@@ -64,7 +64,12 @@ void     NetTakePostAnimStats(int slot, long* frames, long* bigPost, float* maxP
 void     NetResetPostAnimLog();
 bool     NetGetLocalPose(int* count, float* t0, float (*q)[4]);                      // game thread: the local player's latest finished pose
 void     NetSetRemotePose(int slot, int count, const float* t0, const float (*q)[4]);  // game thread: a partner's streamed pose
-long     NetTakePoseApplied(int slot);                                                // frames a streamed pose was written onto the copy
+long     NetTakePoseApplied(int slot);
+void     NetSetVictimCaptureObj(uintptr_t obj);                                       // attacker: capture this object's pose (0 = stop)
+bool     NetGetVictimPose(int* count, float* t0, float (*q)[4]);
+void     NetSetRemoteVictimPose(uintptr_t targetAC, int count, const float* t0, const float (*q)[4]);   // partner: write onto this AnimControl's object
+void     NetClearRemoteVictimPose();
+long     NetTakeVictimPoseApplied();                                                // frames a streamed pose was written onto the copy
 long     NetTakePlantMineFrames();   // local player frames with a trap-mine planting animation since the last call
 void     NetTakeTxListStats(int chan, long* lists, long* noClip, long* empties, uint64_t* sids8, long* counts8);   // chan 0 player, 1 enemy
 void     NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, long* unnamed, long* dropped, long* lastUnknownOp);   // chan 0 player, 1 enemy

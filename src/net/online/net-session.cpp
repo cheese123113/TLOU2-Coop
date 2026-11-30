@@ -103,6 +103,7 @@ namespace net::session {
         case NetPacketType::CoopLogChunk: return "CoopLogChunk";
         case NetPacketType::CoopLogAck: return "CoopLogAck";
         case NetPacketType::CoopPose: return "CoopPose";
+        case NetPacketType::CoopVictimPose: return "CoopVictimPose";
         default:                     return "?";
         }
     }
@@ -562,6 +563,11 @@ namespace net::session {
                 (g_role == NetRole::Host && PeerForAddr(from)))
                 coop::enemies::OnEnemyAnim(hdr.senderSlot, body, bodyLen);
             break;
+        case NetPacketType::CoopVictimPose:
+            if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
+                (g_role == NetRole::Host && PeerForAddr(from)))
+                coop::enemies::OnVictimPose(hdr.senderSlot, body, bodyLen);
+            break;
         case NetPacketType::CoopPose:
             if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
                 (g_role == NetRole::Host && PeerForAddr(from)))
@@ -610,6 +616,16 @@ namespace net::session {
             NetPeer& peer = g_peers[s];
             if (!peer.active) continue;
             SendRaw(peer, NetPacketType::CoopPose, static_cast<uint8_t>(g_mySlot), 0, payload, len);
+        }
+    }
+
+    void SendCoopVictimPose(const void* payload, size_t len)
+    {
+        if (!IsConnected()) return;
+        for (int s = 0; s < kMaxNetPlayers; s++) {
+            NetPeer& peer = g_peers[s];
+            if (!peer.active) continue;
+            SendRaw(peer, NetPacketType::CoopVictimPose, static_cast<uint8_t>(g_mySlot), 0, payload, len);
         }
     }
 

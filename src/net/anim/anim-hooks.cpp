@@ -360,6 +360,72 @@ void NetSetRemotePose(int slot, int count, const float* t0, const float (*q)[4])
     b.gen.fetch_add(1, std::memory_order_release);           // even: done
 }
 
+// the execution victim: captured on the attacker's machine, applied on the partner's
+static std::atomic<uintptr_t> g_victimCapObj{ 0 };
+static PoseBuf g_victimPose;
+static std::atomic<uintptr_t> g_rxVictimAC{ 0 };
+static PoseBuf g_rxVictimPose;
+static volatile long g_victimApplied = 0;
+void NetSetVictimCaptureObj(uintptr_t obj) { g_victimCapObj.store(obj, std::memory_order_relaxed); g_victimPose.count = 0; }
+bool NetGetVictimPose(int* count, float* t0, float (*q)[4])
+{
+    for (int t = 0; t < 3; ++t) {
+        const uint32_t g0 = g_victimPose.gen.load(std::memory_order_acquire);
+        if (g0 & 1u) continue;
+        const int n = g_victimPose.count;
+        if (n <= 0 || n > kCoopPoseJoints) return false;
+        memcpy(q, g_victimPose.q, sizeof(float) * 4 * n);
+        memcpy(t0, g_victimPose.t0, sizeof g_victimPose.t0);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_victimPose.gen.load(std::memory_order_relaxed) == g0) { *count = n; return true; }
+    }
+    return false;
+}
+void NetSetRemoteVictimPose(uintptr_t targetAC, int count, const float* t0, const float (*q)[4])
+{
+    if (!targetAC || count <= 0 || count > kCoopPoseJoints) return;
+    g_rxVictimPose.gen.fetch_add(1, std::memory_order_acq_rel);
+    g_rxVictimPose.count = count;
+    memcpy(g_rxVictimPose.t0, t0, sizeof g_rxVictimPose.t0);
+    memcpy(g_rxVictimPose.q, q, sizeof(float) * 4 * count);
+    g_rxVictimPose.stampMs = g_nowMs;
+    g_rxVictimPose.gen.fetch_add(1, std::memory_order_release);
+    g_rxVictimAC.store(targetAC, std::memory_order_release);
+}
+void NetClearRemoteVictimPose() { g_rxVictimAC.store(0, std::memory_order_release); }
+long NetTakeVictimPoseApplied() { return _InterlockedExchange(&g_victimApplied, 0); }
+
+static void CapturePoseInto(PoseBuf& b, uintptr_t arr)
+{
+    static thread_local float q[kCoopPoseJoints][4];
+    float t0[3];
+    const int n = ReadPose(arr, q, t0);
+    b.gen.fetch_add(1, std::memory_order_acq_rel);
+    b.count = n;
+    memcpy(b.t0, t0, sizeof t0);
+    memcpy(b.q, q, sizeof(float) * 4 * n);
+    b.stampMs = g_nowMs;
+    b.gen.fetch_add(1, std::memory_order_release);
+}
+static bool ApplyPoseFrom(PoseBuf& b, uintptr_t arr)
+{
+    const uint32_t g0 = b.gen.load(std::memory_order_acquire);
+    if ((g0 & 1u) || b.count <= 0 || g_nowMs - b.stampMs >= 250) return false;
+    static thread_local float q[kCoopPoseJoints][4];
+    float t0[3];
+    const int n = b.count;
+    memcpy(q, b.q, sizeof(float) * 4 * n);
+    memcpy(t0, b.t0, sizeof t0);
+    std::atomic_thread_fence(std::memory_order_acquire);
+    if (b.gen.load(std::memory_order_relaxed) != g0) return false;
+    static thread_local float mine[kCoopPoseJoints][4];
+    float mt0[3];
+    if (ReadPose(arr, mine, mt0) != n) return false;          // different rig: leave it alone
+    for (int j = 0; j < n; ++j) SafeRW(arr + 48ull * j + 16, q[j], 16, true);
+    SafeRW(arr + 32, t0, 12, true);
+    return true;
+}
+
 long NetTakePoseApplied(int slot)
 {
     return (slot >= 0 && slot < kMaxNetPlayers) ? _InterlockedExchange(&g_poseApplied[slot], 0) : 0;
@@ -490,6 +556,10 @@ static uintptr_t __fastcall hk_PostAnim(uintptr_t obj) {
         const uintptr_t ad = Rd<uintptr_t>(obj + 0x1C0);
         const uintptr_t arr = San(ad) ? Rd<uintptr_t>(ad + 0xE0) : 0;
         if (ac && San(arr)) {
+            // the execution victim (attacker side) / the posed victim copy (partner side)
+            if (obj == g_victimCapObj.load(std::memory_order_relaxed)) CapturePoseInto(g_victimPose, arr);
+            if (ac == g_rxVictimAC.load(std::memory_order_acquire) && ApplyPoseFrom(g_rxVictimPose, arr))
+                _InterlockedIncrement(&g_victimApplied);
             // the local player: keep its finished pose for the game thread
             if (ac == g_localAC) {
                 static float q[kCoopPoseJoints][4];

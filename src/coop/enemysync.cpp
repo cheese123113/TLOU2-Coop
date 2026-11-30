@@ -64,10 +64,12 @@ namespace coop::enemies {
         // for the level scripts. Falls back to zero health if the attack is refused.
         void StopRxEnemyAnim(const char* why);
         StringId64 g_rxAnimNpc = 0;
+        StringId64 g_rvNpc = 0;          // partner side: the enemy posed by the partner's execution stream (below)
 
         void ApplyDeath(StringId64 npc)
         {
             if (npc == g_rxAnimNpc) StopRxEnemyAnim("the enemy is being killed");   // never replay onto a dying NPC
+            if (npc == g_rvNpc) { NetClearRemoteVictimPose(); net::hooks::SetGuardedReplayEnemy(0); g_rvNpc = 0; }
             const uintptr_t target = static_cast<uintptr_t>(DcManager::LookupObject(npc));
             const uintptr_t player = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
             bool killed = false;
@@ -187,7 +189,20 @@ namespace coop::enemies {
         // TickDamage holds back the kill of the enemy whose finisher death is still streaming.
         // (No longer used: holding the kill until the death animation ended made melee kills reach
         // the partner 0.5-1.8 s late. A kill is now sent the moment it happens, see below.)
-        bool KillReportHeld(StringId64) { return false; }
+        // ---- execution / stealth-grab victim (pose streaming)
+        // ATTACKER: the enemy our execution hit killed. Its finished pose and placement go to the
+        // partner ~30 times a second while it plays its half of the execution; its kill is held
+        // until its body goes limp (or 6 s), so it does not drop dead at the start over there.
+        StringId64 g_vpNpc = 0;
+        float      g_vpStart = 0.0f, g_vpNext = 0.0f;
+        uint32_t   g_vpSeq = 0;
+        int        g_vpPackets = 0;
+        // PARTNER: the enemy our copy of which is being posed (g_rvNpc is declared above)
+        float      g_rvLast = 0.0f;
+        float      g_rvPos[3] = {}, g_rvRot[4] = {};
+        int        g_rvPackets = 0;
+
+        bool KillReportHeld(StringId64 npc) { return npc && npc == g_vpNpc; }
 
         void TickTxEnemyAnim()
         {
@@ -213,9 +228,24 @@ namespace coop::enemies {
             if (g_clock > g_txAnimUntil) { StopTxEnemyAnim("reaction window over"); return; }
             if (!ENTITY::DOES_EXIST(g_txAnimNpc)) { StopTxEnemyAnim("gone"); return; }
             if (IsDead(g_txAnimNpc)) {
+                const StringId64 npc = g_txAnimNpc;
+                // An execution / stealth kill: the victim's pose is streamed (TickVictimPose) and
+                // its kill follows when that ends.
+                const uint64_t ex = net::hooks::LastLocalExecutionMs();
+                if (ex && GetTickCount64() - ex < 1000 && net::session::IsRunning()) {
+                    if (const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(npc))) {
+                        g_vpNpc = npc;
+                        g_vpStart = g_clock;
+                        g_vpNext = 0.0f;
+                        g_vpPackets = 0;
+                        NetSetVictimCaptureObj(obj);
+                        TO1_LOG("[victim] execution on %016llX -> streaming its pose, kill held until it goes limp\n", static_cast<unsigned long long>(npc));
+                        StopTxEnemyAnim("execution: its pose is streamed instead");
+                        return;
+                    }
+                }
                 // Killed by our hit: tell the partner NOW (not on the next damage tick, and not
                 // after the death animation), so it dies on their screen at the same moment.
-                const StringId64 npc = g_txAnimNpc;
                 Known& k = g_known[npc];
                 if (!k.dead) {
                     std::vector<CoopEnemyEntry> kill{ { npc, 0.0f, 1 } };
@@ -458,7 +488,7 @@ namespace coop::enemies {
                 Follower& f = it->second;
                 if (!ENTITY::DOES_EXIST(npc) || g_clock - f.lastSeen > kFollowerTimeout) { it = g_followers.erase(it); continue; }
                 if (IsDead(npc) || !f.haveTarget) { ++it; continue; }    // a corpse ragdolls on its own
-                if (npc == g_rxAnimNpc) { ++it; continue; }              // playing the partner's melee / finisher stream
+                if (npc == g_rxAnimNpc || npc == g_rvNpc) { ++it; continue; }   // playing the partner's melee stream / posed by it
 
                 if (!f.aiOff) { TakeOver(npc); f.aiOff = true; }
                 const Transform t = LOCATOR::GET_TRANSFORM(npc);
@@ -533,7 +563,7 @@ namespace coop::enemies {
             for (StringId64 npc : complete ? FEDRA::GET_ALL_ENEMIES() : std::vector<StringId64>{}) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
                 if (g_alive.enemies.count(npc)) continue;
-                if (npc == g_rxAnimNpc) continue;              // mid-finisher: the host's kill report follows its stream
+                if (npc == g_rxAnimNpc || npc == g_rvNpc) continue;   // mid-execution: the host's kill report follows its stream
                 ENTITY::KILL_ENTITY(npc);
                 g_known[npc] = { 0.0f, true };            // not reported back as our own kill
                 g_followers.erase(npc);
@@ -652,6 +682,111 @@ namespace coop::enemies {
         return false;
     }
 
+    namespace {
+        void SendKillNow(StringId64 npc, const char* why)
+        {
+            Known& k = g_known[npc];
+            if (k.dead) return;
+            std::vector<CoopEnemyEntry> kill{ { npc, 0.0f, 1 } };
+            FlushDamage(kill);
+            k.dead = true;
+            k.health = 0.0f;
+            TO1_LOG("[enemies] local kill %016llX (%s) -> sent\n", static_cast<unsigned long long>(npc), why);
+        }
+
+        // ATTACKER side
+        void TickVictimPose()
+        {
+            if (!g_vpNpc) return;
+            const StringId64 npc = g_vpNpc;
+            const float age = g_clock - g_vpStart;
+            const bool gone = !ENTITY::DOES_EXIST(npc);
+            const bool limp = !gone && age > 0.6f && IsRagdolling(npc);
+            if (gone || limp || age > 6.0f || !net::session::IsRunning()) {
+                NetSetVictimCaptureObj(0);
+                g_vpNpc = 0;
+                TO1_LOG("[victim] %016llX pose stream over (%s, %.1f s, %d packets)\n", static_cast<unsigned long long>(npc),
+                    gone ? "gone" : (limp ? "went limp" : "time"), age, g_vpPackets);
+                if (!gone) SendKillNow(npc, "execution over");
+                return;
+            }
+            if (g_clock < g_vpNext) return;
+            g_vpNext = g_clock + 1.0f / 30.0f;
+            static float q[kCoopPoseJoints][4];
+            float t0[3];
+            int n = 0;
+            if (!NetGetVictimPose(&n, t0, q)) return;
+            static CoopVictimPosePayload pkt;
+            pkt.npc = npc;
+            pkt.seq = ++g_vpSeq;
+            const Transform t = LOCATOR::GET_TRANSFORM(npc);
+            pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
+            pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
+            pkt.count = static_cast<uint16_t>(n);
+            memcpy(pkt.t0, t0, sizeof t0);
+            for (int j = 0; j < n; ++j)
+                for (int k = 0; k < 4; ++k) {
+                    const float v = (std::max)(-1.0f, (std::min)(1.0f, q[j][k]));
+                    pkt.q[j][k] = static_cast<int16_t>(std::lround(v * 32767.0f));
+                }
+            net::session::SendCoopVictimPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n);
+            ++g_vpPackets;
+        }
+
+        // PARTNER side: keep the posed copy where the attacker's game has it; let go when the
+        // stream stops (the kill follows from the attacker).
+        void TickRxVictimPose()
+        {
+            if (!g_rvNpc) return;
+            if (!ENTITY::DOES_EXIST(g_rvNpc) || g_clock - g_rvLast > 0.5f) {
+                TO1_LOG("[victim] partner's execution victim %016llX released (%d poses, %ld frames written)\n",
+                    static_cast<unsigned long long>(g_rvNpc), g_rvPackets, NetTakeVictimPoseApplied());
+                NetClearRemoteVictimPose();
+                net::hooks::SetGuardedReplayEnemy(0);
+                g_rvNpc = 0;
+                return;
+            }
+            net::hooks::SetGuardedReplayEnemy(static_cast<uintptr_t>(DcManager::LookupObject(g_rvNpc)));
+            LOCATOR::SET_OBJECT_LOCATOR(g_rvNpc, MEMORY::ALLOC_BOUND_FRAME(
+                Vector3{ g_rvPos[0], g_rvPos[1], g_rvPos[2] }, Quaternion{ g_rvRot[0], g_rvRot[1], g_rvRot[2], g_rvRot[3] }));
+        }
+    }
+
+    void OnVictimPose(uint8_t senderSlot, const uint8_t* data, size_t size)
+    {
+        (void)senderSlot;
+        if (size < offsetof(CoopVictimPosePayload, q)) return;
+        static CoopVictimPosePayload pkt;
+        memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
+        const int n = pkt.count;
+        if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n) return;
+        for (float f : pkt.pos) if (!std::isfinite(f)) return;
+        if (!ENTITY::DOES_EXIST(pkt.npc) || IsPuppet(pkt.npc) || IsDead(pkt.npc)) return;
+        const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(pkt.npc));
+        uintptr_t ac = 0;
+        if (obj) { __try { ac = *reinterpret_cast<const uintptr_t*>(obj + 0x1B8); } __except (EXCEPTION_EXECUTE_HANDLER) { ac = 0; } }
+        if (!ac) return;
+        if (pkt.npc != g_rvNpc) {
+            if (pkt.npc == g_rxAnimNpc) StopRxEnemyAnim("the partner's execution poses it now");
+            g_rvNpc = pkt.npc;
+            g_rvPackets = 0;
+            NetTakeVictimPoseApplied();
+            TO1_LOG("[victim] partner's execution on %016llX -> posing our copy with its pose\n", static_cast<unsigned long long>(pkt.npc));
+        }
+        static float q[kCoopPoseJoints][4];
+        for (int j = 0; j < n; ++j) {
+            float len2 = 0.0f;
+            for (int k = 0; k < 4; ++k) { q[j][k] = pkt.q[j][k] / 32767.0f; len2 += q[j][k] * q[j][k]; }
+            const float inv = len2 > 1.0e-6f ? 1.0f / std::sqrt(len2) : 0.0f;
+            for (int k = 0; k < 4; ++k) q[j][k] *= inv;
+        }
+        NetSetRemoteVictimPose(ac, n, pkt.t0, q);
+        memcpy(g_rvPos, pkt.pos, sizeof g_rvPos);
+        memcpy(g_rvRot, pkt.rot, sizeof g_rvRot);
+        g_rvLast = g_clock;
+        ++g_rvPackets;
+    }
+
     void Reset()
     {
         g_known.clear();
@@ -669,6 +804,8 @@ namespace coop::enemies {
         if (!(dt > 0.0f) || dt > 1.0f) return;             // paused / loading
         g_clock += dt;
         TickTxEnemyAnim();      // first: a melee victim must be known before TickDamage sees it die
+        TickVictimPose();
+        TickRxVictimPose();
         TickDamage(dt);
         TickRxEnemyAnim();
         if (net::session::IsHost()) {

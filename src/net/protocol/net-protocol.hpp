@@ -9,7 +9,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 57;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose
+constexpr uint16_t kProtocolVersion = 58;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 4;
@@ -38,6 +38,7 @@ enum class NetPacketType : uint8_t {
     CoopLogChunk = 11,  // both ways : CoopLogChunkPayload -- co-op: a piece of the sender's tlou2-coop.log
     CoopLogAck = 12,    // both ways : CoopLogAckPayload -- co-op: "I have your log up to this byte"
     CoopPose = 13,      // both ways : CoopPosePayload -- co-op: the sender's finished body pose (during executions)
+    CoopVictimPose = 14, // both ways : CoopVictimPosePayload -- co-op: the execution victim's pose + placement
 };
 
 enum class NetRejectReason : uint8_t {
@@ -263,6 +264,19 @@ struct CoopPosePayload {
     uint16_t count;          // joints in q (the sender's skeleton, up to kCoopPoseJoints)
     uint16_t pad;
     float    t0[3];          // joint 0 (pelvis) translation
+    int16_t  q[kCoopPoseJoints][4];
+};
+
+// The victim of the sender's execution / stealth grab: its finished pose and where it is, so the
+// receiver's copy of that enemy moves with the attacker instead of dropping dead at the start.
+struct CoopVictimPosePayload {
+    NetSid64 npc;
+    uint32_t seq;
+    float    pos[3];
+    float    rot[4];
+    uint16_t count;
+    uint16_t pad;
+    float    t0[3];
     int16_t  q[kCoopPoseJoints][4];
 };
 
