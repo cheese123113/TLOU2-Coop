@@ -1447,6 +1447,12 @@ namespace net::hooks {
         g_hkWeapon_EmitProjectile = safetyhook::create_mid(reinterpret_cast<void*>(g_base + 0x118CEF0), hkWeapon_EmitProjectile);
         g_hkBulletHit = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x11A0280), reinterpret_cast<void*>(hk_CoopBulletHit));
         g_hkDoorOpen = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0xB63250), reinterpret_cast<void*>(hk_DoorOpen));   // co-op door sync
+        // Thrown items (bottles, bricks, molotovs, pipe / smoke / stun bombs): our throws go to the
+        // partner (NEVT_THROWPROJECTILE), whose game throws the same item from the same spot with
+        // the same velocity (net-replication, "throw-projectile"). Twelve Weeks' own throw sync.
+        if (!g_hkProjectileThrow)
+            g_hkProjectileThrow = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x0DC38E0), reinterpret_cast<void*>(hk_ProjectileThrow));
+        TO1_LOG("[HOOKS] co-op throw sync: %d\n", g_hkProjectileThrow ? 1 : 0);
         TO1_LOG("[HOOKS] co-op shot sync: shot=%d cue=%d arrow=%d impact=%d\n",
             g_hkShot ? 1 : 0, g_hkFireCue ? 1 : 0, g_hkWeapon_EmitProjectile ? 1 : 0, g_hkBulletHit ? 1 : 0);
 

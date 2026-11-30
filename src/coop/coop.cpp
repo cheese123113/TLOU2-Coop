@@ -2268,6 +2268,20 @@ namespace coop {
     void OnPuppetDamaged(int ownerSlot, float amount)
     {
         if (ownerSlot < 0 || ownerSlot >= kMaxNetPlayers || !(amount > 0.0f) || amount > 1.0e5f) return;
+        // Not passed on: burn ticks (< 1) -- with thrown items synced, the same fire burns the
+        // partner in their own game already -- and death-zone / scripted kills (>= 500) on the
+        // copy, which only means the copy stood somewhere it should not. (Both used to flood
+        // the event channel: 1,435 burn ticks in 25 s in one test.)
+        if (amount < 1.0f || amount >= 500.0f) {
+            static ULONGLONG s_nextNote = 0;
+            static long s_skipped = 0;
+            ++s_skipped;
+            if (GetTickCount64() >= s_nextNote) {
+                s_nextNote = GetTickCount64() + 5000;
+                TO1_LOG("[coop] partner slot %d copy damage %.1f not passed on (burn tick / death zone; %ld skipped so far)\n", ownerSlot, amount, s_skipped);
+            }
+            return;
+        }
         CoopHurtEvent e{ amount, 0 };
         // a bullet from an enemy hit the puppet just now -> name that enemy
         if (GetTickCount64() - g_puppetShotAt[ownerSlot].load(std::memory_order_relaxed) < 300)

@@ -46,6 +46,8 @@ WHAT WORKS IN THIS TEST
 - Friendly fire is off: your bullets do not hurt your partner. The host can turn it on with
   friendlyfire=1 in tlou2-coop.ini (the host's setting counts for both players).
   This covers bullets only so far: arrows, explosions and melee can still hurt your partner.
+- Thrown items: a bottle, brick, molotov or bomb one player throws is thrown in the other
+  player's game too, from the same spot (new in M3.40). A partner's molotov or bomb can hurt you.
 - Not shared yet: cutscenes.
 - Test key: F3 = god mode (you take no damage; F3 again turns it off).
 - Both players need this same build (older builds refuse to connect).

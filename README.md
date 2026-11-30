@@ -88,7 +88,8 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 
 - Both players can grab the same item if they take it at the same moment.
 - Enemy melee, grabs, flinches and infected/dog special moves are not copied yet.
-- Thrown items (bottles, bricks, molotovs) are not shown yet.
+- Thrown items (bottles, bricks, molotovs, bombs) are shown since M3.40 (untested). A partner's
+  molotov or bomb can hurt you even with friendly fire off.
 - Turning friendly fire off (the default) only stops bullets. Your arrows, explosions and melee
   can still hurt your partner.
 - Cutscenes are not shared yet.
