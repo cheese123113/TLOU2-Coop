@@ -2333,26 +2333,26 @@ namespace coop {
         void TickMineCount()
         {
             if (!ENTITY::DOES_EXIST(SID("player"))) return;   // menus / loading: no inventory to read
-            static int64_t s_last[2] = { -2, -2 };
+            static int64_t s_last[1] = { -2 };
             static float   s_pendingAt = -1.0f;
             // Which counter holds the trap mine count is not known (get-total-ammo alone did not
             // move when one was planted): the two the mod already calls safely elsewhere, logged
             // on every change; a drop by one in either counts as a plant. (M3.46 also tried
             // get-ammo and get-inventory-item-quantity -- the game crashed at once.)
+            // (M3.47: player-inventory-get-item-quantity crashed the game while a level loaded.)
             const StringId64 mine = SID("trap-bomb");
-            uint64_t raw[2] = {
-                DC::Call<"get-total-ammo">(mine),
-                DC::Call<"player-inventory-get-item-quantity">(mine) };
-            static const char* kNames[2] = { "get-total-ammo", "player-inventory-get-item-quantity" };
+            uint64_t raw[1] = { DC::Call<"get-total-ammo">(mine) };
+            static const char* kNames[1] = { "get-total-ammo" };
             bool planted = false;
-            for (int k = 0; k < 2; ++k) {
-                const int64_t n = (raw[k] == static_cast<uint64_t>(-1) || raw[k] > 999) ? -1 : static_cast<int64_t>(raw[k]);
+            for (int k = 0; k < 1; ++k) {
+                // raw value as an int64 (no filtering: what it returns for trap mines is unknown)
+                const int64_t n = static_cast<int64_t>(raw[k]);
                 if (n != s_last[k]) {
                     static int s_logged = 0;
                     if (s_logged++ < 40)
                         TO1_LOG("[placed] trap mine count via %s: %lld -> %lld (raw %llX)\n", kNames[k],
                             static_cast<long long>(s_last[k]), static_cast<long long>(n), static_cast<unsigned long long>(raw[k]));
-                    if (s_last[k] >= 0 && n >= 0 && n == s_last[k] - 1) planted = true;
+                    if (s_last[k] >= 0 && n >= 0 && n < 1000 && n == s_last[k] - 1) planted = true;
                     s_last[k] = n;
                 }
             }
