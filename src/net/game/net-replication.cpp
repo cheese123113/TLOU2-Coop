@@ -1,3 +1,4 @@
+#include "sid/sidbase.hpp"
 #include "net-replication.hpp"
 #include "net-player.hpp"
 #include "anim.hpp"
@@ -1664,6 +1665,15 @@ namespace net::replication {
             uint64_t toVec = MEMORY::ALLOC_VECTOR({ evt.toPos[0],  evt.toPos[1],  evt.toPos[2] });
 
             uint64_t projectileSID = DC::Call<"throw-projectile">(fromVec, toVec, evt.throwableSID, -1.0f);
+            {
+                static long s_logged = 0;
+                if (++s_logged <= 60) {
+                    const char* n = (evt.throwableSID && NdGameSdk::Sidbase::g_bSidbaseAvailable)
+                        ? NdGameSdk::Sidbase::StringIdToStringInternal(static_cast<StringId64>(evt.throwableSID)) : nullptr;
+                    TO1_LOG("[throw] partner threw %s (%016llX) -> thrown here: %s\n", (n && n[0]) ? n : "?",
+                        static_cast<unsigned long long>(evt.throwableSID), projectileSID ? "yes" : "FAILED");
+                }
+            }
 
             uintptr_t projectile = DcManager::LookupObject(projectileSID);
             if (projectile) {

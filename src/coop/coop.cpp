@@ -1866,6 +1866,7 @@ namespace coop {
             InstallSaveBlock();
             InstallRogueSeedHooks();
             net::hooks::InstallMeleeProbe();
+            net::hooks::InstallThrowHook();
             coop::update::CleanupOld();
             if (g_cfg.updateCheck) coop::update::StartCheck();
             TO1_LOG("[coop] %s ready. F7 host, F8 join, F6 leave, F9 discovery probe%s\n", coop::version::kName,

@@ -16,6 +16,7 @@
 #include "gameplay/perks/perk-registry.hpp"
 #include "gameplay/barrel-check.hpp"
 #include "gameplay/melee.hpp"
+#include "sid/sidbase.hpp"
 
 #include <bit>
 #include <cmath>
@@ -117,11 +118,28 @@ namespace net::hooks {
     }
 
     static SafetyHookInline g_hkProjectileThrow;
+    static const char* ItemName(uint64_t sid)
+    {
+        const char* n = (sid && NdGameSdk::Sidbase::g_bSidbaseAvailable) ? NdGameSdk::Sidbase::StringIdToStringInternal(static_cast<StringId64>(sid)) : nullptr;
+        return (n && n[0]) ? n : "?";
+    }
     static bool __fastcall hk_ProjectileThrow(uintptr_t player, uintptr_t weapon,
         uintptr_t fromPos, uintptr_t toPos,
         uintptr_t velocity)
     {
         uintptr_t local = NetPlayers::LocalPtr();
+        // Every throw / placement of ours is logged by item name (also outside a session), so
+        // which items go through this path (traps / mines?) can be checked solo.
+        if (local && player == local) {
+            static long s_logged = 0;
+            if (_InterlockedIncrement(&s_logged) <= 60) {
+                const uint64_t item = net::engine::GetPlayerWeaponId(local);
+                const float* v = reinterpret_cast<const float*>(velocity);
+                TO1_LOG("[throw] you threw %s (%016llX), speed %.1f m/s%s\n", ItemName(item), static_cast<unsigned long long>(item),
+                    v ? std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]) : 0.0f,
+                    net::session::IsRunning() ? " -> sent to the partner" : " (no session)");
+            }
+        }
         if (local && player == local && net::session::IsRunning()) {
             float* f = reinterpret_cast<float*>(fromPos);
             float* t = reinterpret_cast<float*>(toPos);
@@ -1431,6 +1449,15 @@ namespace net::hooks {
         TO1_LOG("[HOOKS] health damage hook %s\n", g_hkHealthApplyDamage ? "installed" : "FAILED");
     }
 
+    // The throw hook alone (startup: throws are logged by item name even without a session;
+    // sending to the partner only happens in one). Idempotent.
+    void InstallThrowHook()
+    {
+        if (g_hkProjectileThrow) return;
+        g_hkProjectileThrow = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x0DC38E0), reinterpret_cast<void*>(hk_ProjectileThrow));
+        TO1_LOG("[HOOKS] throw hook %s\n", g_hkProjectileThrow ? "installed" : "FAILED");
+    }
+
     void InstallCoopHooks()
     {
         if (g_installed) return;
@@ -1450,9 +1477,7 @@ namespace net::hooks {
         // Thrown items (bottles, bricks, molotovs, pipe / smoke / stun bombs): our throws go to the
         // partner (NEVT_THROWPROJECTILE), whose game throws the same item from the same spot with
         // the same velocity (net-replication, "throw-projectile"). Twelve Weeks' own throw sync.
-        if (!g_hkProjectileThrow)
-            g_hkProjectileThrow = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x0DC38E0), reinterpret_cast<void*>(hk_ProjectileThrow));
-        TO1_LOG("[HOOKS] co-op throw sync: %d\n", g_hkProjectileThrow ? 1 : 0);
+        InstallThrowHook();
         TO1_LOG("[HOOKS] co-op shot sync: shot=%d cue=%d arrow=%d impact=%d\n",
             g_hkShot ? 1 : 0, g_hkFireCue ? 1 : 0, g_hkWeapon_EmitProjectile ? 1 : 0, g_hkBulletHit ? 1 : 0);
 

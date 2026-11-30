@@ -14,7 +14,8 @@ namespace net::hooks {
 	void SetGuardedReplayEnemy(uintptr_t npc);  // co-op: the enemy replaying the partner's melee / finisher stream gets the body guards (0 = none)
 	void SetGuardedTestPuppet(uintptr_t npc);   // co-op test: the F10 copy gets the partner-copy body guards (0 = none)
 	void InstallCoopHooks();
-	void InstallHealthHook();       // the health damage hook only (god mode in solo play; part of InstallCoopHooks)        // co-op: puppet guards only (removed by RemoveMultiplayerHooks)
+	void InstallHealthHook();
+	void InstallThrowHook();        // the projectile-throw hook only (startup; part of InstallCoopHooks)       // the health damage hook only (god mode in solo play; part of InstallCoopHooks)        // co-op: puppet guards only (removed by RemoveMultiplayerHooks)
 	void RemoveMultiplayerHooks();
 
 	void ReportWithheldMeleeKill(int netSlot, uint64_t weapon, float damage);
