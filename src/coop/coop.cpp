@@ -1975,7 +1975,12 @@ namespace coop {
                 TO1_LOG("[coop] F11: old clip word (before M3.39) %s\n", g_animClipD1Zero ? "ON" : "OFF");
                 Flash(g_animClipD1Zero ? "F11: OLD animation playback (compare)" : "F11: normal animation playback");
             }
-            if (Pressed(VK_F4) && (GetAsyncKeyState(VK_SHIFT) & 0x8000) && ENTITY::DOES_EXIST(SID("player"))) {
+            // Each key is read ONCE: Pressed() reports an edge a single time, so a second Pressed()
+            // of the same key in an else-branch never fires (this broke F4 updating in M3.53-M3.55
+            // and F3 god mode in M3.44-M3.55).
+            const bool f4 = Pressed(VK_F4), f3 = Pressed(VK_F3);
+            const bool shiftDown = (GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0;
+            if (f4 && shiftDown && ENTITY::DOES_EXIST(SID("player"))) {
                 // Shift+F4 (testing): the aim functions on the nearest HUMAN enemy, switched to script
                 // control first -- the state the partner's enemy copies are in (their AI is off).
                 const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
@@ -2004,20 +2009,20 @@ namespace coop {
                 }
                 else Flash("Shift+F4: no human enemy found");
             }
-            else if (Pressed(VK_F4) && !(GetAsyncKeyState(VK_MENU) & 0x8000)
+            else if (f4 && !shiftDown && !(GetAsyncKeyState(VK_MENU) & 0x8000)
                 && coop::update::GetState() == coop::update::State::Available) {
                 coop::update::StartDownload();
                 TO1_LOG("[coop] F4: downloading %s\n", coop::update::LatestName());
                 Flash("F4: downloading the update...");
             }
-            if (Pressed(VK_F3) && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+            if (f3 && shiftDown) {
                 // Shift+F3 (testing): 3 trap mines ("trap-bomb"), to test mine sync without finding any.
                 DC::Call<"give-player-weapon">(SID("trap-bomb"), 3ull, 0ull, 1ull);
                 DC::Call<"set-total-ammo">(SID("trap-bomb"), 3ull);
                 TO1_LOG("[coop] Shift+F3: gave 3 trap mines\n");
                 Flash("Shift+F3: 3 trap mines");
             }
-            else if (Pressed(VK_F3)) {
+            else if (f3) {
                 // F3 (testing): god mode on / off -- the local player takes no damage.
                 g_cfg.godMode = !g_cfg.godMode;
                 TO1_LOG("[coop] F3: god mode %s\n", g_cfg.godMode ? "ON" : "OFF");
