@@ -2332,20 +2332,20 @@ namespace coop {
         // plus 0.45 m forward -- goes to the partner, whose game drops the same mine there.
         void TickMineCount()
         {
-            static int64_t s_last[4] = { -2, -2, -2, -2 };
+            if (!ENTITY::DOES_EXIST(SID("player"))) return;   // menus / loading: no inventory to read
+            static int64_t s_last[2] = { -2, -2 };
             static float   s_pendingAt = -1.0f;
             // Which counter holds the trap mine count is not known (get-total-ammo alone did not
-            // move when one was planted): four candidates, logged on every change; a drop by one
-            // in any of them counts as a plant.
+            // move when one was planted): the two the mod already calls safely elsewhere, logged
+            // on every change; a drop by one in either counts as a plant. (M3.46 also tried
+            // get-ammo and get-inventory-item-quantity -- the game crashed at once.)
             const StringId64 mine = SID("trap-bomb");
-            uint64_t raw[4] = {
+            uint64_t raw[2] = {
                 DC::Call<"get-total-ammo">(mine),
-                DC::Call<"get-ammo">(mine),
-                DC::Call<"get-inventory-item-quantity">(mine),
                 DC::Call<"player-inventory-get-item-quantity">(mine) };
-            static const char* kNames[4] = { "get-total-ammo", "get-ammo", "get-inventory-item-quantity", "player-inventory-get-item-quantity" };
+            static const char* kNames[2] = { "get-total-ammo", "player-inventory-get-item-quantity" };
             bool planted = false;
-            for (int k = 0; k < 4; ++k) {
+            for (int k = 0; k < 2; ++k) {
                 const int64_t n = (raw[k] == static_cast<uint64_t>(-1) || raw[k] > 999) ? -1 : static_cast<int64_t>(raw[k]);
                 if (n != s_last[k]) {
                     static int s_logged = 0;
