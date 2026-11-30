@@ -1971,7 +1971,14 @@ namespace coop {
                 TO1_LOG("[coop] F4: downloading %s\n", coop::update::LatestName());
                 Flash("F4: downloading the update...");
             }
-            if (Pressed(VK_F3)) {
+            if (Pressed(VK_F3) && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
+                // Shift+F3 (testing): 3 trap mines ("trap-bomb"), to test mine sync without finding any.
+                DC::Call<"give-player-weapon">(SID("trap-bomb"), 3ull, 0ull, 1ull);
+                DC::Call<"set-total-ammo">(SID("trap-bomb"), 3ull);
+                TO1_LOG("[coop] Shift+F3: gave 3 trap mines\n");
+                Flash("Shift+F3: 3 trap mines");
+            }
+            else if (Pressed(VK_F3)) {
                 // F3 (testing): god mode on / off -- the local player takes no damage.
                 g_cfg.godMode = !g_cfg.godMode;
                 TO1_LOG("[coop] F3: god mode %s\n", g_cfg.godMode ? "ON" : "OFF");
