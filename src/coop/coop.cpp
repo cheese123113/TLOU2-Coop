@@ -822,18 +822,39 @@ namespace coop {
         void TrackHostLife()
         {
             const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
-            if (!proc) return;
+
+            // "Restart Encounter" / "Restart from Checkpoint" from the pause menu (and any reload)
+            // runs a loading screen: the player is gone for a moment and comes back, often at
+            // nearly the same spot, so the 15 m jump test below misses it. Count a player that was
+            // SEEN missing for at least 0.7 s and is back. (Real time, and only gaps we watched
+            // start: a frozen game while tabbed out never shows a missing player.)
+            static uint64_t s_goneSinceMs = 0;
+            static bool     s_hadPlayer = false;
+            const uint64_t nowMs = GetTickCount64();
+            if (!proc) {
+                if (s_hadPlayer && !s_goneSinceMs) s_goneSinceMs = nowMs ? nowMs : 1;
+                return;
+            }
+            uint64_t goneMs = 0;
+            if (s_goneSinceMs) {
+                goneMs = nowMs - s_goneSinceMs;
+                s_goneSinceMs = 0;
+                if (goneMs >= 200) TO1_LOG("[coop] host player was gone for %.1f s\n", goneMs / 1000.0);
+            }
+            s_hadPlayer = true;
+
             const Vector3 pos = LOCATOR::GET_TRANSFORM(SID("player")).Position;
             const int hp = PLAYER::GET_HEALTH();
 
             const char* why = nullptr;
+            if (goneMs >= 700) why = "restarted / reloaded (loading screen)";
             if (hp <= 0) {
                 if (g_hostDeadSince < 0.0f) g_hostDeadSince = g_clock;
                 if (g_clock - g_hostDeadSince >= 0.5f) g_hostWasDead = true;
             }
             else {
                 g_hostDeadSince = -1.0f;
-                if (g_hostWasDead) { g_hostWasDead = false; why = "died and respawned"; }
+                if (g_hostWasDead) { g_hostWasDead = false; if (!why) why = "died and respawned"; }
             }
             if (g_hostProc && proc != g_hostProc) {
                 const float dx = pos.x - g_hostLastPos.x, dy = pos.y - g_hostLastPos.y, dz = pos.z - g_hostLastPos.z;
@@ -986,7 +1007,7 @@ namespace coop {
                 coop::enemies::Reset(); coop::logshare::Reset();
                 coop::world::Reset();
                 TO1_LOG("[coop] host life %u -> reloading the host's task with it\n", g_where.life);
-                Flash("The host respawned - reloading with them...");
+                Flash("The host restarted - reloading with them...");
                 PlayTaskFromMod(g_where.w.node, g_where.w.task);
                 return;
             }
