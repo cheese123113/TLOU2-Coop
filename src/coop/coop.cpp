@@ -2352,9 +2352,13 @@ namespace coop {
             // forward (+Z) rotated by the player's rotation
             const float fx = 2.0f * (q.x * q.z + q.w * q.y), fz = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
             const float spot[3] = { me.Position.x + fx * 0.45f, me.Position.y, me.Position.z + fz * 0.45f };
-            TO1_LOG("[placed] you planted a trap mine at about %.2f %.2f %.2f%s\n", spot[0], spot[1], spot[2],
-                net::session::IsRunning() ? " -> sent to the partner" : " (no session)");
-            if (!net::session::IsRunning()) return;
+            // NOT sent: re-created on the other side through throw-projectile, a trap mine becomes a
+            // thrown bomb that explodes on landing (M3.49 test: it blew up 0.33 s later next to the
+            // planter's copy, 150 damage forwarded to the planter). Mines need no copy to work: the
+            // planter's own mine goes off on that game's enemies, and damage / kills sync anyway.
+            constexpr bool kSendPlantedMines = false;
+            TO1_LOG("[placed] you planted a trap mine at about %.2f %.2f %.2f (not sent: it only exists in your game)\n", spot[0], spot[1], spot[2]);
+            if (!kSendPlantedMines || !net::session::IsRunning()) return;
             ProjectileThrowEvent evt{};
             evt.fromPos[0] = spot[0]; evt.fromPos[1] = spot[1] + 0.35f; evt.fromPos[2] = spot[2];
             evt.toPos[0] = spot[0];   evt.toPos[1] = spot[1];          evt.toPos[2] = spot[2];
