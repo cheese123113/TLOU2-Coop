@@ -1398,6 +1398,8 @@ namespace net::hooks {
     static std::atomic<int> g_meleeProbeLogs{ 0 };
     static std::atomic<uint64_t> g_lastMeleeWeapon{ 0 }, g_lastMeleeMove{ 0 };
     static std::atomic<uintptr_t> g_lastMeleeVictim{ 0 };
+    static std::atomic<uint64_t>  g_lastExecutionMs{ 0 };
+    uint64_t LastLocalExecutionMs() { return g_lastExecutionMs.load(); }
     uintptr_t TakeLocalMeleeVictim() { return g_lastMeleeVictim.exchange(0); }
     static std::atomic<uint32_t> g_lastMeleeClass{ 0 };
     void LastLocalMelee(uint64_t& weapon, uint32_t& meleeClass, uint64_t& move)
@@ -1415,6 +1417,9 @@ namespace net::hooks {
                 // damage (15000 seen); a normal swing does 10-50.
                 const float dmgSeen = *reinterpret_cast<const float*>(ai + 0x40);
                 if (kind == 1 && local && AttackerFromAttackInfo(ai) == local) g_lastMeleeVictim.store(victim);
+                // an execution / finisher / stealth kill (huge damage): stream our pose for a while
+                if (kind == 1 && local && AttackerFromAttackInfo(ai) == local && dmgSeen >= 1000.0f)
+                    g_lastExecutionMs.store(GetTickCount64());
                 if (kind == 1 && local && AttackerFromAttackInfo(ai) == local && *reinterpret_cast<const uint64_t*>(ai + 0x968)
                     && dmgSeen > 0.0f && dmgSeen <= 100.0f) {
                     g_lastMeleeWeapon.store(*reinterpret_cast<const uint64_t*>(ai + 0x20));

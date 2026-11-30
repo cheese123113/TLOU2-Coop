@@ -306,6 +306,65 @@ static void PaMax(volatile long* v, float deg)
     while (c > cur) { const long was = _InterlockedCompareExchange(v, c, cur); if (was == cur) break; cur = was; }
 }
 
+// ---- Pose streaming (executions / grabs): the local player's finished pose is kept here every
+// frame (anim thread) for the game thread to send while an execution runs; a partner's received
+// pose is written onto their copy after post-anim while it is fresh. Seqlocked both ways.
+struct PoseBuf {
+    std::atomic<uint32_t> gen{ 0 };
+    int   count = 0;
+    float t0[3] = {};
+    float q[kCoopPoseJoints][4] = {};
+    long  stampMs = 0;
+};
+static PoseBuf g_localPose;
+static PoseBuf g_rxPose[kMaxNetPlayers];
+static volatile long g_poseApplied[kMaxNetPlayers];
+
+static int ReadPose(uintptr_t arr, float (*q)[4], float* t0)
+{
+    int n = 0;
+    for (; n < kCoopPoseJoints; ++n) {
+        float v[4]; for (int k = 0; k < 4; ++k) v[k] = Rd<float>(arr + 48ull * n + 16 + 4 * k);
+        const float len2 = v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3];
+        if (!(len2 > 0.9f && len2 < 1.1f)) break;
+        memcpy(q[n], v, sizeof v);
+    }
+    for (int k = 0; k < 3; ++k) t0[k] = Rd<float>(arr + 32 + 4 * k);
+    return n;
+}
+
+bool NetGetLocalPose(int* count, float* t0, float (*q)[4])
+{
+    for (int t = 0; t < 3; ++t) {
+        const uint32_t g0 = g_localPose.gen.load(std::memory_order_acquire);
+        if (g0 & 1u) continue;
+        const int n = g_localPose.count;
+        if (n <= 0 || n > kCoopPoseJoints) return false;
+        memcpy(q, g_localPose.q, sizeof(float) * 4 * n);
+        memcpy(t0, g_localPose.t0, sizeof g_localPose.t0);
+        std::atomic_thread_fence(std::memory_order_acquire);
+        if (g_localPose.gen.load(std::memory_order_relaxed) == g0) { *count = n; return true; }
+    }
+    return false;
+}
+
+void NetSetRemotePose(int slot, int count, const float* t0, const float (*q)[4])
+{
+    if (slot < 0 || slot >= kMaxNetPlayers || count <= 0 || count > kCoopPoseJoints) return;
+    PoseBuf& b = g_rxPose[slot];
+    b.gen.fetch_add(1, std::memory_order_acq_rel);           // odd: writing
+    b.count = count;
+    memcpy(b.t0, t0, sizeof b.t0);
+    memcpy(b.q, q, sizeof(float) * 4 * count);
+    b.stampMs = g_nowMs;
+    b.gen.fetch_add(1, std::memory_order_release);           // even: done
+}
+
+long NetTakePoseApplied(int slot)
+{
+    return (slot >= 0 && slot < kMaxNetPlayers) ? _InterlockedExchange(&g_poseApplied[slot], 0) : 0;
+}
+
 static uintptr_t __fastcall hk_PostAnim(uintptr_t obj) {
     int paSlot = -1; uintptr_t paArr = 0; float paPre[4] = {};
     if (obj && g_animSyncEnabled) {
@@ -422,6 +481,51 @@ static uintptr_t __fastcall hk_PostAnim(uintptr_t obj) {
                         float q[4]; for (int k = 0; k < 4; ++k) q[k] = q20[(idx - 1) * 4 + k];
                         SafeRW(arr + 48ull * idx + 16, q, 16, true);
                     }
+            }
+        }
+    }
+    // ---- pose streaming
+    if (obj && g_animSyncEnabled) {
+        const uintptr_t ac = Rd<uintptr_t>(obj + GO_ANIMCONTROL);
+        const uintptr_t ad = Rd<uintptr_t>(obj + 0x1C0);
+        const uintptr_t arr = San(ad) ? Rd<uintptr_t>(ad + 0xE0) : 0;
+        if (ac && San(arr)) {
+            // the local player: keep its finished pose for the game thread
+            if (ac == g_localAC) {
+                static float q[kCoopPoseJoints][4];
+                float t0[3];
+                const int n = ReadPose(arr, q, t0);
+                g_localPose.gen.fetch_add(1, std::memory_order_acq_rel);
+                g_localPose.count = n;
+                memcpy(g_localPose.t0, t0, sizeof t0);
+                memcpy(g_localPose.q, q, sizeof(float) * 4 * n);
+                g_localPose.stampMs = g_nowMs;
+                g_localPose.gen.fetch_add(1, std::memory_order_release);
+            }
+            // a partner's copy with a fresh streamed pose: write it (same skeleton only)
+            int slot = -1;
+            for (int s = 0; s < kMaxNetPlayers; ++s) if (ac == s_replay[s].npcAC) { slot = s; break; }
+            if (slot >= 0 && slot < kMaxNetPlayers) {
+                PoseBuf& b = g_rxPose[slot];
+                const uint32_t g0 = b.gen.load(std::memory_order_acquire);
+                if (!(g0 & 1u) && b.count > 0 && g_nowMs - b.stampMs < 250) {
+                    static float q[kCoopPoseJoints][4];
+                    float t0[3];
+                    const int n = b.count;
+                    memcpy(q, b.q, sizeof(float) * 4 * n);
+                    memcpy(t0, b.t0, sizeof t0);
+                    std::atomic_thread_fence(std::memory_order_acquire);
+                    if (b.gen.load(std::memory_order_relaxed) == g0) {
+                        // the copy's own joint count must match (same rig), else leave it alone
+                        float mine[kCoopPoseJoints][4]; float mt0[3];
+                        const int have = ReadPose(arr, mine, mt0);
+                        if (have == n) {
+                            for (int j = 0; j < n; ++j) SafeRW(arr + 48ull * j + 16, q[j], 16, true);
+                            SafeRW(arr + 32, t0, 12, true);
+                            _InterlockedIncrement(&g_poseApplied[slot]);
+                        }
+                    }
+                }
             }
         }
     }

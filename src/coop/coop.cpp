@@ -1855,7 +1855,7 @@ namespace coop {
         }
     }
 
-    namespace { void TickPendingHurts(); void TickPlacedItems(); }   // below
+    namespace { void TickPendingHurts(); void TickPlacedItems(); void TickPoseStream(); }   // below
 
     // Diagnostics (trap mines going off for players): what the game's trap-bomb data holds.
     // Logs each symbol's value address, its first 16 qwords, and 8 qwords behind the first one.
@@ -2012,6 +2012,7 @@ namespace coop {
         TickGodMode();
         TickPendingHurts();
         TickPlacedItems();
+        TickPoseStream();
         TickPartnerAnimDiag();
         // the update is in place: restart the game 3 s later (time to read the status line)
         {
@@ -2417,6 +2418,86 @@ namespace coop {
                 ++i;
             }
         }
+    }
+
+    // ------------------------------------------------------------------ pose streaming (executions)
+    // During an execution / finisher / stealth kill the partner's copy of us stood in an A-pose
+    // although every animation counter was clean. For 5 s after such a hit our FINISHED pose (all
+    // joint rotations after post-anim) goes to the partner ~30 times a second and is written
+    // straight onto our copy there -- whatever the engine does internally, the pose matches.
+    namespace {
+        constexpr uint64_t kPoseStreamMs = 5000;
+        long g_poseRx[kMaxNetPlayers] = {};
+        constexpr float    kPoseInterval = 1.0f / 30.0f;
+
+        void TickPoseStream()
+        {
+            // receiver: once a second, how many frames a partner's streamed pose was written onto
+            // its copy (0 while poses arrive = the copy's skeleton has a different joint count)
+            {
+                static float s_nextNote = 0.0f;
+                if (g_clock >= s_nextNote) {
+                    s_nextNote = g_clock + 1.0f;
+                    for (NetPlayer& p : NetPlayers::Remotes()) {
+                        if (p.netSlot < 0 || p.netSlot >= kMaxNetPlayers) continue;
+                        const long applied = NetTakePoseApplied(p.netSlot);
+                        const long got = g_poseRx[p.netSlot]; g_poseRx[p.netSlot] = 0;
+                        if (applied || got)
+                            TO1_LOG("[pose] slot %d last 1 s: %ld poses received, written onto the copy %ld frames%s\n", p.netSlot, got, applied,
+                                (got && !applied) ? " -- NOT written: the copy's skeleton differs" : "");
+                    }
+                }
+            }
+            static float    s_next = 0.0f;
+            static uint32_t s_seq = 0;
+            static uint64_t s_logged = 0;
+            const uint64_t ex = net::hooks::LastLocalExecutionMs();
+            if (!ex || !net::session::IsRunning() || GetTickCount64() - ex > kPoseStreamMs || g_clock < s_next) return;
+            s_next = g_clock + kPoseInterval;
+            static float q[kCoopPoseJoints][4];
+            float t0[3];
+            int n = 0;
+            if (!NetGetLocalPose(&n, t0, q)) return;
+            static CoopPosePayload pkt;
+            pkt.seq = ++s_seq;
+            pkt.count = static_cast<uint16_t>(n);
+            memcpy(pkt.t0, t0, sizeof t0);
+            for (int j = 0; j < n; ++j)
+                for (int k = 0; k < 4; ++k) {
+                    const float v = (std::max)(-1.0f, (std::min)(1.0f, q[j][k]));
+                    pkt.q[j][k] = static_cast<int16_t>(std::lround(v * 32767.0f));
+                }
+            net::session::SendCoopPose(&pkt, offsetof(CoopPosePayload, q) + sizeof(int16_t) * 4 * n);
+            if (s_logged != ex) {
+                s_logged = ex;
+                TO1_LOG("[pose] execution -> streaming our finished pose to the partner for %llu s (%d joints)\n",
+                    static_cast<unsigned long long>(kPoseStreamMs / 1000), n);
+            }
+        }
+    }
+
+    void OnPartnerPose(uint8_t senderSlot, const uint8_t* data, size_t size)
+    {
+        if (senderSlot >= kMaxNetPlayers || size < offsetof(CoopPosePayload, q)) return;
+        static CoopPosePayload pkt;
+        memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
+        const int n = pkt.count;
+        if (n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopPosePayload, q) + sizeof(int16_t) * 4 * n) return;
+        if (!std::isfinite(pkt.t0[0]) || !std::isfinite(pkt.t0[1]) || !std::isfinite(pkt.t0[2])) return;
+        static float q[kCoopPoseJoints][4];
+        for (int j = 0; j < n; ++j) {
+            float len2 = 0.0f;
+            for (int k = 0; k < 4; ++k) { q[j][k] = pkt.q[j][k] / 32767.0f; len2 += q[j][k] * q[j][k]; }
+            const float inv = len2 > 1.0e-6f ? 1.0f / std::sqrt(len2) : 0.0f;
+            for (int k = 0; k < 4; ++k) q[j][k] *= inv;
+        }
+        NetSetRemotePose(senderSlot, n, pkt.t0, q);
+        ++g_poseRx[senderSlot];
+        static uint32_t s_seenSeq[kMaxNetPlayers] = {};
+        if (pkt.seq == 1 || pkt.seq < s_seenSeq[senderSlot]) {
+            TO1_LOG("[pose] partner slot %u is streaming its finished pose (%d joints) -> written onto its copy\n", senderSlot, n);
+        }
+        s_seenSeq[senderSlot] = pkt.seq;
     }
 
     void NoteLocalProjectileSpawn(uint64_t itemSid, uintptr_t process)

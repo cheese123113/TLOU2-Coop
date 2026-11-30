@@ -13,6 +13,7 @@
 #include "net-matchmaking.hpp"
 #include "net-account.hpp"
 #include "net-debug.hpp"
+#include "coop/coop.hpp"
 #include "coop/logshare.hpp"
 #include "coop/enemysync.hpp"
 
@@ -101,6 +102,7 @@ namespace net::session {
         case NetPacketType::CoopEnemyAnim: return "CoopEnemyAnim";
         case NetPacketType::CoopLogChunk: return "CoopLogChunk";
         case NetPacketType::CoopLogAck: return "CoopLogAck";
+        case NetPacketType::CoopPose: return "CoopPose";
         default:                     return "?";
         }
     }
@@ -560,6 +562,11 @@ namespace net::session {
                 (g_role == NetRole::Host && PeerForAddr(from)))
                 coop::enemies::OnEnemyAnim(hdr.senderSlot, body, bodyLen);
             break;
+        case NetPacketType::CoopPose:
+            if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
+                (g_role == NetRole::Host && PeerForAddr(from)))
+                coop::OnPartnerPose(hdr.senderSlot, body, bodyLen);
+            break;
         case NetPacketType::CoopLogChunk:
         case NetPacketType::CoopLogAck:
             if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
@@ -594,6 +601,16 @@ namespace net::session {
         else if (g_role == NetRole::Host && targetSlot < kMaxNetPlayers) peer = &g_peers[targetSlot];
         if (!peer || !peer->active) return;
         SendRaw(*peer, ack ? NetPacketType::CoopLogAck : NetPacketType::CoopLogChunk, static_cast<uint8_t>(g_mySlot), 0, payload, len);
+    }
+
+    void SendCoopPose(const void* payload, size_t len)
+    {
+        if (!IsConnected()) return;
+        for (int s = 0; s < kMaxNetPlayers; s++) {
+            NetPeer& peer = g_peers[s];
+            if (!peer.active) continue;
+            SendRaw(peer, NetPacketType::CoopPose, static_cast<uint8_t>(g_mySlot), 0, payload, len);
+        }
     }
 
     void SendCoopEnemyAnim(const void* payload, size_t len)

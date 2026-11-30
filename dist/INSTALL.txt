@@ -40,6 +40,8 @@ WHAT WORKS IN THIS TEST
   theirs (its animation is copied for 2 seconds after each hit, whatever the weapon).
   A kill (gunshot, melee, finisher) reaches the other screen at once: the enemy dies there at
   the same moment (from M3.38).
+  During an execution / stealth kill the attacker's exact body pose is sent for 5 seconds and
+  copied onto their character on the other screen (from M3.51), so it is not stuck in an A-pose.
 - Enemies see and attack both players; their hits on your partner's character hurt your partner.
   A gunshot only counts if the enemy that fired has a clear line to you on YOUR screen, so
   cover you are behind in your own game protects you (new in M3.36).

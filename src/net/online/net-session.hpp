@@ -17,7 +17,8 @@ namespace net::session {
     void SendCoopEnemies(const void* payload, size_t len);   // co-op: host -> partners, unreliable
     void SendCoopAlive(const void* payload, size_t len);     // co-op: host -> partners, living-enemy snapshot
     void SendCoopEnemyAnim(const void* payload, size_t len);
-    void SendCoopLog(bool ack, uint8_t targetSlot, const void* payload, size_t len);   // co-op: log sharing chunk / confirmation // co-op: both ways, an enemy's melee reaction animation
+    void SendCoopLog(bool ack, uint8_t targetSlot, const void* payload, size_t len);
+    void SendCoopPose(const void* payload, size_t len);   // co-op: our finished pose to every partner (executions)   // co-op: log sharing chunk / confirmation // co-op: both ways, an enemy's melee reaction animation
 
     void HostGameRelay(const char* relayIp, uint16_t relayPort, uint32_t sessionId);
     void JoinGameRelay(const char* relayIp, uint16_t relayPort, uint32_t sessionId, uint8_t mySlot);

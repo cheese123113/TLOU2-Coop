@@ -9,6 +9,7 @@ namespace net::hooks {
 	void InstallMeleeProbe();
 	// The victim (process) of the newest melee attack the local player landed, then 0 (consumed).
 	uintptr_t TakeLocalMeleeVictim();
+	uint64_t  LastLocalExecutionMs();   // GetTickCount64 of our last execution / finisher hit (0 = none)
 	// The weapon / melee class / move of the last real melee attack the local player landed (0s: none yet).
 	void LastLocalMelee(uint64_t& weapon, uint32_t& meleeClass, uint64_t& move);       // co-op: log the first real melee attacks the local player lands (layout discovery)  // co-op: let our own replayed hit through the puppet-attacker zeroing
 	void SetGuardedReplayEnemy(uintptr_t npc);  // co-op: the enemy replaying the partner's melee / finisher stream gets the body guards (0 = none)
