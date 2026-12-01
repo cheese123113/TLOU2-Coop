@@ -6,6 +6,8 @@
 #include "net-player.hpp"
 #include "net-common.hpp"   // g_base
 #include "log.hpp"
+#include "sid/sidbase.hpp"
+#include <vector>
 #include <safetyhook.hpp>
 #include <Windows.h>
 #include <atomic>
@@ -64,6 +66,7 @@ namespace coop::audio {
 
         // controller -> enemy, refreshed twice a second
         std::unordered_map<uintptr_t, StringId64> g_ctrlToNpc;
+        std::vector<std::pair<uintptr_t, StringId64>> g_enemyProcs;   // for "controller inside the enemy object"
         float g_nextMap = 0.0f;
         float g_clock = 0.0f;
         int   g_voxSent = 0, g_voxPlayed = 0;
@@ -72,14 +75,20 @@ namespace coop::audio {
         void RefreshControllers()
         {
             g_ctrlToNpc.clear();
+            g_enemyProcs.clear();
             for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
                 bool puppet = false;                        // the partner's character is an NPC here too
                 for (NetPlayer& p : NetPlayers::Remotes()) if (p.npcSid == npc) puppet = true;
                 if (puppet) continue;
                 const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(npc));
                 if (!proc) continue;
-                const uintptr_t ctrl = ReadPtr(proc + kNpcVoxController);
-                if (ctrl) g_ctrlToNpc[ctrl] = npc;
+                g_enemyProcs.push_back({ proc, npc });
+                // the four ways the game's request-vox handlers find the controller (exe):
+                // +0xA440, +0x1548, (+0x2EB0)+0x130 -- and a virtual getter (an inline member,
+                // matched by address range below)
+                if (const uintptr_t c = ReadPtr(proc + kNpcVoxController)) g_ctrlToNpc[c] = npc;
+                if (const uintptr_t c = ReadPtr(proc + 0x1548)) g_ctrlToNpc[c] = npc;
+                if (const uintptr_t c = ReadPtr(proc + 0x2EB0)) g_ctrlToNpc[c + 0x130] = npc;
             }
         }
 
@@ -134,7 +143,35 @@ namespace coop::audio {
                 const uint64_t line = r.line.load(std::memory_order_relaxed);
                 if (!ctrl || !line) continue;
                 auto it = g_ctrlToNpc.find(ctrl);
-                if (it == g_ctrlToNpc.end()) {                      // not an enemy (player, buddy) -- or a wrong offset
+                if (it == g_ctrlToNpc.end()) {                      // an inline controller: inside which enemy?
+                    uintptr_t bestDelta = 0x40000; StringId64 best = 0;
+                    for (const auto& [proc, npc] : g_enemyProcs)
+                        if (ctrl > proc && ctrl - proc < bestDelta) { bestDelta = ctrl - proc; best = npc; }
+                    // the closest owner must be that enemy -- not the player or the partner's character
+                    // that happens to sit right after it in memory
+                    uintptr_t others[1 + kMaxNetPlayers] = { static_cast<uintptr_t>(DcManager::LookupObject(SID("player"))) };
+                    int no = 1;
+                    for (NetPlayer& p : NetPlayers::Remotes())
+                        if (p.npcSid && no < 1 + kMaxNetPlayers) others[no++] = static_cast<uintptr_t>(DcManager::LookupObject(p.npcSid));
+                    for (int i = 0; i < no; ++i)
+                        if (others[i] && ctrl > others[i] && ctrl - others[i] <= bestDelta) best = 0;
+                    if (best) {
+                        it = g_ctrlToNpc.emplace(ctrl, best).first;
+                        static int s_inline = 0;
+                        if (++s_inline <= 5) TO1_LOG("[vox] controller %016llX is inside enemy %016llX at +%llX\n",
+                            static_cast<unsigned long long>(ctrl), static_cast<unsigned long long>(best), static_cast<unsigned long long>(bestDelta));
+                    }
+                }
+                {
+                    static int s_seen = 0;                          // diagnostics: which lines go by
+                    if (++s_seen <= 25) {
+                        const char* nm = NdGameSdk::Sidbase::g_bSidbaseAvailable ? NdGameSdk::Sidbase::StringIdToStringInternal(line) : nullptr;
+                        TO1_LOG("[vox] line %s (%016llX) from controller %016llX -> %s\n", nm ? nm : "?",
+                            static_cast<unsigned long long>(line), static_cast<unsigned long long>(ctrl),
+                            it != g_ctrlToNpc.end() ? "an enemy" : "not an enemy");
+                    }
+                }
+                if (it == g_ctrlToNpc.end()) {                      // not an enemy (player, buddy)
                     ++g_unmatched;
                     if (!g_scanned) ScanForController(ctrl, line);
                     continue;

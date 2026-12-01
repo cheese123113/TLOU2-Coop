@@ -569,7 +569,22 @@ namespace coop::enemies {
         // F11 sweep: 2.2 / 5.3 / 5.9 m in 3 s; 3 is refused). So the copy is told where the host's
         // enemy is going at the host's pace and animates itself; it is only snapped there when it
         // falls more than 4 m behind, and turned on the spot to the host's facing when standing.
-        constexpr float kSnapDistance = 4.0f;
+        constexpr float kSnapDistance = 4.0f;          // (no longer a snap: see kGlideDistance)
+        // M3.73 (enemies teleported a lot on the joined player's screen): a copy more than 4 m
+        // behind was teleported, and a lagging copy jumped when its pose stream started. Now
+        // a copy more than kGlideDistance off glides there fast (no pop); only past
+        // kTeleportDistance (a respawn, a load) does it still jump.
+        constexpr float kGlideDistance = 2.5f;
+        constexpr float kTeleportDistance = 15.0f;
+
+        // Move `cur` toward `to` by at most `step` metres; true when it arrived.
+        bool StepToward(float* cur, const float* to, float step)
+        {
+            const float d = Dist3(cur, to);
+            if (d <= step || d < 1.0e-4f) { memcpy(cur, to, sizeof(float) * 3); return true; }
+            for (int i = 0; i < 3; ++i) cur[i] += (to[i] - cur[i]) * (step / d);
+            return false;
+        }
 
         bool IsCombatReplayed(StringId64 npc);   // combat animation streaming (below)
         void TickFollowers(float dt)
@@ -611,8 +626,13 @@ namespace coop::enemies {
                     const Transform t = LOCATOR::GET_TRANSFORM(npc);
                     const float a = (std::min)(1.0f, (dt > 0.0f ? dt : 1.0f / 60.0f) * 12.0f);
                     float cur[3] = { t.Position.x, t.Position.y, t.Position.z };
-                    if (Dist3(cur, f.targetPos) > kSnapDistance) memcpy(cur, f.targetPos, sizeof cur);
-                    for (int i = 0; i < 3; ++i) cur[i] += (f.targetPos[i] - cur[i]) * a;
+                    const float off = Dist3(cur, f.targetPos);
+                    if (off > kTeleportDistance) memcpy(cur, f.targetPos, sizeof cur);
+                    else if (off > kGlideDistance) {             // catch up fast, no pop
+                        const float fdt = dt > 0.0f ? dt : 1.0f / 60.0f;
+                        StepToward(cur, f.targetPos, (std::max)(f.hostSpeed * 1.5f, 8.0f) * fdt);
+                    }
+                    else for (int i = 0; i < 3; ++i) cur[i] += (f.targetPos[i] - cur[i]) * a;
                     const float yaw = YawOf(t.Rotation) + WrapAngle(f.targetYaw - YawOf(t.Rotation)) * a;
                     LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ cur[0], cur[1], cur[2] }, YawQuat(yaw)));
                     f.lastCmdMode = -1;
@@ -624,9 +644,19 @@ namespace coop::enemies {
                 const float err = Dist3(cur, f.targetPos);
                 const Vector3 target{ f.targetPos[0], f.targetPos[1], f.targetPos[2] };
 
-                if (err > kSnapDistance) {
+                if (err > kTeleportDistance) {
                     DC::Call<"npc-teleport-to">(npc, MEMORY::ALLOC_BOUND_FRAME(target, YawQuat(f.targetYaw)));
                     f.lastCmdMode = -1;
+                }
+                else if (err > kGlideDistance) {
+                    // fell behind its walk / run: glide to the host enemy's spot instead of
+                    // teleporting there, then walk on from there
+                    float pos[3] = { cur[0], cur[1], cur[2] };
+                    const float fdt = dt > 0.0f ? dt : 1.0f / 60.0f;
+                    StepToward(pos, f.targetPos, (std::max)(f.hostSpeed * 1.5f, 8.0f) * fdt);
+                    const float yaw = YawOf(t.Rotation) + WrapAngle(f.targetYaw - YawOf(t.Rotation)) * (std::min)(1.0f, fdt * 8.0f);
+                    LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ pos[0], pos[1], pos[2] }, YawQuat(yaw)));
+                    f.lastCmdMode = -1;                          // re-issue the walk once it is close
                 }
                 else if (f.hostSpeed > 0.4f || err > 1.0f) {
                     const float speed = (std::max)(f.hostSpeed, err * 0.8f);
