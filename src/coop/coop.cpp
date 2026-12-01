@@ -2687,6 +2687,12 @@ namespace coop {
         {
             const uintptr_t me = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
             if (!me) return;
+            // M3.77: god mode (F3 / godmode=1). The SET_HEALTH paths below skip the health damage
+            // hook that blocks damage in god mode (M3.76 broke god mode for these hits).
+            if (g_cfg.godMode) {
+                TO1_LOG("[coop] hit for %.1f in slot %d's game -> ignored: god mode%s\n", amount, senderSlot, why);
+                return;
+            }
             // M3.76 (the joined player was stunlocked): the host's enemies shoot our copy there,
             // an NPC, which they hit far more often than a player, and every hit played a full
             // hit reaction here -- one every 0.8 s in the test, so no time to move. Now only one
