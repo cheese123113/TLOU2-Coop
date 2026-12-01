@@ -431,6 +431,7 @@ namespace coop::enemies {
             float lastTurnAt = -100.0f;
             int   leashTries = 0;                          // leash removal attempts (see DropLeash), -1 = done
             float leashNext = 0.0f;
+            uintptr_t proc = 0;                            // the copy's game object (a reload replaces it)
         };
         std::unordered_map<StringId64, Follower> g_followers;
         constexpr float kFollowerTimeout = 3.0f;           // not in the host's list for 3 s -> leave it alone
@@ -461,7 +462,8 @@ namespace coop::enemies {
             auto it = s_cache.find(npc);
             if (it != s_cache.end()) return it->second;
             const char* n = NdGameSdk::Sidbase::g_bSidbaseAvailable ? NdGameSdk::Sidbase::StringIdToStringInternal(npc) : nullptr;
-            const bool dog = n && std::strstr(n, "dog") != nullptr;
+            // npc-res-dog-on-leash-N is a dog; npc-res-human-with-dog-N is its handler
+            const bool dog = n && std::strstr(n, "dog") != nullptr && std::strstr(n, "human") == nullptr;
             s_cache[npc] = dog;
             return dog;
         }
@@ -570,6 +572,23 @@ namespace coop::enemies {
                 if (IsDead(npc) || !f.haveTarget) { ++it; continue; }    // a corpse ragdolls on its own
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) { ++it; continue; }   // playing the partner's melee stream / posed by it
 
+                // A checkpoint load (joining, the host restarting) replaces every enemy with a fresh
+                // one of the same name, often after we already took the old one over: M3.69 test,
+                // the join reload's fresh handlers kept their own AI and their leash (shooting on
+                // their own, dog on the rope). A new game object = take it over again.
+                {
+                    const uintptr_t p = static_cast<uintptr_t>(DcManager::LookupObject(npc));
+                    if (p && f.proc && p != f.proc && f.aiOff) {
+                        f.aiOff = false;
+                        f.leashTries = 0;
+                        f.leashNext = 0.0f;
+                        static int s_replacedLogs = 0;
+                        if (++s_replacedLogs <= 30 || s_replacedLogs % 100 == 0)
+                            TO1_LOG("[enemies] %016llX was replaced (new game object) -> taking it over again (#%d)\n",
+                                static_cast<unsigned long long>(npc), s_replacedLogs);
+                    }
+                    if (p) f.proc = p;
+                }
                 if (!f.aiOff) { TakeOver(npc); f.aiOff = true; }
                 if (f.leashTries >= 0 && f.leashTries < 5 && g_clock >= f.leashNext) {
                     f.leashNext = g_clock + 1.0f;              // retry once a second, 5 times at most
