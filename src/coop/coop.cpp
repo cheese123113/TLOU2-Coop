@@ -1963,6 +1963,21 @@ namespace coop {
             for (const char* n : { "*trap-bomb-explosion-factions*", "*trap-bomb-explosion*", "disable-trap-bomb-detonation",
                                    "enable-trap-bomb", "trap-bomb", "arrow-explosive-factions" })
                 DumpDcSymbol(n);
+            // M3.67 diagnostics: the joined player's leashed dogs keep their leash (the host's
+            // handler let go, ours has its AI off), so the rope stretches across the map. Where the
+            // game's leash functions live in the exe -- looked up only, nothing is called -- so
+            // their arguments can be read offline before the mod ever calls one.
+            for (const char* n : { "detach-leash", "force-unleash", "unleash", "releash", "force-leash",
+                                   "request-leash-state", "leash-state", "leashed", "leash", "dog-leash",
+                                   "spawn-leash", "spawn-attached-leash", "set-npc-leash-killed-when-not-attached",
+                                   "restrict-dog-unleash", "restrict-dog-unleash?", "swap-leash-holster-attach",
+                                   "swap-leash-pet-attach", "leash-obj", "leash-name", "dog-on-leash",
+                                   "ai-enemy-combat-dog-unleash", "allow-with-leash" }) {
+                const uintptr_t f = ScriptFunctionSlot(ToStringId64(n));
+                if (!f) TO1_LOG("[leash] %s: no such symbol\n", n);
+                else if (InExeCode(f)) TO1_LOG("[leash] native %s  exe+%llX\n", n, static_cast<unsigned long long>(f - g_base));
+                else TO1_LOG("[leash] symbol %s  (%016llX, not a native)\n", n, static_cast<unsigned long long>(f));
+            }
             coop::update::CleanupOld();
             if (g_cfg.updateCheck) coop::update::StartCheck();
             TO1_LOG("[coop] %s ready. F7 host, F8 join, F6 leave, F9 discovery probe%s\n", coop::version::kName,
