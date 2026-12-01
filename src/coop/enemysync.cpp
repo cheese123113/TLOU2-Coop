@@ -387,6 +387,20 @@ namespace coop::enemies {
             return std::atan2(2.0f * (q.w * q.y + q.x * q.z), 1.0f - 2.0f * (q.y * q.y + q.x * q.x));
         }
 
+        // M3.76: npc-has-weapon-in-hand?(npc) (exe+63DAC0: reads the npc argument, true when its
+        // vtable[0xD40] weapon getter returns one). Cached for 0.5 s per enemy.
+        bool WeaponInHand(StringId64 npc)
+        {
+            struct C { float at; bool armed; };
+            static std::unordered_map<StringId64, C> s_cache;
+            auto it = s_cache.find(npc);
+            if (it != s_cache.end() && g_clock - it->second.at < 0.5f) return it->second.armed;
+            if (s_cache.size() > 256) s_cache.clear();
+            const bool armed = DC::Call<"npc-has-weapon-in-hand?">(npc) != 0;
+            s_cache[npc] = { g_clock, armed };
+            return armed;
+        }
+
         void TickHostPositions(float dt)
         {
             g_posAccum += dt;
@@ -405,6 +419,7 @@ namespace coop::enemies {
                 s.pos[0] = t.Position.x; s.pos[1] = t.Position.y; s.pos[2] = t.Position.z;
                 s.yaw = YawOf(t.Rotation);
                 s.flags = IsDead(npc) ? 1 : 0;
+                if (!(s.flags & 1) && WeaponInHand(npc)) s.flags |= 2;   // M3.76: bit1 = gun in hand
                 const float dx = t.Position.x - me.x, dy = t.Position.y - me.y, dz = t.Position.z - me.z;
                 items.push_back({ dx * dx + dy * dy + dz * dz, s });
             }
@@ -433,6 +448,10 @@ namespace coop::enemies {
             float leashNext = 0.0f;
             uintptr_t proc = 0;                            // the copy's game object (a reload replaces it)
             float lastReplaced = -100.0f;
+            bool  hostArmed = false;                       // M3.76: the host's enemy has its gun in hand
+            float weaponNext = 0.0f;                       // next gun check (once a second)
+            int   weaponUps = 0;                           // npc-weapon-up calls on this copy
+            float weaponUpAt = -100.0f;
         };
         std::unordered_map<StringId64, Follower> g_followers;
         constexpr float kFollowerTimeout = 3.0f;           // not in the host's list for 3 s -> leave it alone
@@ -608,6 +627,8 @@ namespace coop::enemies {
                         f.aiOff = false;
                         f.leashTries = 0;
                         f.leashNext = 0.0f;
+                        f.weaponUps = 0;
+                        f.weaponNext = 0.0f;
                         static int s_replacedLogs = 0;
                         if (++s_replacedLogs <= 30 || s_replacedLogs % 100 == 0)
                             TO1_LOG("[enemies] %016llX was replaced (new game object) -> taking it over again (#%d)\n",
@@ -619,6 +640,29 @@ namespace coop::enemies {
                 if (f.leashTries >= 0 && f.leashTries < 5 && g_clock >= f.leashNext) {
                     f.leashNext = g_clock + 1.0f;              // retry once a second, 5 times at most
                     DropLeash(npc, f.leashTries);
+                }
+                // M3.76 (pistols missing on the joined player's screen): the copy is blind, deaf
+                // and in script mode, so it never draws its gun itself, and the host's aiming pose
+                // played with an empty hand. When the host's enemy has its gun in hand and the
+                // copy does not: npc-weapon-up(npc) (exe+64EEA0, the npc's weapon controller
+                // vtable[0x178]) and npc-set-weapon-visible(npc, 1). Once a second at most.
+                if (f.hostArmed && g_clock >= f.weaponNext) {
+                    f.weaponNext = g_clock + 1.0f;
+                    const bool armed = DC::Call<"npc-has-weapon-in-hand?">(npc) != 0;
+                    static int s_upLogs = 0, s_resultLogs = 0;
+                    if (f.weaponUps > 0 && g_clock - f.weaponUpAt < 1.5f && ++s_resultLogs <= 20)
+                        TO1_LOG("[enemies] %016llX: gun in hand after npc-weapon-up: %s\n",
+                            static_cast<unsigned long long>(npc), armed ? "yes" : "NO");
+                    if (!armed && f.weaponUps < 6) {
+                        DC::Call<"npc-weapon-up">(npc);
+                        DC::Call<"npc-set-weapon-visible">(npc, 1ull);
+                        ++f.weaponUps;
+                        f.weaponUpAt = g_clock;
+                        if (++s_upLogs <= 30 || s_upLogs % 100 == 0)
+                            TO1_LOG("[enemies] %016llX: the host's enemy has its gun out, ours not -> drawing it (try %d, #%d)\n",
+                                static_cast<unsigned long long>(npc), f.weaponUps, s_upLogs);
+                    }
+                    else if (armed) f.weaponUps = 0;
                 }
                 if (IsCombatReplayed(npc) || IsDog(npc)) {
                     // its animation comes from the host: place it straight at the host enemy's
@@ -1267,6 +1311,7 @@ namespace coop::enemies {
             }
             memcpy(f.targetPos, s.pos, sizeof(f.targetPos));
             f.targetYaw = s.yaw;
+            f.hostArmed = (s.flags & 2) != 0;
             f.lastSeen = g_clock;
             f.haveTarget = true;
         }

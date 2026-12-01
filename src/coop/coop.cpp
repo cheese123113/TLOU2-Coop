@@ -2687,11 +2687,25 @@ namespace coop {
         {
             const uintptr_t me = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
             if (!me) return;
-            const bool ok = net::engine::FireAttack(me, me, SID("pistol-beretta"), 0, amount);
-            if (!ok) {
-                const int h = PLAYER::GET_HEALTH();
-                PLAYER::SET_HEALTH((std::max)(0, h - static_cast<int>(amount + 0.5f)));
+            // M3.76 (the joined player was stunlocked): the host's enemies shoot our copy there,
+            // an NPC, which they hit far more often than a player, and every hit played a full
+            // hit reaction here -- one every 0.8 s in the test, so no time to move. Now only one
+            // hit reaction per kHurtReactMs; hits in between come off the health without the
+            // flinch. A hit that would kill still goes through the attack (death as normal).
+            constexpr uint64_t kHurtReactMs = 1800;
+            static uint64_t s_lastReact = 0;
+            const uint64_t now = GetTickCount64();
+            const int h = PLAYER::GET_HEALTH();
+            const bool lethal = h - static_cast<int>(amount + 0.5f) <= 0;
+            if (!lethal && s_lastReact && now - s_lastReact < kHurtReactMs) {
+                PLAYER::SET_HEALTH(h - static_cast<int>(amount + 0.5f));
+                TO1_LOG("[coop] hit for %.1f in slot %d's game -> applied to health, no flinch (last one %.1f s ago)%s\n",
+                    amount, senderSlot, (now - s_lastReact) / 1000.0f, why);
+                return;
             }
+            const bool ok = net::engine::FireAttack(me, me, SID("pistol-beretta"), 0, amount);
+            if (!ok) PLAYER::SET_HEALTH((std::max)(0, h - static_cast<int>(amount + 0.5f)));
+            else s_lastReact = now;
             TO1_LOG("[coop] hit for %.1f in slot %d's game -> applied %s%s\n", amount, senderSlot, ok ? "as an attack" : "to health", why);
         }
 
