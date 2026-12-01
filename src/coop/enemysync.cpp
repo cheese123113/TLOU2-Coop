@@ -960,6 +960,7 @@ namespace coop::enemies {
         StringId64 g_csNpc[kStreams] = {};            // host: streamed on channel k
         float      g_csNextPick = 0.0f, g_csNextSend = 0.0f;
         uint32_t   g_csSeq[kStreams] = {};
+        uintptr_t  g_csObj[kStreams] = {};            // host: the game object captured on channel k
         StringId64 g_crNpc[kStreams] = {};            // partner: replayed in slot 2+k
         float      g_crLast[kStreams] = {};
         int        g_crLists[kStreams] = {};
@@ -992,6 +993,17 @@ namespace coop::enemies {
                 for (int k = 0; k < kStreams; ++k) {
                     const StringId64 n = g_csNpc[k];
                     if (!n) continue;
+                    // follow the enemy's current game object (the game swaps it now and then;
+                    // the capture stopped and the partner saw a frozen pose)
+                    {
+                        const uintptr_t o = static_cast<uintptr_t>(DcManager::LookupObject(n));
+                        if (o && o != g_csObj[k]) {
+                            if (g_csObj[k]) TO1_LOG("[combat-anim] channel %d: %016llX has a new game object -> capturing that one\n",
+                                k, static_cast<unsigned long long>(n));
+                            g_csObj[k] = o;
+                            NetSetCombatPoseObj(k, o);
+                        }
+                    }
                     if (!mate || !ENTITY::DOES_EXIST(n) || IsDead(n) || n == g_txAnimNpc || n == g_vpNpc || dist2(n) > kKeepRange * kKeepRange) {
                         NetSetCombatPoseObj(k, 0);
                         g_csNpc[k] = 0;
@@ -1014,7 +1026,8 @@ namespace coop::enemies {
                         }
                         if (!best) break;
                         g_csNpc[k] = best;
-                        NetSetCombatPoseObj(k, static_cast<uintptr_t>(DcManager::LookupObject(best)));
+                        g_csObj[k] = static_cast<uintptr_t>(DcManager::LookupObject(best));
+                        NetSetCombatPoseObj(k, g_csObj[k]);
                         TO1_LOG("[combat-anim] channel %d: streaming %016llX's animation to the partner (%.1f m from them)\n",
                             k, static_cast<unsigned long long>(best), std::sqrt(bestD));
                     }

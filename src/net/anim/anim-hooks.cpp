@@ -437,6 +437,10 @@ bool NetGetCombatPose(int k, int* count, float* t0, float (*q)[4])
 {
     if (k < 0 || k >= kCombatPoses) return false;
     PoseBuf& b = g_combatPose[k];
+    // M3.74: a capture that stopped updating (the enemy's game object changed, so hk_PostAnim
+    // no longer matches it) must not be sent again and again -- the partner's copy slid along
+    // in one frozen pose
+    if (g_nowMs - b.stampMs > 300) return false;
     for (int t = 0; t < 3; ++t) {
         const uint32_t g0 = b.gen.load(std::memory_order_acquire);
         if (g0 & 1u) continue;
