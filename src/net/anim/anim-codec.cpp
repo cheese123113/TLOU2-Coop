@@ -156,12 +156,14 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
     }
 
     TxPendBegin();            // definitions are charged on transmit, not here
+    g_encStats = EncStats{};  // size breakdown of THIS encode (the [anim-tx] log line)
     w.put(1, 1);              // format = packed
     w.put(hoisted, 32);
 
     // Emit one command verbatim as a RAW escape (always exact, never a guess).
     auto raw = [&](const uint32_t* c, uint32_t sz) {
         if (sz > 255) { w.ok = false; return; }
+        { const uint32_t o = CmdOp(c[0]) & 63u; ++g_encStats.rawN[o]; g_encStats.rawDw[o] += sz; }
         w.put(TAG_ESC, 2); w.put(SUB_RAW, 3); w.put(sz, 8);
         for (uint32_t k = 0; k < sz; ++k) w.put(c[k], 32);
     };
@@ -180,6 +182,8 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
         const uint32_t op = CmdOp(cmd[i]);
         if (sz == 0 || i + sz > n) return 0;
         const uint32_t* c = &cmd[i];
+        const uint32_t bitsBefore = w.pos;
+        const uint32_t rawBefore = g_encStats.rawN[op & 63u];
 
         switch (op) {
         case OP_CLIP: {
@@ -194,7 +198,8 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
             if (!skelSame) w.put(c[1], 32);
             PutRef(w, *reinterpret_cast<const uint64_t*>(&c[2]));
             PutSlot(w, c[4], top);                            // top-relative: 2 bits, else 8
-            PutPhase(w, c[5]);                                // Q8.8: 17 bits, else 33 exact
+            { const uint32_t p0 = w.pos; PutPhase(w, c[5]); g_encStats.phaseBits += w.pos - p0; }   // Q8.8: 17 bits, else 33 exact
+            const uint32_t d1Start = w.pos;
             // the engine's own d1 (7-dword form): 1 bit present, then 1 bit small (8) / 32.
             // d1 == 0 goes as "absent": the decoder then builds the 6-dword clip, whose d1 the
             // replay also sets to 0 -- same result, 9 bits less per clip (most clips have 0;
@@ -205,6 +210,7 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
                 else             { w.put(0, 1); w.put(c[6], 32); }
             }
             else w.put(0, 1);
+            g_encStats.d1Bits += w.pos - d1Start;
             top = c[4] + 1;                                   // dest written -> advance cursor
             break;
         }
@@ -276,6 +282,14 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
         default:
             raw(c, sz);                                       // never guess
             break;
+        }
+        {   // size breakdown: a RAW escape counts as RAW whatever the opcode
+            int cat = EncStats::OTHER;
+            if (g_encStats.rawN[op & 63u] != rawBefore) cat = EncStats::RAW;
+            else if (op == OP_CLIP)    cat = EncStats::CLIP;
+            else if (op == OP_BLEND)   cat = EncStats::BLEND;
+            else if (op == OP_FEATHER) cat = EncStats::FEATHER;
+            ++g_encStats.n[cat]; g_encStats.bits[cat] += w.pos - bitsBefore;
         }
         i += sz;
     }

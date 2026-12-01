@@ -437,6 +437,20 @@ namespace animcodec {
     // (anim-rx.cpp); the encoder/decoder in anim-codec.cpp reach them through
     // these.
     extern uint8_t  g_txEpoch;
+
+    // Size breakdown of the last NetAnimEncode call (game thread only): where the bits of a
+    // player packet go, for the [anim-tx] log line (M3.62 oversized-packet hunt).
+    struct EncStats {
+        enum { CLIP, BLEND, FEATHER, RAW, OTHER, CATS };
+        uint32_t n[CATS], bits[CATS];
+        uint32_t defs;                 // 64-bit dictionary definitions carried
+        uint32_t literals;             // references sent as literals (dictionary full)
+        uint32_t d1Bits, phaseBits;    // inside CLIP
+        uint32_t rawN[64], rawDw[64];  // RAW escapes by opcode (& 63): count, dwords
+    };
+    extern EncStats g_encStats;
+    extern uint32_t g_txDictCount;     // tx dictionary entries in use (of DICT_CAP)
+
     void TxDictReset();
     void TxPendBegin();
     void PutRef(BitW& w, uint64_t key);

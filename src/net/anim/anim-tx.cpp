@@ -569,6 +569,8 @@ namespace animcodec {
     static uint64_t g_txKey[DICT_CAP];
     static uint8_t  g_txSends[DICT_CAP];
     static uint32_t g_txCount = 0;
+    EncStats g_encStats{};
+    uint32_t g_txDictCount = 0;
     // Seeded per-process, NOT zero: two peers must not both start at epoch 0, or a
     // restarted sender's indices would be resolved against the receiver's stale table.
     uint8_t  g_txEpoch = (uint8_t)(GetTickCount64() & 0xFF);
@@ -663,7 +665,9 @@ namespace animcodec {
         const uint32_t idx = TxDictRef(key, needDef);
         w.put(needDef ? 1u : 0u, 1);
         w.put(idx, 10);
-        if (needDef) w.put(key, 64);
+        if (needDef) { w.put(key, 64); ++g_encStats.defs; }
+        if (idx == DICT_LITERAL) ++g_encStats.literals;
+        g_txDictCount = g_txCount;
     }
 
 } // namespace animcodec
@@ -761,12 +765,33 @@ uint16_t NetGetLocalAnimCmds(uint8_t* out, uint16_t maxBytes,
     if (g_txForceDefs) { g_txKeyframeMs = nowMs; g_txKfPhase = (g_txKfPhase + 1u) & 3u; }
     g_txForceDefs = false;
 
-    s_maxBytes = (std::max)(s_maxBytes, (bits + 7u) / 8u);
+    // Breakdown of the biggest frame in the window (M3.62: what fills an oversized packet).
+    static EncStats s_bigStats{};
+    static long     s_bigDwords = 0;
+    if ((bits + 7u) / 8u > s_maxBytes) {
+        s_maxBytes = (bits + 7u) / 8u;
+        s_bigStats = g_encStats;                       // the encode that is being sent
+        s_bigDwords = n;
+    }
     static uint64_t s_statAt = 0;
     if (nowMs - s_statAt >= 10000) {
-        if (s_statAt && (s_big || s_raw || s_kfLate))
+        if (s_statAt && (s_fit || s_big || s_raw)) {
             TO1_LOG("[anim-tx] player frames last 10 s: %u fit one packet, %u too big (sent split), %u raw, %u keyframes postponed; biggest %u B\n",
                 s_fit, s_big, s_raw, s_kfLate, s_maxBytes);
+            const EncStats& e = s_bigStats;
+            TO1_LOG("[anim-tx]   biggest = %ld dwords in: clips %u = %u B (phase %u B, d1 %u B) | blends %u = %u B | feathers %u = %u B | raw %u = %u B | other %u = %u B | %u definitions (%u B), %u literal refs | dictionary %u/%u\n",
+                s_bigDwords,
+                e.n[EncStats::CLIP], e.bits[EncStats::CLIP] / 8, e.phaseBits / 8, e.d1Bits / 8,
+                e.n[EncStats::BLEND], e.bits[EncStats::BLEND] / 8,
+                e.n[EncStats::FEATHER], e.bits[EncStats::FEATHER] / 8,
+                e.n[EncStats::RAW], e.bits[EncStats::RAW] / 8,
+                e.n[EncStats::OTHER], e.bits[EncStats::OTHER] / 8,
+                e.defs, e.defs * 8, e.literals, g_txDictCount, (unsigned)DICT_CAP);
+            char rawOps[200]; int len = 0; rawOps[0] = 0;
+            for (int o = 0; o < 64 && len < 180; ++o)
+                if (e.rawN[o]) len += snprintf(rawOps + len, sizeof(rawOps) - len, " op%02X x%u (%u dw)", o, e.rawN[o], e.rawDw[o]);
+            if (len) TO1_LOG("[anim-tx]   raw escapes:%s\n", rawOps);
+        }
         s_statAt = nowMs;
         s_fit = s_kfLate = s_big = s_raw = s_maxBytes = 0;
     }
