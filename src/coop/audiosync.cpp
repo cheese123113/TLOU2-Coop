@@ -22,6 +22,7 @@ namespace coop::audio {
 
         SafetyHookInline g_hkVox;
         std::atomic<bool> g_capture{ false };                // host with a partner connected
+        std::atomic<uint32_t> g_hookCalls{ 0 };              // M3.72 diagnostics (M3.71 test: no line was sent)
 
         struct VoxReq { std::atomic<uintptr_t> ctrl{ 0 }; std::atomic<uint64_t> line{ 0 }; };
         constexpr int kRing = 64;
@@ -42,6 +43,7 @@ namespace coop::audio {
 
         uintptr_t __fastcall hk_VoxRequest(uintptr_t ctrl, uintptr_t ev)
         {
+            if (g_capture.load(std::memory_order_relaxed)) g_hookCalls.fetch_add(1, std::memory_order_relaxed);
             if (g_capture.load(std::memory_order_relaxed) && ctrl && ev) {
                 uint64_t line = 0;
                 if (ReadVoxEvent(ev, line)) {
@@ -81,8 +83,48 @@ namespace coop::audio {
             }
         }
 
+        // Diagnostics: a controller that matches no enemy at NPC+0xA440 -- find where the enemies
+        // keep it (scan each enemy object for that pointer, once) and log the offset.
+        int g_matched = 0, g_unmatched = 0;
+        bool g_scanned = false;
+        bool FindPtrIn(uintptr_t obj, uintptr_t value, uintptr_t& off)
+        {
+            __try {
+                for (uintptr_t o = 0; o < 0x10000; o += 8)
+                    if (*reinterpret_cast<const uintptr_t*>(obj + o) == value) { off = o; return true; }
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) {}
+            return false;
+        }
+        void ScanForController(uintptr_t ctrl, uint64_t line)
+        {
+            g_scanned = true;
+            int found = 0;
+            for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(npc));
+                uintptr_t off = 0;
+                if (proc && FindPtrIn(proc, ctrl, off)) {
+                    TO1_LOG("[vox] diag: controller %016llX (line %016llX) is at +%llX in enemy %016llX\n",
+                        static_cast<unsigned long long>(ctrl), static_cast<unsigned long long>(line),
+                        static_cast<unsigned long long>(off), static_cast<unsigned long long>(npc));
+                    ++found;
+                }
+            }
+            if (!found) TO1_LOG("[vox] diag: controller %016llX (line %016llX) is in no enemy object (player / buddy / other)\n",
+                static_cast<unsigned long long>(ctrl), static_cast<unsigned long long>(line));
+        }
+
         void TickVoxHost()
         {
+            static float s_nextStat = 10.0f;
+            if (g_clock >= s_nextStat) {
+                s_nextStat = g_clock + 10.0f;
+                const uint32_t calls = g_hookCalls.exchange(0, std::memory_order_relaxed);
+                if (calls || g_matched || g_unmatched)
+                    TO1_LOG("[vox] last 10 s: %u voice requests, %d from enemies (sent), %d from others; %zu enemy controllers known\n",
+                        calls, g_matched, g_unmatched, g_ctrlToNpc.size());
+                g_matched = g_unmatched = 0;
+            }
             if (g_clock >= g_nextMap) { g_nextMap = g_clock + 0.5f; RefreshControllers(); }
             const uint32_t head = g_head.load(std::memory_order_acquire);
             if (head - g_tail > kRing) g_tail = head - kRing;
@@ -92,7 +134,12 @@ namespace coop::audio {
                 const uint64_t line = r.line.load(std::memory_order_relaxed);
                 if (!ctrl || !line) continue;
                 auto it = g_ctrlToNpc.find(ctrl);
-                if (it == g_ctrlToNpc.end()) continue;              // not an enemy (player, buddy)
+                if (it == g_ctrlToNpc.end()) {                      // not an enemy (player, buddy) -- or a wrong offset
+                    ++g_unmatched;
+                    if (!g_scanned) ScanForController(ctrl, line);
+                    continue;
+                }
+                ++g_matched;
                 auto& last = g_lastLine[it->second];
                 if (last.first == line && g_clock - last.second < 1.0f) continue;   // same request twice
                 last = { line, g_clock };

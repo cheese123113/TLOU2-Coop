@@ -432,6 +432,7 @@ namespace coop::enemies {
             int   leashTries = 0;                          // leash removal attempts (see DropLeash), -1 = done
             float leashNext = 0.0f;
             uintptr_t proc = 0;                            // the copy's game object (a reload replaces it)
+            float lastReplaced = -100.0f;
         };
         std::unordered_map<StringId64, Follower> g_followers;
         constexpr float kFollowerTimeout = 3.0f;           // not in the host's list for 3 s -> leave it alone
@@ -482,6 +483,12 @@ namespace coop::enemies {
         // Every read is checked (class bits, pid), so a character without a leash is left alone.
         constexpr uintptr_t kRvaCharacterClassId = 0x3DB0E28;
         constexpr uintptr_t kRvaLeashClassId     = 0x3D4F8C8;
+        // M3.71 test: the two flags alone left the rope attached at both ends -- the leash only
+        // removes itself on its "not attached" branch. What it calls there is the engine's
+        // generic process kill (exe+1341470, 40+ callers: void(Process*)), so the copy's leash is
+        // killed directly with it (after the same class / pid checks).
+        constexpr uintptr_t kRvaKillProcess      = 0x1341470;
+        using KillProcessFn = void(__fastcall*)(uintptr_t);
 
         bool IsOfClass(uintptr_t obj, uintptr_t classIdRva)
         {
@@ -515,6 +522,8 @@ namespace coop::enemies {
                 *reinterpret_cast<volatile uint8_t*>(leash + 0x1228) &= static_cast<uint8_t>(~0x04u);   // as detach-leash
             }
             __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+            __try { reinterpret_cast<KillProcessFn>(g_base + kRvaKillProcess)(leash); }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
             return 1;
         }
 
@@ -524,7 +533,7 @@ namespace coop::enemies {
             if (tries < 0 || tries >= 5) return;
             const int r = DropLeashOf(static_cast<uintptr_t>(DcManager::LookupObject(npc)));
             if (r == 1) {
-                TO1_LOG("[leash] %016llX: leash dropped on our copy (the host's handler let go / our copy cannot)\n",
+                TO1_LOG("[leash] %016llX: leash removed from our copy (leash process killed)\n",
                     static_cast<unsigned long long>(npc));
                 tries = -1;                                // done
             }
@@ -578,7 +587,9 @@ namespace coop::enemies {
                 // their own, dog on the rope). A new game object = take it over again.
                 {
                     const uintptr_t p = static_cast<uintptr_t>(DcManager::LookupObject(npc));
-                    if (p && f.proc && p != f.proc && f.aiOff) {
+                    // (the lookup can also flick between objects for a moment: at most once in 2 s)
+                    if (p && f.proc && p != f.proc && f.aiOff && g_clock - f.lastReplaced > 2.0f) {
+                        f.lastReplaced = g_clock;
                         f.aiOff = false;
                         f.leashTries = 0;
                         f.leashNext = 0.0f;
