@@ -954,13 +954,18 @@ namespace coop::enemies {
     // copy (replay slots 2..5, own rig) and the copy is placed straight at the host enemy's
     // position and facing (smoothed) -- steering it on top of the replayed turns made it spin.
     namespace {
-        constexpr int   kStreams = 6;                 // M3.64: 6 (poses are half the size since protocol 63)
+        constexpr int   kStreams = 8;                 // M3.75: 8, on-screen enemies first (M3.64: 6)
         constexpr int   kFirstStreamSlot = 2;         // replay slots 2..5 (old command streams, unused)
         constexpr float kPickRange = 30.0f, kKeepRange = 38.0f;
+        // M3.75: enemies on the partner's screen come first, up to kViewRange away
+        constexpr float kViewRange = 60.0f, kViewKeepRange = 70.0f;
+        constexpr float kViewCos = 0.6f;               // ~53 deg off the camera's forward
+        constexpr float kOffscreenSwap = 1.5f;         // off screen this long -> its channel may go to a seen enemy
         StringId64 g_csNpc[kStreams] = {};            // host: streamed on channel k
         float      g_csNextPick = 0.0f, g_csNextSend = 0.0f;
         uint32_t   g_csSeq[kStreams] = {};
         uintptr_t  g_csObj[kStreams] = {};            // host: the game object captured on channel k
+        float      g_csOffSince[kStreams] = {};       // host: off the partner's screen since (g_clock), -1 = on it
         StringId64 g_crNpc[kStreams] = {};            // partner: replayed in slot 2+k
         float      g_crLast[kStreams] = {};
         int        g_crLists[kStreams] = {};
@@ -981,13 +986,48 @@ namespace coop::enemies {
             if (g_clock >= g_csNextPick) {
                 g_csNextPick = g_clock + 0.5f;
                 StringId64 mate = 0;
-                for (NetPlayer& p : NetPlayers::Remotes()) if (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) { mate = p.npcSid; break; }
+                const NetPlayer* mateP = nullptr;
+                for (NetPlayer& p : NetPlayers::Remotes()) if (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) { mate = p.npcSid; mateP = &p; break; }
                 Vector3 mp{};
                 if (mate) mp = LOCATOR::GET_TRANSFORM(mate).Position;
                 auto dist2 = [&](StringId64 npc) {
                     const Transform t = LOCATOR::GET_TRANSFORM(npc);
                     const float dx = t.Position.x - mp.x, dy = t.Position.y - mp.y, dz = t.Position.z - mp.z;
                     return dx * dx + dy * dy + dz * dz;
+                };
+                // M3.75: which enemies are on the partner's screen. Their camera position and
+                // rotation come with every state packet (PlayerNetState.camPos / camRot); an
+                // enemy within kViewRange whose chest is inside the view cone counts as seen.
+                bool haveCam = false;
+                float cp[3] = {}, cf[3] = {};
+                if (mateP) {
+                    const PlayerNetState& st = mateP->stateNew;
+                    const float q[4] = { st.camRotX, st.camRotY, st.camRotZ, st.camRotW };
+                    const float ql = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+                    if (std::isfinite(st.camPosX) && std::isfinite(st.camPosY) && std::isfinite(st.camPosZ) && ql > 0.9f && ql < 1.1f) {
+                        cp[0] = st.camPosX; cp[1] = st.camPosY; cp[2] = st.camPosZ;
+                        cf[0] = 2.0f * (q[0] * q[2] + q[3] * q[1]);           // rotate (0,0,1) by the camera quaternion
+                        cf[1] = 2.0f * (q[1] * q[2] - q[3] * q[0]);
+                        cf[2] = 1.0f - 2.0f * (q[0] * q[0] + q[1] * q[1]);
+                        haveCam = true;
+                    }
+                }
+                auto onScreen = [&](StringId64 npc) {
+                    if (!haveCam) return false;
+                    const Transform t = LOCATOR::GET_TRANSFORM(npc);
+                    const float v[3] = { t.Position.x - cp[0], t.Position.y + 1.0f - cp[1], t.Position.z - cp[2] };
+                    const float d = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                    if (d < 0.5f) return true;
+                    if (d > kViewRange) return false;
+                    return (v[0] * cf[0] + v[1] * cf[1] + v[2] * cf[2]) / d > kViewCos;
+                };
+                // pick score: on screen first (any distance up to kViewRange), then dogs, then the
+                // nearest others within kPickRange. Lower is better; < 0 = not wanted.
+                auto score = [&](StringId64 npc) {
+                    const float d2 = dist2(npc);
+                    if (onScreen(npc)) return d2 * 0.05f;
+                    if (d2 > kPickRange * kPickRange) return -1.0f;
+                    return d2 * (IsDog(npc) ? 0.25f : 1.0f);
                 };
                 // drop the ones that died, left, went far, or a melee / execution stream took over
                 for (int k = 0; k < kStreams; ++k) {
@@ -1004,32 +1044,50 @@ namespace coop::enemies {
                             NetSetCombatPoseObj(k, o);
                         }
                     }
-                    if (!mate || !ENTITY::DOES_EXIST(n) || IsDead(n) || n == g_txAnimNpc || n == g_vpNpc || dist2(n) > kKeepRange * kKeepRange) {
+                    const bool seen = mate && ENTITY::DOES_EXIST(n) && onScreen(n);
+                    if (seen) g_csOffSince[k] = -1.0f;
+                    else if (g_csOffSince[k] < 0.0f) g_csOffSince[k] = g_clock;
+                    const float keep = seen ? kViewKeepRange : kKeepRange;
+                    if (!mate || !ENTITY::DOES_EXIST(n) || IsDead(n) || n == g_txAnimNpc || n == g_vpNpc || dist2(n) > keep * keep) {
                         NetSetCombatPoseObj(k, 0);
                         g_csNpc[k] = 0;
                     }
                 }
-                // fill free channels with the nearest enemies not streamed yet
                 if (mate) {
-                    for (int k = 0; k < kStreams; ++k) {
-                        if (g_csNpc[k]) continue;
-                        StringId64 best = 0;
-                        float bestD = kPickRange * kPickRange;
-                        for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
-                            if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
-                            if (npc == g_txAnimNpc || npc == g_vpNpc) continue;
-                            bool taken = false;
-                            for (StringId64 n : g_csNpc) if (n == npc) taken = true;
-                            if (taken) continue;
-                            const float d = dist2(npc) * (IsDog(npc) ? 0.25f : 1.0f);   // dogs first
-                            if (d < bestD) { bestD = d; best = npc; }
-                        }
-                        if (!best) break;
-                        g_csNpc[k] = best;
-                        g_csObj[k] = static_cast<uintptr_t>(DcManager::LookupObject(best));
+                    // the best candidates not streamed yet
+                    std::vector<std::pair<float, StringId64>> cands;
+                    for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                        if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
+                        if (npc == g_txAnimNpc || npc == g_vpNpc) continue;
+                        bool taken = false;
+                        for (StringId64 n : g_csNpc) if (n == npc) taken = true;
+                        if (taken) continue;
+                        const float sc = score(npc);
+                        if (sc >= 0.0f) cands.push_back({ sc, npc });
+                    }
+                    std::sort(cands.begin(), cands.end());
+                    size_t ci = 0;
+                    auto assign = [&](int k, StringId64 npc, const char* why) {
+                        g_csNpc[k] = npc;
+                        g_csOffSince[k] = onScreen(npc) ? -1.0f : g_clock;
+                        g_csObj[k] = static_cast<uintptr_t>(DcManager::LookupObject(npc));
                         NetSetCombatPoseObj(k, g_csObj[k]);
-                        TO1_LOG("[combat-anim] channel %d: streaming %016llX's animation to the partner (%.1f m from them)\n",
-                            k, static_cast<unsigned long long>(best), std::sqrt(bestD));
+                        TO1_LOG("[combat-anim] channel %d: streaming %016llX's animation to the partner (%.1f m from them%s%s)\n",
+                            k, static_cast<unsigned long long>(npc), std::sqrt(dist2(npc)), onScreen(npc) ? ", on their screen" : "", why);
+                    };
+                    // free channels first
+                    for (int k = 0; k < kStreams && ci < cands.size(); ++k)
+                        if (!g_csNpc[k]) assign(k, cands[ci++].second, "");
+                    // then an on-screen enemy without a stream takes the channel of one that has
+                    // been off the partner's screen for a while (not at once: no flip-flopping)
+                    while (ci < cands.size() && onScreen(cands[ci].second)) {
+                        int worst = -1;
+                        for (int k = 0; k < kStreams; ++k)
+                            if (g_csNpc[k] && g_csOffSince[k] >= 0.0f && g_clock - g_csOffSince[k] > kOffscreenSwap
+                                && (worst < 0 || g_csOffSince[k] < g_csOffSince[worst])) worst = k;
+                        if (worst < 0) break;
+                        NetSetCombatPoseObj(worst, 0);
+                        assign(worst, cands[ci++].second, ", replacing one off their screen");
                     }
                 }
             }

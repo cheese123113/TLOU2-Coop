@@ -402,7 +402,7 @@ void NetClearRemoteVictimPose() { g_rxVictimAC.store(0, std::memory_order_releas
 long NetTakeVictimPoseApplied() { return _InterlockedExchange(&g_victimApplied, 0); }
 
 // ---- combat enemies (host captures up to 4, partner applies them interpolated)
-static constexpr int kCombatPoses = 6;   // = enemysync kStreams
+static constexpr int kCombatPoses = 8;   // = enemysync kStreams
 static std::atomic<uintptr_t> g_combatPoseObj[kCombatPoses];
 static PoseBuf g_combatPose[kCombatPoses];
 struct RxPose2 {                       // the two newest poses, for interpolation between updates
