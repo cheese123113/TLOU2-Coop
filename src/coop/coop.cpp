@@ -3,6 +3,7 @@
 #include "coop/worldsync.hpp"
 #include "coop/update.hpp"
 #include "coop/logshare.hpp"
+#include "coop/audiosync.hpp"
 #include "coop/version.hpp"
 
 #include "engine/script.hpp"
@@ -1200,6 +1201,7 @@ namespace coop {
             multiplayer = false;
             coop::enemies::Reset(); coop::logshare::Reset();
             coop::world::Reset();
+            coop::audio::Reset();
             g_where = WhereState{};
             g_hostFriendlyFire = false;
             if (g_guestOwnDifficulty >= 0) {                // put our own difficulty back
@@ -1969,6 +1971,7 @@ namespace coop {
             InstallRogueSeedHooks();
             net::hooks::InstallMeleeProbe();
             net::hooks::InstallThrowHook();
+            coop::audio::InstallVoxHook();
             for (const char* n : { "*trap-bomb-explosion-factions*", "*trap-bomb-explosion*", "disable-trap-bomb-detonation",
                                    "enable-trap-bomb", "trap-bomb", "arrow-explosive-factions" })
                 DumpDcSymbol(n);
@@ -2147,6 +2150,7 @@ namespace coop {
         TickPendingHurts();
         TickPlacedItems();
         TickPoseStream();
+        coop::audio::Tick();
         TickPartnerAnimDiag();
         // the update is in place: restart the game 3 s later (time to read the status line)
         {

@@ -27,6 +27,7 @@
 #include "coop/coop.hpp"
 #include "coop/enemysync.hpp"
 #include "coop/worldsync.hpp"
+#include "coop/audiosync.hpp"
 
 namespace net::replication {
 
@@ -1961,6 +1962,12 @@ namespace net::replication {
             break;
         case NEVT_COOP_DOORS:
             coop::world::OnDoors(senderSlot, data, size);
+            break;
+        case NEVT_COOP_MUSIC:
+            coop::audio::OnMusic(senderSlot, data, size);
+            break;
+        case NEVT_COOP_VOX:
+            coop::audio::OnVox(senderSlot, data, size);
             break;
 
         default:

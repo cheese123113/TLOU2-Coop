@@ -10,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 63;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions
+constexpr uint16_t kProtocolVersion = 64;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -180,7 +180,12 @@ enum NetEventType : uint8_t {
     NEVT_COOP_PICKUP,        // NetSid64              -- co-op: this pickup was taken here, remove it there
     NEVT_COOP_TAKEN,         // CoopSidList           -- co-op: host -> partner, pickups taken so far (late join)
     NEVT_COOP_DOORS,         // CoopDoorList          -- co-op: host -> partner, doors opened so far (late join)
+    NEVT_COOP_MUSIC,         // CoopMusicEvent        -- co-op: host -> partner, the music playlist playing here
+    NEVT_COOP_VOX,           // CoopVoxEvent          -- co-op: host -> partner, this enemy says this line
 };
+
+struct CoopMusicEvent { NetSid64 playlist; };
+struct CoopVoxEvent   { NetSid64 npc; NetSid64 line; };
 
 // Late-join world state, sent by the host every 10 s in chunks that fit the 200 B event cap.
 constexpr int kCoopSidsPerEvent = 24;       // 1 + 24 * 8 = 193 B
