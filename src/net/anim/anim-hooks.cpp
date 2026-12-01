@@ -412,10 +412,20 @@ struct RxPose2 {                       // the two newest poses, for interpolatio
     float q[2][kCoopPoseJoints][4] = {};
     long  stamp[2] = {};               // [0] older, [1] newer (g_nowMs)
     bool  havePrev = false;
+    int   countPrev = 0;               // joints in [0] (the count can change between updates)
 };
 static std::atomic<uintptr_t> g_rxCombatAC[kCombatPoses];
 static RxPose2 g_rxCombat[kCombatPoses];
 static volatile long g_combatApplied[kCombatPoses];
+// M3.69 (enemy animations flickered on the joined player's screen): a frame whose pose was NOT
+// written shows the copy's own animation for that frame. Why frames were skipped, per stream:
+// [0] stale (no update for a while), [1] torn read (update arriving mid-apply), [2] rig check.
+static volatile long g_combatSkip[kCombatPoses][3];
+// The longest joint run seen on the current target. ReadPose stops at the first joint whose
+// rotation is not unit length, which can flick on single frames on either side; the old exact
+// "counts must match" check then skipped that frame. Writing n joints is safe once the
+// target has shown at least n valid joints (same rig); the count itself may wobble.
+static volatile long g_combatRig[kCombatPoses];
 
 void NetSetCombatPoseObj(int k, uintptr_t obj)
 {
@@ -444,12 +454,14 @@ void NetSetRemoteCombatPose(int k, uintptr_t targetAC, int count, const float* t
     if (k < 0 || k >= kCombatPoses || !targetAC || count <= 0 || count > kCoopPoseJoints) return;
     RxPose2& b = g_rxCombat[k];
     const bool sameTarget = g_rxCombatAC[k].load(std::memory_order_relaxed) == targetAC;
+    if (!sameTarget) _InterlockedExchange(&g_combatRig[k], 0);
     b.gen.fetch_add(1, std::memory_order_acq_rel);
-    b.havePrev = sameTarget && b.count == count;
+    b.havePrev = sameTarget && b.count > 0;
     if (b.havePrev) {                                        // newer -> older
-        memcpy(b.q[0], b.q[1], sizeof(float) * 4 * count);
+        memcpy(b.q[0], b.q[1], sizeof(float) * 4 * b.count);
         memcpy(b.t0[0], b.t0[1], sizeof b.t0[0]);
         b.stamp[0] = b.stamp[1];
+        b.countPrev = b.count;
     }
     b.count = count;
     memcpy(b.q[1], q, sizeof(float) * 4 * count);
@@ -460,14 +472,23 @@ void NetSetRemoteCombatPose(int k, uintptr_t targetAC, int count, const float* t
 }
 void NetClearRemoteCombatPose(int k) { if (k >= 0 && k < kCombatPoses) g_rxCombatAC[k].store(0, std::memory_order_release); }
 long NetTakeCombatPoseApplied(int k) { return (k >= 0 && k < kCombatPoses) ? _InterlockedExchange(&g_combatApplied[k], 0) : 0; }
+void NetTakeCombatPoseSkips(int k, long* out3)
+{
+    for (int i = 0; i < 3; ++i) out3[i] = (k >= 0 && k < kCombatPoses) ? _InterlockedExchange(&g_combatSkip[k][i], 0) : 0;
+}
 
 // Interpolated: shows the older pose blending into the newer over one update interval (one
 // interval of delay, no stepping at the 20 Hz update rate).
-static bool ApplyCombatPose(RxPose2& b, uintptr_t arr)
+static bool ApplyCombatPose(int k, RxPose2& b, uintptr_t arr)
 {
     const uint32_t g0 = b.gen.load(std::memory_order_acquire);
-    if ((g0 & 1u) || b.count <= 0 || g_nowMs - b.stamp[1] >= 400) return false;
+    if (b.count <= 0) return false;
+    // hold the last pose through network gaps up to 1.5 s (was 0.4 s: the copy dropped back to
+    // its own animation for a moment on every hiccup)
+    if (g_nowMs - b.stamp[1] >= 1500) { _InterlockedIncrement(&g_combatSkip[k][0]); return false; }
+    if (g0 & 1u) { _InterlockedIncrement(&g_combatSkip[k][1]); return false; }
     const int n = b.count;
+    const int nBlend = b.havePrev ? (std::min)(n, b.countPrev) : 0;
     static thread_local float q[kCoopPoseJoints][4];
     float t0[3];
     float alpha = 1.0f;
@@ -476,7 +497,7 @@ static bool ApplyCombatPose(RxPose2& b, uintptr_t arr)
         alpha = (std::min)(1.0f, static_cast<float>(g_nowMs - b.stamp[1]) / static_cast<float>(span));
     }
     for (int j = 0; j < n; ++j) {
-        const float* a = b.havePrev ? b.q[0][j] : b.q[1][j];
+        const float* a = j < nBlend ? b.q[0][j] : b.q[1][j];
         const float* c = b.q[1][j];
         float dot = a[0] * c[0] + a[1] * c[1] + a[2] * c[2] + a[3] * c[3];
         const float sgn = dot < 0.0f ? -1.0f : 1.0f;              // same hemisphere
@@ -487,10 +508,12 @@ static bool ApplyCombatPose(RxPose2& b, uintptr_t arr)
     }
     for (int i = 0; i < 3; ++i) t0[i] = (b.havePrev ? b.t0[0][i] : b.t0[1][i]) * (1.0f - alpha) + b.t0[1][i] * alpha;
     std::atomic_thread_fence(std::memory_order_acquire);
-    if (b.gen.load(std::memory_order_relaxed) != g0) return false;
+    if (b.gen.load(std::memory_order_relaxed) != g0) { _InterlockedIncrement(&g_combatSkip[k][1]); return false; }
     static thread_local float mine[kCoopPoseJoints][4];
     float mt0[3];
-    if (ReadPose(arr, mine, mt0) != n) return false;          // different rig: leave it alone
+    const long m = ReadPose(arr, mine, mt0);
+    if (m > g_combatRig[k]) _InterlockedExchange(&g_combatRig[k], m);
+    if (n > g_combatRig[k]) { _InterlockedIncrement(&g_combatSkip[k][2]); return false; }   // not this rig (yet)
     for (int j = 0; j < n; ++j) SafeRW(arr + 48ull * j + 16, q[j], 16, true);
     SafeRW(arr + 32, t0, 12, true);
     return true;
@@ -661,7 +684,7 @@ static uintptr_t __fastcall hk_PostAnim(uintptr_t obj) {
             if (obj == g_victimCapObj.load(std::memory_order_relaxed)) CapturePoseInto(g_victimPose, arr);
             for (int k = 0; k < kCombatPoses; ++k) {
                 if (obj == g_combatPoseObj[k].load(std::memory_order_relaxed)) CapturePoseInto(g_combatPose[k], arr);
-                if (ac == g_rxCombatAC[k].load(std::memory_order_acquire) && ApplyCombatPose(g_rxCombat[k], arr))
+                if (ac == g_rxCombatAC[k].load(std::memory_order_acquire) && ApplyCombatPose(k, g_rxCombat[k], arr))
                     _InterlockedIncrement(&g_combatApplied[k]);
             }
             if (ac == g_rxVictimAC.load(std::memory_order_acquire) && ApplyPoseFrom(g_rxVictimPose, arr))

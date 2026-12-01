@@ -77,6 +77,7 @@ bool     NetGetCombatPose(int k, int* count, float* t0, float (*q)[4]);
 void     NetSetRemoteCombatPose(int k, uintptr_t targetAC, int count, const float* t0, const float (*q)[4]);   // partner: interpolated onto that enemy
 void     NetClearRemoteCombatPose(int k);
 long     NetTakeCombatPoseApplied(int k);                                                // frames a streamed pose was written onto the copy
+void     NetTakeCombatPoseSkips(int k, long* out3);                                   // frames not written: stale / torn / rig
 long     NetTakePlantMineFrames();   // local player frames with a trap-mine planting animation since the last call
 void     NetTakeTxListStats(int chan, long* lists, long* noClip, long* empties, uint64_t* sids8, long* counts8);   // chan 0 player, 1 enemy
 void     NetTakeTxSubstStats(int chan, long* frames, long* jointPose, long* rawPtr, long* unnamed, long* dropped, long* lastUnknownOp);   // chan 0 player, 1 enemy

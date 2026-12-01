@@ -11,6 +11,7 @@
 #include "net-hooks.hpp"
 #include "anim.hpp"
 #include "net-common.hpp"   // g_base
+#include "sid/sidbase.hpp"
 
 #include <array>
 #include <atomic>
@@ -452,6 +453,19 @@ namespace coop::enemies {
             for (; i < kMaxFollowerPtrs; ++i) g_followerPtrs[i].store(0, std::memory_order_relaxed);
         }
 
+        // Dogs (npc-*-dog-*): faster than the walk / run / sprint the copy can be steered with, so
+        // an unstreamed dog copy fell 4 m behind and snapped forward over and over. Known by name.
+        bool IsDog(StringId64 npc)
+        {
+            static std::unordered_map<StringId64, bool> s_cache;
+            auto it = s_cache.find(npc);
+            if (it != s_cache.end()) return it->second;
+            const char* n = NdGameSdk::Sidbase::g_bSidbaseAvailable ? NdGameSdk::Sidbase::StringIdToStringInternal(npc) : nullptr;
+            const bool dog = n && std::strstr(n, "dog") != nullptr;
+            s_cache[npc] = dog;
+            return dog;
+        }
+
         // ------------------------------------------------------------------ leashes
         // A leashed dog and its handler share a leash rope. On the host the handler lets the dog
         // go when the fight starts; our copies have their AI off, so ours never does, and the rope
@@ -561,7 +575,7 @@ namespace coop::enemies {
                     f.leashNext = g_clock + 1.0f;              // retry once a second, 5 times at most
                     DropLeash(npc, f.leashTries);
                 }
-                if (IsCombatReplayed(npc)) {
+                if (IsCombatReplayed(npc) || IsDog(npc)) {
                     // its animation comes from the host: place it straight at the host enemy's
                     // position / facing (smoothed between the 15 Hz updates), no path steering
                     const Transform t = LOCATOR::GET_TRANSFORM(npc);
@@ -935,7 +949,7 @@ namespace coop::enemies {
                             bool taken = false;
                             for (StringId64 n : g_csNpc) if (n == npc) taken = true;
                             if (taken) continue;
-                            const float d = dist2(npc);
+                            const float d = dist2(npc) * (IsDog(npc) ? 0.25f : 1.0f);   // dogs first
                             if (d < bestD) { bestD = d; best = npc; }
                         }
                         if (!best) break;
@@ -973,8 +987,11 @@ namespace coop::enemies {
         {
             if (!g_crNpc[k]) return;
             NetClearRemoteCombatPose(k);
-            TO1_LOG("[combat-pose] stream %d: stop posing %016llX (%s, %d poses, %ld frames written)\n", k,
-                static_cast<unsigned long long>(g_crNpc[k]), why, g_crLists[k], NetTakeCombatPoseApplied(k));
+            long skip[3];
+            NetTakeCombatPoseSkips(k, skip);
+            TO1_LOG("[combat-pose] stream %d: stop posing %016llX%s (%s, %d poses, %ld frames written, skipped: %ld stale, %ld torn, %ld rig)\n", k,
+                static_cast<unsigned long long>(g_crNpc[k]), IsDog(g_crNpc[k]) ? " (dog)" : "", why, g_crLists[k],
+                NetTakeCombatPoseApplied(k), skip[0], skip[1], skip[2]);
             g_crNpc[k] = 0;
         }
 
@@ -986,7 +1003,7 @@ namespace coop::enemies {
                 if (!ENTITY::DOES_EXIST(n)) { StopRxCombat(k, "gone"); continue; }
                 if (IsDead(n)) { StopRxCombat(k, "dead"); continue; }
                 if (n == g_rxAnimNpc || n == g_rvNpc) { StopRxCombat(k, "a melee / execution stream has it"); continue; }
-                if (g_clock - g_crLast[k] > 0.6f) StopRxCombat(k, "stream ended");
+                if (g_clock - g_crLast[k] > 1.5f) StopRxCombat(k, "stream ended");   // was 0.6 s: hiccups dropped the pose
             }
         }
     }
@@ -1009,6 +1026,7 @@ namespace coop::enemies {
             g_crNpc[k] = pkt.npc;
             g_crLists[k] = 0;
             NetTakeCombatPoseApplied(k);
+            { long skip[3]; NetTakeCombatPoseSkips(k, skip); }
             TO1_LOG("[combat-pose] stream %d: posing our copy of the host's %016llX (fighting us)\n", k, static_cast<unsigned long long>(pkt.npc));
         }
         const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(pkt.npc));
