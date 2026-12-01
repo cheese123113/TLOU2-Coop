@@ -4,6 +4,7 @@
 #include "coop/update.hpp"
 #include "coop/logshare.hpp"
 #include "coop/version.hpp"
+#include "menu/debug-menu.hpp"
 
 #include "engine/script.hpp"
 #include "engine/structs.hpp"
@@ -31,6 +32,8 @@
 #include <vector>
 #include <unordered_map>
 #include <atomic>
+#include <functional>
+#include <memory>
 #include <mutex>
 #include <bit>
 #include <algorithm>
@@ -1912,12 +1915,204 @@ namespace coop {
                 break;
             default: break;
             }
-            snprintf(line, sizeof(line), "CO-OP %s: %s%s%s   [F7 host  F8 join%s%s  F6 leave]%s", coop::version::kName, state, ping,
+            snprintf(line, sizeof(line), "CO-OP %s: %s%s%s   [F1 menu  F7 host  F8 join%s%s  F6 leave]%s", coop::version::kName, state, ping,
                 g_blockSaves.load(std::memory_order_relaxed) ? " - saving off" : "",
                 g_cfg.joinIp.empty() ? "" : " ", g_cfg.joinIp.c_str(), upd);
             DebugDrawCommon::DrawTextPrintV(20.0f, 20.0f, 0.6f, _rgb(235, 235, 235), "%s", line);
             if (g_flash[0] && g_clock < g_flashUntil)
                 DebugDrawCommon::DrawTextPrintV(20.0f, 40.0f, 0.6f, _rgb(255, 210, 120), "%s", g_flash);
+        }
+
+        // ---------------------------------------------------------------- CO-OP menu
+        // The game's own Settings / main menu pages are data inside its encrypted archives, so
+        // the mod draws its own menu (the Twelve Weeks menu framework, menu/debug-menu): F1 or
+        // R3 + D-pad down opens it in game, on the main menu and on the pause menu. It is driven
+        // by the game's own menu commands (arrows / Enter / Esc, D-pad / A / B); while it is open
+        // every other game command is switched off, and a game menu that is showing is hidden so
+        // it does not react to the same presses (shown again when ours closes).
+        MenuManager g_coopMenu;
+        bool        g_coopMenuOpen = false;
+        StringId64  g_coopMenuHidden[2] = {};          // game page stacks we hid while open
+        std::function<void()> g_coopMenuPending;       // run after input handling (never inside an item)
+        uint32_t    g_coopMenuState = 0;               // what the root menu was built for
+
+        void SaveSetting(const char* key, const char* value)
+        {
+            const std::string path = GameDir() + "tlou2-coop.ini";
+            std::vector<std::string> lines;
+            { std::ifstream in(path); std::string l; while (std::getline(in, l)) lines.push_back(l); }
+            bool found = false;
+            for (std::string& l : lines) {
+                const std::string t = Trim(l);
+                const size_t eq = t.find('=');
+                if (t.empty() || t[0] == ';' || t[0] == '#' || eq == std::string::npos) continue;
+                if (Trim(t.substr(0, eq)) == key) { l = std::string(key) + "=" + value; found = true; break; }
+            }
+            if (!found) lines.push_back(std::string(key) + "=" + value);
+            std::ofstream out(path, std::ios::trunc);
+            for (const std::string& l : lines) out << l << "\n";
+            TO1_LOG("[menu] setting %s=%s saved\n", key, value);
+        }
+
+        uint32_t CoopMenuState()
+        {
+            uint32_t s = 0;
+            if (net::session::IsRunning())   s |= 1;
+            if (net::session::IsHost())      s |= 2;
+            if (net::session::IsConnected()) s |= 4;
+            if (g_searching)                 s |= 8;
+            s |= static_cast<uint32_t>(coop::update::GetState()) << 4;
+            return s;
+        }
+
+        const char* CoopMenuStatus()
+        {
+            if (g_searching) return "looking for a hosting friend...";
+            if (!net::session::IsRunning()) return "not connected";
+            if (net::session::IsConnected()) return net::session::IsHost() ? "hosting - partner connected" : "in the host's game";
+            return net::session::IsHost() ? "hosting - waiting for your friend" : "joining...";
+        }
+
+        std::unique_ptr<Menu> BuildCoopSettingsMenu()
+        {
+            auto m = std::make_unique<Menu>("CO-OP SETTINGS");
+            m->AddMenuItem(std::make_unique<BooleanMenuItem>("FRIENDLY FIRE", g_cfg.friendlyFire,
+                [] { SaveSetting("friendlyfire", g_cfg.friendlyFire ? "1" : "0"); },
+                "Your bullets hurt your partner. The host's setting counts for both players."));
+            m->AddMenuItem(std::make_unique<BooleanMenuItem>("PARTNER NAME TAG", g_cfg.nametags,
+                [] { SaveSetting("nametags", g_cfg.nametags ? "1" : "0"); },
+                "Show your partner's name above their character."));
+            m->AddMenuItem(std::make_unique<BooleanMenuItem>("STATUS LINE", g_cfg.overlay,
+                [] { SaveSetting("overlay", g_cfg.overlay ? "1" : "0"); },
+                "The CO-OP status line in the top-left corner (connection, ping, updates)."));
+            m->AddMenuItem(std::make_unique<BooleanMenuItem>("SHARE MY LOG WITH MY PARTNER", g_cfg.shareLog,
+                [] { SaveSetting("share_log", g_cfg.shareLog ? "1" : "0"); },
+                "While connected, your tlou2-coop.log is copied to your partner's game folder (for bug hunting)."));
+            m->AddMenuItem(std::make_unique<BooleanMenuItem>("CHECK FOR UPDATES AT START", g_cfg.updateCheck,
+                [] { SaveSetting("update_check", g_cfg.updateCheck ? "1" : "0"); },
+                "Ask GitHub for a newer build when the game starts. INSTALL UPDATE then appears in this menu."));
+            m->AddMenuItem(std::make_unique<BooleanMenuItem>("GOD MODE (TESTING)", g_cfg.godMode,
+                [] { TO1_LOG("[menu] god mode %s\n", g_cfg.godMode ? "ON" : "OFF"); },
+                "You take no damage. Only for this session (F3 toggles it too)."));
+            return m;
+        }
+
+        void CloseCoopMenu();
+        void BuildCoopMenu(int keepIndex)
+        {
+            auto m = std::make_unique<Menu>(std::string("CO-OP  ") + coop::version::kName + "  -  " + CoopMenuStatus());
+            const bool running = net::session::IsRunning();
+            if (!running && !g_searching) {
+                m->AddMenuItem(std::make_unique<ActionMenuItem>("HOST A GAME",
+                    [] { g_coopMenuPending = [] { CloseCoopMenu(); StartSession(Want::Host); }; },
+                    "Open your current game to your Steam friends. They pick JOIN A FRIEND (or press F8)."));
+                m->AddMenuItem(std::make_unique<ActionMenuItem>("JOIN A FRIEND",
+                    [] { g_coopMenuPending = [] { CloseCoopMenu(); StartSession(Want::Join); }; },
+                    "Join a Steam friend who is hosting. Your own save is never touched while you are in their game."));
+            }
+            else {
+                const char* label = g_searching && !running ? "STOP LOOKING FOR A HOST"
+                                  : net::session::IsHost() ? "STOP HOSTING" : "LEAVE THE HOST'S GAME";
+                m->AddMenuItem(std::make_unique<ActionMenuItem>(label,
+                    [] { g_coopMenuPending = [] { CloseCoopMenu(); StopSession(); }; },
+                    "End the co-op session. You keep playing on your own."));
+            }
+            if (coop::update::GetState() == coop::update::State::Available) {
+                m->AddMenuItem(std::make_unique<ActionMenuItem>(std::string("INSTALL UPDATE ") + coop::update::LatestName(),
+                    [] { g_coopMenuPending = [] {
+                        CloseCoopMenu();
+                        coop::update::StartDownload();
+                        TO1_LOG("[menu] downloading %s\n", coop::update::LatestName());
+                        Flash("Downloading the update - the game restarts by itself when it is done");
+                    }; },
+                    "Download the newest build from GitHub. The game restarts by itself afterwards."));
+            }
+            m->AddMenuItem(std::make_unique<SubmenuMenuItem>("SETTINGS",
+                [](MenuManager& mm) { mm.PushMenu(BuildCoopSettingsMenu()); },
+                "Friendly fire, name tag, status line, log sharing, updates. Saved to tlou2-coop.ini."));
+            m->AddMenuItem(std::make_unique<ActionMenuItem>("CLOSE",
+                [] { g_coopMenuPending = [] { CloseCoopMenu(); }; }, "Back to the game (F1 / Esc / B)."));
+            const int n = static_cast<int>(m->GetMenuItems().size());
+            if (keepIndex > 0) m->SetSelectedIndex(keepIndex < n ? keepIndex : n - 1);
+            g_coopMenu.SetCurrentMenu(std::move(m));
+            g_coopMenuState = CoopMenuState();
+        }
+
+        void OpenCoopMenu()
+        {
+            g_coopMenuOpen = true;
+            BuildCoopMenu(0);
+            // a game menu on screen (main menu / pause menu) would react to the same presses: hide it
+            int h = 0;
+            for (const MenuStack st : { MenuStack::main, MenuStack::ingame }) {
+                const uint64_t shown = DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(st));
+                if ((shown & 0xFF) && MENU2::GET_TOP_PAGE_IN_STACK(st)) {
+                    DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(st), 1ull);
+                    g_coopMenuHidden[h++] = static_cast<StringId64>(st);
+                }
+            }
+            TO1_LOG("[menu] CO-OP menu opened (%d game menu stack(s) hidden)\n", h);
+            AUDIO::PLAY_SOUND(SID("sfx-change"));
+        }
+
+        void CloseCoopMenu()
+        {
+            if (!g_coopMenuOpen) return;
+            g_coopMenuOpen = false;
+            for (StringId64& st : g_coopMenuHidden) {
+                if (!st) continue;
+                // menu2-show-page-stack first; if the stack is still hidden, un-hide it the way
+                // it was hidden. Both results go to the log (first use of these calls).
+                DC::Call<"menu2-show-page-stack">(static_cast<uint64_t>(st), 1ull);
+                uint64_t shown = DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(st));
+                const bool viaShow = (shown & 0xFF) != 0;
+                if (!viaShow) {
+                    DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(st), 0ull);
+                    shown = DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(st));
+                }
+                TO1_LOG("[menu] game menu stack %016llX shown again: %s\n", static_cast<unsigned long long>(st),
+                    viaShow ? "yes (show-page-stack)" : ((shown & 0xFF) ? "yes (hide-page-stack 0)" : "NO"));
+                st = 0;
+            }
+            TO1_LOG("[menu] CO-OP menu closed\n");
+        }
+
+        void TickCoopMenu(bool focused)
+        {
+            // open / close: F1, or R3 + D-pad down within 10 frames (as Twelve Weeks' menu)
+            static int s_comboR3 = 0, s_comboDown = 0;
+            if (DC::Call<"debug-joypad-command-active?">(SID("debug-script-press-r3"), 0ull) & 0xFF) s_comboR3 = 10;
+            if (DC::Call<"debug-joypad-command-active?">(SID("debug-script-press-down"), 0ull) & 0xFF) s_comboDown = 10;
+            const bool combo = s_comboR3 > 0 && s_comboDown > 0;
+            if (combo) s_comboR3 = s_comboDown = 0;
+            if (s_comboR3 > 0) --s_comboR3;
+            if (s_comboDown > 0) --s_comboDown;
+            const bool f1 = focused && Pressed(VK_F1);
+            if (f1 || combo) { if (g_coopMenuOpen) CloseCoopMenu(); else OpenCoopMenu(); }
+
+            if (!g_coopMenuOpen) {
+                // hint on the main menu / pause menu
+                const bool mainMenu = !ENTITY::DOES_EXIST(SID("player")) && MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main);
+                if (mainMenu || TIME::IS_GAME_PAUSED())
+                    DebugDrawCommon::DrawTextPrintV(20.0f, g_cfg.overlay ? 60.0f : 20.0f, 0.7f, _rgb(120, 220, 255),
+                        "CO-OP: press F1 (or R3 + D-pad down) for the CO-OP menu");
+                return;
+            }
+
+            // only the menu commands reach the game while the menu is open
+            DC::Call<"joypad-disable-all-commands-except">(SID("move"), SID("camera"),
+                SID("debug-cheat"), SID("menu-back"), SID("menu-select"),
+                SID("menu-left"), SID("menu-up"), SID("menu-right"),
+                SID("menu-down"), SID("menu-up-hold"), SID("menu-down-hold"), 0, 0);
+
+            // rebuild the root menu when the session / update state changed (keeps the selection)
+            if (g_coopMenu.IsEmpty() && CoopMenuState() != g_coopMenuState) BuildCoopMenu(0);
+            const bool atRoot = g_coopMenu.IsEmpty();
+            const bool back = DC::JOYPAD_COMMAND_ACTIVE(SID("menu-back"));
+            g_coopMenu.HandleInput();
+            if (back && atRoot) g_coopMenuPending = [] { CloseCoopMenu(); };
+            if (g_coopMenuPending) { auto f = std::move(g_coopMenuPending); g_coopMenuPending = nullptr; f(); }
+            if (g_coopMenuOpen) g_coopMenu.Render();
         }
     }
 
@@ -2160,6 +2355,7 @@ namespace coop {
         }
 
         DrawOverlay();
+        TickCoopMenu(GameFocused());
     }
 
     void OnWhere(uint8_t senderSlot, const uint8_t* data, uint8_t size)

@@ -17,6 +17,8 @@ PLAY
   If you reach the next chapter before the host, you wait there up to 25 seconds for the host;
   if the host does not come, you are taken back to the host.
 - F6 leaves. The status line in the top-left corner shows what is happening.
+- F1 (or R3 + D-pad down on a controller) opens the CO-OP menu: host, join, leave, install
+  updates and the settings, also on the main menu and the pause menu.
 - No port forwarding, no IP addresses, no extra programs (it uses Steam's own networking).
 - While you are joined to someone else's game, your game does not save (your own progress is safe).
 - Deaths: if the host dies or reloads, the joined player reloads with them. The joined player
