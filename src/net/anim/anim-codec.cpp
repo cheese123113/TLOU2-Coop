@@ -44,6 +44,28 @@ namespace animcodec {
 enum : uint32_t { TAG_BLENDW = 0, TAG_BLEND1 = 1, TAG_CLIP = 2, TAG_ESC = 3 };
 enum : uint32_t { SUB_FEATHER = 0, SUB_END = 1, SUB_HEADER = 2, SUB_FLIP = 3,
                   SUB_0B = 4, SUB_0D = 5, SUB_BLEND0 = 6, SUB_RAW = 7 };
+// Protocol 62: SUB_RAW with size 0 (never valid before) is an EXTENDED escape, then ext [2]:
+//   0 WORDS  -- [8] size, then each dword as a WORD (below): the compact raw escape
+//   1 OP_0F  -- [2] size-3, slotA, slotB (top-relative, reads only), then WORDs
+//   2 LEGFIX -- leg-fix-ik plugin in its only shipped form: slot d6, slot d7 (rest is fixed)
+// M3.62 log: raw-escaped 0x0F (x43) and leg-fix-ik (x13) were ~70% of a combat packet.
+enum : uint32_t { EXT_WORDS = 0, EXT_0F = 1, EXT_LEGFIX = 2 };
+
+// WORD -- a dword by magnitude: [2] 0 = zero, 1 = 8 bits, 2 = 16 bits, 3 = 32 bits. Exact.
+static inline void PutWord(BitW& w, uint32_t v) {
+    if (v == 0u)          { w.put(0u, 2); return; }
+    if (v < 256u)         { w.put(1u, 2); w.put(v, 8); return; }
+    if (v < 65536u)       { w.put(2u, 2); w.put(v, 16); return; }
+    w.put(3u, 2); w.put(v, 32);
+}
+static inline uint32_t GetWord(BitR& r) {
+    switch ((uint32_t)r.get(2)) {
+    case 0:  return 0u;
+    case 1:  return (uint32_t)r.get(8);
+    case 2:  return (uint32_t)r.get(16);
+    default: return (uint32_t)r.get(32);
+    }
+}
 
 static inline uint32_t F2B(float f)  { uint32_t u; memcpy(&u, &f, 4); return u; }
 static inline bool     IsExactly(uint32_t bits, float v) { return bits == F2B(v); }
@@ -164,9 +186,11 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
     auto raw = [&](const uint32_t* c, uint32_t sz) {
         if (sz > 255) { w.ok = false; return; }
         { const uint32_t o = CmdOp(c[0]) & 63u; ++g_encStats.rawN[o]; g_encStats.rawDw[o] += sz; }
-        w.put(TAG_ESC, 2); w.put(SUB_RAW, 3); w.put(sz, 8);
-        for (uint32_t k = 0; k < sz; ++k) w.put(c[k], 32);
+        w.put(TAG_ESC, 2); w.put(SUB_RAW, 3); w.put(0u, 8); w.put(EXT_WORDS, 2); w.put(sz, 8);
+        for (uint32_t k = 0; k < sz; ++k) PutWord(w, c[k]);
     };
+    auto extBegin = [&](uint32_t ext) { w.put(TAG_ESC, 2); w.put(SUB_RAW, 3); w.put(0u, 8); w.put(ext, 2); };
+    uint32_t lastD1 = 0;      // clip d1 repeat coding (protocol 62), mirrored by the decoder
     // PutSlot's literal is 6 bits and AnimListValid allows 0..63, so every in-range slot
     // packs. Forcing a [32,63] slot onto a RAW escape would be BIGGER than the raw dwords.
     auto slotOk = [](uint32_t s) { return s < 64u; };
@@ -204,10 +228,13 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
             // d1 == 0 goes as "absent": the decoder then builds the 6-dword clip, whose d1 the
             // replay also sets to 0 -- same result, 9 bits less per clip (most clips have 0;
             // M3.59 log: player packets over the MTU since the 7-dword form).
+            // protocol 62: [2] 0 = same as the last coded d1 in this packet, 1 = 8 bits, 2 = 32 bits
             if (sz == 7 && c[6] != 0u) {
                 w.put(1, 1);
-                if (c[6] < 256u) { w.put(1, 1); w.put(c[6], 8); }
-                else             { w.put(0, 1); w.put(c[6], 32); }
+                if (c[6] == lastD1)   w.put(0u, 2);
+                else if (c[6] < 256u) { w.put(1u, 2); w.put(c[6], 8); }
+                else                  { w.put(2u, 2); w.put(c[6], 32); }
+                lastD1 = c[6];
             }
             else w.put(0, 1);
             g_encStats.d1Bits += w.pos - d1Start;
@@ -279,6 +306,26 @@ uint32_t NetAnimEncode(const uint32_t* cmd, uint32_t n,
             top = c[1] + 1;
             break;
 
+        case OP_0F:
+            // {op, slotA, slotB, payload...}: reads two slots, writes none (top unchanged)
+            if (sz < 3 || sz > 6 || !slotOk(c[1]) || !slotOk(c[2])) { raw(c, sz); break; }
+            extBegin(EXT_0F);
+            w.put(sz - 3u, 2);
+            PutSlot(w, c[1], top); PutSlot(w, c[2], top);
+            for (uint32_t k = 3; k < sz; ++k) PutWord(w, c[k]);
+            break;
+
+        case OP_PLUGIN: {
+            // leg-fix-ik as the capture ships it: d1 / d4 / d5 / d8:d9 zero, slots in d6 / d7.
+            // An in-place modifier (top unchanged). Anything else stays a compact raw escape.
+            const uint64_t psid = *reinterpret_cast<const uint64_t*>(&c[2]);
+            if (sz != 10 || psid != SID_LEGFIXIK || c[1] || c[4] || c[5] || c[8] || c[9]
+                || !slotOk(c[6]) || !slotOk(c[7])) { raw(c, sz); break; }
+            extBegin(EXT_LEGFIX);
+            PutSlot(w, c[6], top); PutSlot(w, c[7], top);
+            break;
+        }
+
         default:
             raw(c, sz);                                       // never guess
             break;
@@ -324,6 +371,7 @@ uint32_t NetAnimDecode(int senderSlot, const uint8_t* data, uint32_t nBits, uint
     // commands, in the same order, from the same decoded values -- and NEVER across a RAW
     // escape (the decoder can't re-parse raw dwords, so both sides simply skip them).
     uint32_t top = 0;
+    uint32_t lastD1 = 0;      // clip d1 repeat coding (protocol 62), mirrors the encoder
 
     for (;;) {
         const uint32_t tag = (uint32_t)r.get(2);
@@ -338,7 +386,14 @@ uint32_t NetAnimDecode(int senderSlot, const uint8_t* data, uint32_t nBits, uint
             const uint32_t ph   = GetPhase(r);
             const bool hasD1 = r.get(1) != 0;
             uint32_t d1 = 0;
-            if (hasD1) d1 = r.get(1) ? (uint32_t)r.get(8) : (uint32_t)r.get(32);
+            if (hasD1) {
+                const uint32_t code = (uint32_t)r.get(2);
+                if (code == 0)      { if (!lastD1) return 0; d1 = lastD1; }
+                else if (code == 1) d1 = (uint32_t)r.get(8);
+                else if (code == 2) d1 = (uint32_t)r.get(32);
+                else return 0;
+                lastD1 = d1;
+            }
             if (!r.ok || !room(hasD1 ? 7 : 6)) return 0;
             out[o++] = MakeCmd(OP_CLIP, hasD1 ? 7 : 6); out[o++] = srcSkel;
             *reinterpret_cast<uint64_t*>(&out[o]) = key; o += 2;
@@ -413,7 +468,35 @@ uint32_t NetAnimDecode(int senderSlot, const uint8_t* data, uint32_t nBits, uint
         }
         if (sub == SUB_RAW) {
             const uint32_t sz = (uint32_t)r.get(8);
-            if (!r.ok || sz == 0 || !room(sz)) return 0;
+            if (!r.ok) return 0;
+            if (sz == 0) {                                    // extended escape (protocol 62)
+                const uint32_t ext = (uint32_t)r.get(2);
+                if (!r.ok) return 0;
+                if (ext == EXT_WORDS) {
+                    const uint32_t n = (uint32_t)r.get(8);
+                    if (!r.ok || n == 0 || !room(n)) return 0;
+                    for (uint32_t k = 0; k < n; ++k) out[o++] = GetWord(r);
+                }
+                else if (ext == EXT_0F) {
+                    const uint32_t n = (uint32_t)r.get(2) + 3u;
+                    const uint32_t a = GetSlot(r, top), b = GetSlot(r, top);
+                    if (!r.ok || !room(n)) return 0;
+                    out[o++] = MakeCmd(OP_0F, n); out[o++] = a; out[o++] = b;
+                    for (uint32_t k = 3; k < n; ++k) out[o++] = GetWord(r);
+                }
+                else if (ext == EXT_LEGFIX) {
+                    const uint32_t s6 = GetSlot(r, top), s7 = GetSlot(r, top);
+                    if (!r.ok || !room(10)) return 0;
+                    out[o++] = MakeCmd(OP_PLUGIN, 10); out[o++] = 0u;
+                    *reinterpret_cast<uint64_t*>(&out[o]) = SID_LEGFIXIK; o += 2;
+                    out[o++] = 0u; out[o++] = 0u; out[o++] = s6; out[o++] = s7;
+                    out[o++] = 0u; out[o++] = 0u;
+                }
+                else return 0;
+                if (!r.ok) return 0;
+                continue;
+            }
+            if (!room(sz)) return 0;
             for (uint32_t k = 0; k < sz; ++k) out[o++] = (uint32_t)r.get(32);
             if (!r.ok) return 0;
             continue;
