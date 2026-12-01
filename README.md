@@ -39,7 +39,6 @@ To uninstall, delete `winmm.dll` and `tlou2-coop.ini` (and `winmm.dll.old` if th
 - **Friend:** press **F8**, even on the main menu. The game loads the host's chapter and puts you
   next to the host.
 - **F6** leaves. The status line in the top-left corner shows what is happening.
-- **F1** (or **R3 + D-pad down** on a controller) opens the **CO-OP menu**: host, join, leave, install updates and the settings (saved to `tlou2-coop.ini`), also on the main menu and the pause menu.
 
 No port forwarding, IP addresses or extra programs: it uses Steam's own peer-to-peer networking
 (direct connection or a Valve relay) through the game's own Steam library. For LAN play without
