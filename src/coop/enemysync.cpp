@@ -561,6 +561,12 @@ namespace coop::enemies {
             std::unordered_map<StringId64, std::array<float, 3>> enemies;
         } g_alive;
         std::unordered_map<StringId64, int> g_spawnTries;  // missing enemies we tried to spawn
+        // Enemies alive here but not in the host's snapshot, and since when (g_clock). M3.61 logs:
+        // the guest removed enemies the host's list briefly lacked and spawned them back 8-12 s
+        // later -- they vanished and popped in elsewhere. Now they must be missing from the
+        // host's list for kRemoveAfter (two snapshots at least) before they are removed.
+        std::unordered_map<StringId64, float> g_missingSince;
+        constexpr float kRemoveAfter = 3.5f;
         float g_nextReconcile = 0.0f;
         constexpr int kMaxSpawnsPerRound = 4;
         constexpr int kMaxSpawnTries = 3;
@@ -576,8 +582,11 @@ namespace coop::enemies {
             const bool complete = g_alive.enemies.size() < static_cast<size_t>(kMaxCoopAlive);
             for (StringId64 npc : complete ? FEDRA::GET_ALL_ENEMIES() : std::vector<StringId64>{}) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
-                if (g_alive.enemies.count(npc)) continue;
+                if (g_alive.enemies.count(npc)) { g_missingSince.erase(npc); continue; }
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) continue;   // mid-execution: the host's kill report follows its stream
+                auto ms = g_missingSince.try_emplace(npc, g_alive.at).first;
+                if (g_alive.at - ms->second < kRemoveAfter) continue; // not missing long enough yet
+                g_missingSince.erase(ms);
                 ENTITY::KILL_ENTITY(npc);
                 g_known[npc] = { 0.0f, true };            // not reported back as our own kill
                 g_followers.erase(npc);
@@ -738,12 +747,8 @@ namespace coop::enemies {
             pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
             pkt.count = static_cast<uint16_t>(n);
             memcpy(pkt.t0, t0, sizeof t0);
-            for (int j = 0; j < n; ++j)
-                for (int k = 0; k < 4; ++k) {
-                    const float v = (std::max)(-1.0f, (std::min)(1.0f, q[j][k]));
-                    pkt.q[j][k] = static_cast<int16_t>(std::lround(v * 32767.0f));
-                }
-            net::session::SendCoopVictimPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n);
+            for (int j = 0; j < n; ++j) pkt.q[j] = PackPoseQuat(q[j]);
+            net::session::SendCoopVictimPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n);
             ++g_vpPackets;
         }
 
@@ -773,7 +778,7 @@ namespace coop::enemies {
         static CoopVictimPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
         const int n = pkt.count;
-        if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n) return;
+        if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n) return;
         for (float f : pkt.pos) if (!std::isfinite(f)) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsPuppet(pkt.npc) || IsDead(pkt.npc)) return;
         const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(pkt.npc));
@@ -788,12 +793,7 @@ namespace coop::enemies {
             TO1_LOG("[victim] partner's execution on %016llX -> posing our copy with its pose\n", static_cast<unsigned long long>(pkt.npc));
         }
         static float q[kCoopPoseJoints][4];
-        for (int j = 0; j < n; ++j) {
-            float len2 = 0.0f;
-            for (int k = 0; k < 4; ++k) { q[j][k] = pkt.q[j][k] / 32767.0f; len2 += q[j][k] * q[j][k]; }
-            const float inv = len2 > 1.0e-6f ? 1.0f / std::sqrt(len2) : 0.0f;
-            for (int k = 0; k < 4; ++k) q[j][k] *= inv;
-        }
+        for (int j = 0; j < n; ++j) UnpackPoseQuat(pkt.q[j], q[j]);
         NetSetRemoteVictimPose(ac, n, pkt.t0, q);
         memcpy(g_rvPos, pkt.pos, sizeof g_rvPos);
         memcpy(g_rvRot, pkt.rot, sizeof g_rvRot);
@@ -810,9 +810,9 @@ namespace coop::enemies {
     // copy (replay slots 2..5, own rig) and the copy is placed straight at the host enemy's
     // position and facing (smoothed) -- steering it on top of the replayed turns made it spin.
     namespace {
-        constexpr int   kStreams = 4;
-        constexpr int   kFirstStreamSlot = 2;         // replay slots 2..5
-        constexpr float kPickRange = 25.0f, kKeepRange = 32.0f;
+        constexpr int   kStreams = 6;                 // M3.64: 6 (poses are half the size since protocol 63)
+        constexpr int   kFirstStreamSlot = 2;         // replay slots 2..5 (old command streams, unused)
+        constexpr float kPickRange = 30.0f, kKeepRange = 38.0f;
         StringId64 g_csNpc[kStreams] = {};            // host: streamed on channel k
         float      g_csNextPick = 0.0f, g_csNextSend = 0.0f;
         uint32_t   g_csSeq[kStreams] = {};
@@ -894,12 +894,8 @@ namespace coop::enemies {
                 pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
                 pkt.count = static_cast<uint16_t>(n);
                 memcpy(pkt.t0, t0, sizeof t0);
-                for (int j = 0; j < n; ++j)
-                    for (int c = 0; c < 4; ++c) {
-                        const float v = (std::max)(-1.0f, (std::min)(1.0f, q[j][c]));
-                        pkt.q[j][c] = static_cast<int16_t>(std::lround(v * 32767.0f));
-                    }
-                net::session::SendCoopCombatPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n);
+                for (int j = 0; j < n; ++j) pkt.q[j] = PackPoseQuat(q[j]);
+                net::session::SendCoopCombatPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n);
             }
         }
 
@@ -932,7 +928,7 @@ namespace coop::enemies {
         static CoopVictimPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
         const int n = pkt.count;
-        if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(int16_t) * 4 * n) return;
+        if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
         if (pkt.npc == g_rxAnimNpc || pkt.npc == g_rvNpc) return;      // melee / execution streams win
         int k = -1;
@@ -950,12 +946,7 @@ namespace coop::enemies {
         if (obj) { __try { ac = *reinterpret_cast<const uintptr_t*>(obj + 0x1B8); } __except (EXCEPTION_EXECUTE_HANDLER) { ac = 0; } }
         if (!ac) return;
         static float q[kCoopPoseJoints][4];
-        for (int j = 0; j < n; ++j) {
-            float len2 = 0.0f;
-            for (int c = 0; c < 4; ++c) { q[j][c] = pkt.q[j][c] / 32767.0f; len2 += q[j][c] * q[j][c]; }
-            const float inv = len2 > 1.0e-6f ? 1.0f / std::sqrt(len2) : 0.0f;
-            for (int c = 0; c < 4; ++c) q[j][c] *= inv;
-        }
+        for (int j = 0; j < n; ++j) UnpackPoseQuat(pkt.q[j], q[j]);
         NetSetRemoteCombatPose(k, ac, n, pkt.t0, q);
         g_crLast[k] = g_clock;
         ++g_crLists[k];
@@ -997,6 +988,7 @@ namespace coop::enemies {
     void Reset()
     {
         g_known.clear();
+        g_missingSince.clear();
         g_dmgAccum = 0.0f;
         g_posAccum = 0.0f;
         g_followers.clear();

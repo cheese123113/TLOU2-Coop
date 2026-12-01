@@ -1,4 +1,5 @@
 #pragma once
+#include <cmath>
 
 #include <cstdint>
 #include <cstddef>
@@ -9,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 62;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec
+constexpr uint16_t kProtocolVersion = 63;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -261,12 +262,52 @@ constexpr size_t kCoopEnemyAnimMaxWire = 3900;   // session buffers hold 4 KB
 // Pose streaming (executions): the sender's finished joint rotations (post-anim local quats, as
 // int16 x 4) plus the root joint's translation; the receiver writes them onto the sender's copy.
 constexpr int kCoopPoseJoints = 160;
+// Pose joint rotations on the wire (protocol 63): "smallest three" -- the largest component is
+// dropped (rebuilt from unit length, made positive: q and -q are the same rotation), the other
+// three go as 10 bits each in [-1/sqrt2, 1/sqrt2], plus its 2-bit index. 4 bytes a joint instead
+// of 8, ~0.1 deg; the receivers' interpolation already picks the near hemisphere per joint.
+inline uint32_t PackPoseQuat(const float* in)
+{
+    float q[4] = { in[0], in[1], in[2], in[3] };
+    float len2 = q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3];
+    if (!(len2 > 1.0e-8f) || !std::isfinite(len2)) { q[0] = q[1] = q[2] = 0.0f; q[3] = 1.0f; len2 = 1.0f; }
+    const float inv = 1.0f / std::sqrt(len2);
+    int big = 0;
+    for (int i = 0; i < 4; ++i) { q[i] *= inv; if (std::fabs(q[i]) > std::fabs(q[big])) big = i; }
+    const float sgn = q[big] < 0.0f ? -1.0f : 1.0f;
+    uint32_t out = static_cast<uint32_t>(big) << 30;
+    int shift = 20;
+    for (int i = 0; i < 4; ++i) {
+        if (i == big) continue;
+        float v = q[i] * sgn * 1.41421356f;                       // -> [-1, 1]
+        v = v < -1.0f ? -1.0f : (v > 1.0f ? 1.0f : v);
+        out |= static_cast<uint32_t>(std::lround((v * 0.5f + 0.5f) * 1023.0f)) << shift;
+        shift -= 10;
+    }
+    return out;
+}
+inline void UnpackPoseQuat(uint32_t p, float* q)
+{
+    const int big = static_cast<int>(p >> 30);
+    int shift = 20;
+    float sum = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        if (i == big) continue;
+        const float v = ((static_cast<float>((p >> shift) & 1023u) / 1023.0f) * 2.0f - 1.0f) * 0.70710678f;
+        q[i] = v; sum += v * v;
+        shift -= 10;
+    }
+    q[big] = std::sqrt(sum < 1.0f ? 1.0f - sum : 0.0f);
+    const float len = std::sqrt(sum + q[big] * q[big]);
+    if (len > 1.0e-6f) for (int i = 0; i < 4; ++i) q[i] /= len;
+}
+
 struct CoopPosePayload {
     uint32_t seq;
     uint16_t count;          // joints in q (the sender's skeleton, up to kCoopPoseJoints)
     uint16_t pad;
     float    t0[3];          // joint 0 (pelvis) translation
-    int16_t  q[kCoopPoseJoints][4];
+    uint32_t q[kCoopPoseJoints];   // PackPoseQuat (protocol 63)
 };
 
 // The victim of the sender's execution / stealth grab: its finished pose and where it is, so the
@@ -279,7 +320,7 @@ struct CoopVictimPosePayload {
     uint16_t count;
     uint16_t pad;
     float    t0[3];
-    int16_t  q[kCoopPoseJoints][4];
+    uint32_t q[kCoopPoseJoints];   // PackPoseQuat (protocol 63)
 };
 
 // Log sharing (coop/logshare.cpp): the sender's log in byte-offset chunks, confirmed in order.

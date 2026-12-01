@@ -983,6 +983,7 @@ namespace coop {
             bool      hadPlayer = false;                   // we had a player since joining (not the main menu)
             StringId64 placedNode = 0;                     // the chapter part we were last placed in
             float     aheadSince = -1.0f;                  // we walked into the next part before the host
+            float     lastPos[3] = {};                     // our player's position last frame
         } g_where;
 
         // How long the partner may stand in the next chapter part, after walking into it before
@@ -995,6 +996,27 @@ namespace coop {
             if (!g_where.have || net::session::IsHost() || !net::session::IsRunning()) return;
             const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
             const bool hasPlayer = proc != 0;
+            // The lookup can hand out a different process pointer for the SAME player (no death,
+            // no load): M3.61 guest log, 4 "recreated" in 3 minutes, each one teleporting the
+            // guest back to the host mid-fight. A pointer swap only counts as a new player when
+            // there was a gap (no player: a loading screen) or the player jumped > 15 m.
+            if (proc && g_where.playerProc && proc != g_where.playerProc) {
+                const Vector3 pos = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                const float dx = pos.x - g_where.lastPos[0], dy = pos.y - g_where.lastPos[1], dz = pos.z - g_where.lastPos[2];
+                const float jump = std::sqrt(dx * dx + dy * dy + dz * dz);
+                if (jump <= 15.0f) {
+                    static float s_loggedAt = -100.0f;
+                    if (g_clock - s_loggedAt > 10.0f) {
+                        s_loggedAt = g_clock;
+                        TO1_LOG("[coop] our player object changed without a reload (moved %.1f m) -> staying where we are\n", jump);
+                    }
+                    g_where.playerProc = proc;
+                }
+            }
+            if (proc) {
+                const Vector3 pos = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                g_where.lastPos[0] = pos.x; g_where.lastPos[1] = pos.y; g_where.lastPos[2] = pos.z;
+            }
             if (proc != g_where.playerProc) {
                 // Our player was recreated: a load finished, or WE died and the checkpoint
                 // restarted. Either way, stand next to the host again once it has settled.
@@ -2550,12 +2572,8 @@ namespace coop {
             pkt.seq = ++s_seq;
             pkt.count = static_cast<uint16_t>(n);
             memcpy(pkt.t0, t0, sizeof t0);
-            for (int j = 0; j < n; ++j)
-                for (int k = 0; k < 4; ++k) {
-                    const float v = (std::max)(-1.0f, (std::min)(1.0f, q[j][k]));
-                    pkt.q[j][k] = static_cast<int16_t>(std::lround(v * 32767.0f));
-                }
-            net::session::SendCoopPose(&pkt, offsetof(CoopPosePayload, q) + sizeof(int16_t) * 4 * n);
+            for (int j = 0; j < n; ++j) pkt.q[j] = PackPoseQuat(q[j]);
+            net::session::SendCoopPose(&pkt, offsetof(CoopPosePayload, q) + sizeof(uint32_t) * n);
             if (s_logged != ex) {
                 s_logged = ex;
                 TO1_LOG("[pose] execution -> streaming our finished pose to the partner for %llu s (%d joints)\n",
@@ -2570,15 +2588,10 @@ namespace coop {
         static CoopPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
         const int n = pkt.count;
-        if (n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopPosePayload, q) + sizeof(int16_t) * 4 * n) return;
+        if (n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopPosePayload, q) + sizeof(uint32_t) * n) return;
         if (!std::isfinite(pkt.t0[0]) || !std::isfinite(pkt.t0[1]) || !std::isfinite(pkt.t0[2])) return;
         static float q[kCoopPoseJoints][4];
-        for (int j = 0; j < n; ++j) {
-            float len2 = 0.0f;
-            for (int k = 0; k < 4; ++k) { q[j][k] = pkt.q[j][k] / 32767.0f; len2 += q[j][k] * q[j][k]; }
-            const float inv = len2 > 1.0e-6f ? 1.0f / std::sqrt(len2) : 0.0f;
-            for (int k = 0; k < 4; ++k) q[j][k] *= inv;
-        }
+        for (int j = 0; j < n; ++j) UnpackPoseQuat(pkt.q[j], q[j]);
         NetSetRemotePose(senderSlot, n, pkt.t0, q);
         ++g_poseRx[senderSlot];
         static uint32_t s_seenSeq[kMaxNetPlayers] = {};
