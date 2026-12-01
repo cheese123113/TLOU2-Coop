@@ -10,6 +10,7 @@
 #include "coop/coop.hpp"
 #include "net-hooks.hpp"
 #include "anim.hpp"
+#include "net-common.hpp"   // g_base
 
 #include <array>
 #include <atomic>
@@ -427,6 +428,8 @@ namespace coop::enemies {
             int   lastCmdMode = -1;
             float lastCmdAt = -100.0f;
             float lastTurnAt = -100.0f;
+            int   leashTries = 0;                          // leash removal attempts (see DropLeash), -1 = done
+            float leashNext = 0.0f;
         };
         std::unordered_map<StringId64, Follower> g_followers;
         constexpr float kFollowerTimeout = 3.0f;           // not in the host's list for 3 s -> leave it alone
@@ -447,6 +450,69 @@ namespace coop::enemies {
                 if (ptr) g_followerPtrs[i++].store(ptr, std::memory_order_relaxed);
             }
             for (; i < kMaxFollowerPtrs; ++i) g_followerPtrs[i].store(0, std::memory_order_relaxed);
+        }
+
+        // ------------------------------------------------------------------ leashes
+        // A leashed dog and its handler share a leash rope. On the host the handler lets the dog
+        // go when the fight starts; our copies have their AI off, so ours never does, and the rope
+        // stretched across the street while the dog (placed where the host's dog is) attacked
+        // (M3.66 screenshots). So the joined player's copies drop their leash: exactly what the
+        // game's own natives do (read out of tlou-ii.exe, M3.67):
+        //   set-npc-leash-killed-when-not-attached (exe+64FF10): character -> class check
+        //     (type id at exe+3DB0E28), leash handle at +0x7708 {object*, pid}, object+8 = the leash
+        //     process (its pid at +0x94 must match) -> leash+0x32 = 1, leash+0x122B = flag;
+        //   detach-leash (exe+62A470): leash -> class check (type id at exe+3D4F8C8) ->
+        //     clear bit 2 of leash+0x1228 ("attached").
+        // Every read is checked (class bits, pid), so a character without a leash is left alone.
+        constexpr uintptr_t kRvaCharacterClassId = 0x3DB0E28;
+        constexpr uintptr_t kRvaLeashClassId     = 0x3D4F8C8;
+
+        bool IsOfClass(uintptr_t obj, uintptr_t classIdRva)
+        {
+            __try {
+                const uint32_t id = *reinterpret_cast<const uint32_t*>(g_base + classIdRva);
+                const uintptr_t table = *reinterpret_cast<const uintptr_t*>(obj + 0x40);
+                if (!table || id > 4096) return false;
+                const uint64_t bits = *reinterpret_cast<const uint64_t*>(table + 0x28 + (id >> 6) * 8);
+                return ((bits >> (id & 63)) & 1) != 0;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
+        // 1 = leash dropped, 0 = this character has no leash, -1 = could not read it (try later)
+        int DropLeashOf(uintptr_t ch)
+        {
+            if (!ch || !IsOfClass(ch, kRvaCharacterClassId)) return -1;
+            uintptr_t leash = 0;
+            __try {
+                const uintptr_t hobj = *reinterpret_cast<const uintptr_t*>(ch + 0x7708);
+                const uint32_t  hpid = *reinterpret_cast<const uint32_t*>(ch + 0x7708 + 8);
+                if (!hobj || !hpid) return 0;
+                leash = *reinterpret_cast<const uintptr_t*>(hobj + 8);
+                if (!leash || *reinterpret_cast<const uint32_t*>(leash + 0x94) != hpid) return 0;
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+            if (!IsOfClass(leash, kRvaLeashClassId)) return 0;
+            __try {
+                *reinterpret_cast<volatile uint8_t*>(leash + 0x32) = 1;        // as set-npc-leash-killed-when-not-attached
+                *reinterpret_cast<volatile uint8_t*>(leash + 0x122B) = 1;      // killed when not attached
+                *reinterpret_cast<volatile uint8_t*>(leash + 0x1228) &= static_cast<uint8_t>(~0x04u);   // as detach-leash
+            }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return -1; }
+            return 1;
+        }
+
+        // Guest: try a few times (the leash may be spawned a moment after its character).
+        void DropLeash(StringId64 npc, int& tries)
+        {
+            if (tries < 0 || tries >= 5) return;
+            const int r = DropLeashOf(static_cast<uintptr_t>(DcManager::LookupObject(npc)));
+            if (r == 1) {
+                TO1_LOG("[leash] %016llX: leash dropped on our copy (the host's handler let go / our copy cannot)\n",
+                    static_cast<unsigned long long>(npc));
+                tries = -1;                                // done
+            }
+            else ++tries;
         }
 
         // Switch the enemy's own brain off: from now on the host's copy decides what it does.
@@ -491,6 +557,10 @@ namespace coop::enemies {
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) { ++it; continue; }   // playing the partner's melee stream / posed by it
 
                 if (!f.aiOff) { TakeOver(npc); f.aiOff = true; }
+                if (f.leashTries >= 0 && f.leashTries < 5 && g_clock >= f.leashNext) {
+                    f.leashNext = g_clock + 1.0f;              // retry once a second, 5 times at most
+                    DropLeash(npc, f.leashTries);
+                }
                 if (IsCombatReplayed(npc)) {
                     // its animation comes from the host: place it straight at the host enemy's
                     // position / facing (smoothed between the 15 Hz updates), no path steering

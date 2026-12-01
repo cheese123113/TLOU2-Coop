@@ -984,6 +984,7 @@ namespace coop {
             StringId64 placedNode = 0;                     // the chapter part we were last placed in
             float     aheadSince = -1.0f;                  // we walked into the next part before the host
             float     lastPos[3] = {};                     // our player's position last frame
+            bool      joinReload = false;                  // the forced reload is the join's, not a host restart
         } g_where;
 
         // How long the partner may stand in the next chapter part, after walking into it before
@@ -1051,13 +1052,21 @@ namespace coop {
                 g_where.playerSince = g_clock;
                 coop::enemies::Reset(); coop::logshare::Reset();
                 coop::world::Reset();
-                TO1_LOG("[coop] host life %u -> reloading the host's task with it\n", g_where.life);
-                Flash("The host restarted - reloading with them...");
+                if (g_where.joinReload) {
+                    TO1_LOG("[coop] joining in the host's map -> loading the host's checkpoint\n");
+                    Flash("Joining - loading the host's checkpoint...");
+                }
+                else {
+                    TO1_LOG("[coop] host life %u -> reloading the host's task with it\n", g_where.life);
+                    Flash("The host restarted - reloading with them...");
+                }
+                g_where.joinReload = false;
                 PlayTaskFromMod(g_where.w.node, g_where.w.task);
                 return;
             }
             if (!inPart) {
                 g_where.forceReload = false;               // a full load is coming anyway
+                g_where.joinReload = false;
                 g_where.placed = false;
                 // No player while we had one: a loading screen is running (the game's own chapter
                 // change, or a load we started). Never start a load on top of it; wait until it
@@ -2186,6 +2195,14 @@ namespace coop {
         if (!g_where.have || e.node != g_where.w.node) {
             g_where.loadIssued = false;                    // a new chapter part: load it once more
             g_where.placed = false;
+        }
+        if (!g_where.have) {
+            // Joining: always load the host's checkpoint, even when we already stand in the same
+            // map / encounter -- our world (enemies, doors, pickups, scripts) has to start from the
+            // host's checkpoint, not from wherever our own game was. (In another part a full load
+            // follows anyway.)
+            g_where.forceReload = true;
+            g_where.joinReload = true;
         }
         if (g_where.lifeKnown && e.life != g_where.life) {
             g_where.forceReload = true;                    // the host died / reloaded a checkpoint
