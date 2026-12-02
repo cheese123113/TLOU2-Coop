@@ -21,9 +21,10 @@ your own copy of the game on Steam.
 5. Start the game from Steam (not from the Twelve Weeks launcher, which puts its own `winmm.dll` back).
 
 **Updates (M3.29 and later):** when the game starts, the mod asks GitHub whether a newer build
-exists. If there is one, the status line in the top-left corner says `UPDATE ... available - press
-F4`; F4 downloads it and a few seconds later the game restarts through Steam with the new version
-(from M3.31 on; unsaved progress is lost, like quitting). Nothing is downloaded unless you press F4, and `update_check=0` in `tlou2-coop.ini` turns the check off.
+exists. If there is one, a notice says so; **Install** in the CO-OP menu (or F4) downloads it and a
+few seconds later the game restarts through Steam with the new version (unsaved progress is lost,
+like quitting). Nothing is downloaded unless you ask for it, and `update_check=0` in
+`tlou2-coop.ini` turns the check off.
 
 **Logs:** while connected, each game sends its `tlou2-coop.log` to the other player, whose game
 saves it as `tlou2-coop-partner.log` in the game folder, so one PC has both logs of a test.
@@ -35,10 +36,13 @@ To uninstall, delete `winmm.dll` and `tlou2-coop.ini` (and `winmm.dll.old` if th
 ## How to play
 
 - Both players are **Steam friends**.
-- **Host:** load into the campaign, then press **F7**.
-- **Friend:** press **F8**, even on the main menu. The game loads the host's chapter and puts you
-  next to the host.
-- **F6** leaves. The status line in the top-left corner shows what is happening.
+- Press **Insert** for the CO-OP menu (mouse driven): session, settings and about.
+- **Host:** load into the campaign, open the menu and click **Host a game** (or press **F7**).
+- **Friend:** open the menu, click **Join a friend** and pick the host from the list of Steam
+  friends who are hosting (or press **F8** to join the first one found). This works from the main
+  menu too: the game loads the host's chapter and puts you next to the host.
+- **Leave** in the menu (or **F6**) ends the session. The menu's Session tab shows the connection
+  and ping.
 
 No port forwarding, IP addresses or extra programs: it uses Steam's own peer-to-peer networking
 (direct connection or a Valve relay) through the game's own Steam library. For LAN play without
@@ -54,7 +58,7 @@ name=Player     ; shown to your partner; Player = your Steam name
 look=auto       ; how your partner sees you; auto = your current campaign character
 join_ip=        ; empty = F8 joins a Steam friend; an IP = LAN join on UDP 7777
 spawner=        ; optional: NPC spawner names to borrow for the partner character
-overlay=1       ; status line in the top-left corner
+overlay=1       ; no longer used (the status line was removed in M3.85; see the CO-OP menu)
 nametags=1      ; your partner's name above their character
 friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts for both)
 update_check=1  ; check GitHub for a newer build at startup (F4 installs it); 0 = never check

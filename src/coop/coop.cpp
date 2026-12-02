@@ -731,6 +731,8 @@ namespace coop {
         float g_nextBeacon = 0.0f;
         void Flash(const char* msg);
         void BeginSteamSearch();
+        bool     g_searching = false;                      // F8: looking for a hosting friend (Steam friend lobby, below)
+        uint64_t g_joinTarget = 0;                         // M3.85: StartSession(Join) joins this friend directly
 
         void EnsureLocalIdentity()
         {
@@ -768,8 +770,18 @@ namespace coop {
                 TO1_LOG("[coop] F7: hosting (Steam friends + UDP 7777)\n");
                 net::session::HostGame();
                 g_nextBeacon = 0.0f;
-                Flash(net::steam::Available() ? "Hosting - your Steam friend presses F8 to join"
+                Flash(net::steam::Available() ? "Hosting - your friend presses Insert and picks Join a friend"
                                               : "Hosting on UDP 7777 (Steam unavailable)");
+            }
+            else if (g_joinTarget) {                        // M3.85: picked in the menu's join list
+                const uint64_t to = g_joinTarget;
+                g_joinTarget = 0;
+                g_searching = false;
+                char line[160];
+                snprintf(line, sizeof(line), "Joining %s...", net::steam::FriendName(to));
+                Flash(line);
+                TO1_LOG("[coop] menu: joining Steam friend %s\n", net::steam::FriendName(to));
+                net::session::JoinGameSteam(to);
             }
             else if (!g_cfg.joinIp.empty()) {
                 TO1_LOG("[coop] F8: joining %s:7777\n", g_cfg.joinIp.c_str());
@@ -1248,8 +1260,12 @@ namespace coop {
         // friend in this game), 'H' = "I am hosting" (host -> each friend in this game, every 2 s,
         // and as the answer to 'Q'). Sending to a friend also opens the Steam session with them,
         // so after this exchange the game packets on channel 0 flow both ways.
-        bool  g_searching = false;
         float g_searchUntil = 0.0f, g_nextQuery = 0.0f;
+        // M3.85: every friend whose 'H' (hosting) reached us recently, for the menu's join list
+        struct HostSeen { uint64_t id; float lastSeen; };
+        std::vector<HostSeen> g_hostsSeen;
+        bool  g_browsing = false;                          // the menu's join list is open: keep asking
+        float g_nextBrowseQuery = 0.0f;
 
         void SendToFriendsInGame(char what)
         {
@@ -1294,7 +1310,15 @@ namespace coop {
                     TO1_LOG("[coop] %s (%llu) asked who is hosting -- answered\n", net::steam::FriendName(from),
                         static_cast<unsigned long long>(from));
                 }
-                else if (msg[0] == 'H' && g_searching) {
+                if (msg[0] == 'H') {                       // remember every hosting friend (menu join list)
+                    bool known = false;
+                    for (HostSeen& h : g_hostsSeen) if (h.id == from) { h.lastSeen = g_clock; known = true; }
+                    if (!known && g_hostsSeen.size() < 32) {
+                        g_hostsSeen.push_back({ from, g_clock });
+                        TO1_LOG("[coop] %s is hosting\n", net::steam::FriendName(from));
+                    }
+                }
+                if (msg[0] == 'H' && g_searching) {
                     g_searching = false;
                     char line[160];
                     snprintf(line, sizeof(line), "Joining %s...", net::steam::FriendName(from));
@@ -1309,6 +1333,14 @@ namespace coop {
                 g_nextBeacon = g_clock + 2.0f;
                 SendToFriendsInGame('H');
             }
+            // the menu's join list: ask every 1.5 s while it is open; a host is listed until it
+            // has not answered (nor sent its 2 s beacon) for 6 s
+            if (g_browsing && !net::session::IsRunning() && g_clock >= g_nextBrowseQuery) {
+                g_nextBrowseQuery = g_clock + 1.5f;
+                SendToFriendsInGame('Q');
+            }
+            g_hostsSeen.erase(std::remove_if(g_hostsSeen.begin(), g_hostsSeen.end(),
+                [](const HostSeen& h) { return g_clock - h.lastSeen > 6.0f; }), g_hostsSeen.end());
             if (g_searching) {
                 if (g_clock >= g_nextQuery) { g_nextQuery = g_clock + 1.0f; SendToFriendsInGame('Q'); }
                 if (g_clock > g_searchUntil) {
@@ -2026,36 +2058,12 @@ namespace coop {
             if (g_testPuppet) DrawNameTagFor(g_testPuppet, net::session::LocalName(), camPos, fx, fy, fz);
         }
 
+        // M3.85: the status line in the top-left corner is gone (the user asked for it to go):
+        // the CO-OP menu (Insert) shows the connection, the ping and updates; short notices
+        // (Flash) are drawn as a toast at the top of the screen (DrawToast, below).
         void DrawOverlay()
         {
             DrawNameTags();
-            if (!g_cfg.overlay) return;
-            char line[256];
-            const char* state = g_searching ? "looking for a hosting friend..." : "idle";
-            char ping[32] = "";
-            if (net::session::IsRunning()) {
-                if (net::session::IsConnected()) state = net::session::IsHost() ? "hosting, partner connected" : "connected to host";
-                else state = net::session::IsHost() ? "hosting, waiting for partner" : "joining...";
-                // round-trip time to the partner (NEVT_PING once a second)
-                for (NetPlayer& p : NetPlayers::Remotes())
-                    if (p.PingMs() >= 0) { snprintf(ping, sizeof(ping), " - ping %d ms", p.PingMs()); break; }
-            }
-            char upd[96] = "";
-            switch (coop::update::GetState()) {
-            case coop::update::State::Available:   snprintf(upd, sizeof(upd), "   UPDATE %s available - press F4", coop::update::LatestName()); break;
-            case coop::update::State::Downloading: snprintf(upd, sizeof(upd), "   downloading %s...", coop::update::LatestName()); break;
-            case coop::update::State::Done:        snprintf(upd, sizeof(upd), "   updated to %s - restarting the game...", coop::update::LatestName()); break;
-            case coop::update::State::Failed:
-                if (std::strncmp(coop::update::LastError(), "update:", 7) == 0) snprintf(upd, sizeof(upd), "   update failed (see log)");
-                break;
-            default: break;
-            }
-            snprintf(line, sizeof(line), "CO-OP %s: %s%s%s   [Insert menu  F7 host  F8 join%s%s  F6 leave]%s", coop::version::kName, state, ping,
-                g_blockSaves.load(std::memory_order_relaxed) ? " - saving off" : "",
-                g_cfg.joinIp.empty() ? "" : " ", g_cfg.joinIp.c_str(), upd);
-            DebugDrawCommon::DrawTextPrintV(20.0f, 20.0f, 0.6f, _rgb(235, 235, 235), "%s", line);
-            if (g_flash[0] && g_clock < g_flashUntil)
-                DebugDrawCommon::DrawTextPrintV(20.0f, 40.0f, 0.6f, _rgb(255, 210, 120), "%s", g_flash);
         }
 
         // ---------------------------------------------------------------- CO-OP menu (M3.83)
@@ -2067,6 +2075,7 @@ namespace coop {
         // SetCursorPos / ClipCursor calls are held back so the cursor can move freely.
         std::atomic<bool> g_menuOpen{ false };
         int        g_menuTab = 0;                          // 0 session, 1 settings, 2 about
+        bool       g_menuJoinList = false;                 // M3.85: the session tab shows the hosting-friends list
         StringId64 g_menuHidden[2] = {};                   // game menu stacks we hid while open
         float      g_mx = 640.0f, g_my = 360.0f;           // pointer, 1280x720
         bool       g_mDown = false, g_mClick = false;
@@ -2191,6 +2200,27 @@ namespace coop {
             }
         }
 
+        // M3.85: short notices (Flash) as a toast at the top centre, fading out at the end; an
+        // update that is available is announced once this way (the status line used to say it).
+        void DrawToast()
+        {
+            static bool s_toldUpdate = false;
+            if (!s_toldUpdate && coop::update::GetState() == coop::update::State::Available) {
+                s_toldUpdate = true;
+                char m[128];
+                snprintf(m, sizeof(m), "Update %s is available - press Insert to install it", coop::update::LatestName());
+                Flash(m);
+            }
+            if (!g_flash[0] || g_clock >= g_flashUntil) return;
+            const float left = g_flashUntil - g_clock;
+            const float a = left < 0.6f ? left / 0.6f : 1.0f;              // fade over the last 0.6 s
+            const vec2 t = ui::Size(g_flash, 0.62f);
+            const float w = t.x + 48.0f, h = 34.0f, x = (1280.0f - w) * 0.5f, y = 26.0f;
+            ui::Rect(x, y, w, h, _rgba(24, 27, 32, static_cast<uint32_t>(235 * a)));
+            ui::Rect(x, y, 3.0f, h, _rgba(40, 150, 118, static_cast<uint32_t>(255 * a)));
+            ui::Text(x + 26.0f, y + (h - t.y) * 0.5f, 0.62f, _rgba(240, 242, 245, static_cast<uint32_t>(255 * a)), g_flash);
+        }
+
         const char* MenuStatusText(uint32_t& color)
         {
             if (g_searching && !net::session::IsRunning()) { color = ui::kWait; return "Looking for a hosting friend..."; }
@@ -2229,6 +2259,8 @@ namespace coop {
         {
             if (!g_menuOpen.load()) return;
             g_menuOpen.store(false);
+            g_menuJoinList = false;
+            g_browsing = false;
             for (StringId64& st : g_menuHidden) {
                 if (!st) continue;
                 DC::Call<"menu2-show-page-stack">(static_cast<uint64_t>(st), 1ull);
@@ -2241,9 +2273,67 @@ namespace coop {
             TO1_LOG("[menu] CO-OP menu closed\n");
         }
 
+        // M3.85: "Join a friend" -> the Steam friends who are hosting right now (their 'H' reached
+        // us in the last 6 s; the list asks again every 1.5 s while open), each with a Join
+        // button, then the friends in this game who are not hosting (greyed out).
+        void DrawJoinList(float x, float y, float w)
+        {
+            using namespace ui;
+            if (Button(x, y, 84.0f, 30.0f, "< Back", 0)) { g_menuJoinList = false; g_browsing = false; return; }
+            Text(x + 100.0f, y + 6.0f, 0.78f, kText, "Friends hosting");
+            if (!net::steam::Available()) {
+                Text(x, y + 56.0f, 0.62f, kSub, "Steam is not available.");
+                Text(x, y + 80.0f, 0.58f, kFaint, "For LAN play, set join_ip in tlou2-coop.ini.");
+                return;
+            }
+            static std::vector<uint64_t> s_inGame;
+            static float s_nextFriends = 0.0f;
+            if (g_clock >= s_nextFriends) { s_nextFriends = g_clock + 2.0f; s_inGame.clear(); net::steam::FriendsInThisGame(s_inGame); }
+
+            float ry = y + 48.0f;
+            const float rh = 52.0f;
+            int rows = 0;
+            for (const HostSeen& h : g_hostsSeen) {
+                if (rows >= 5) break;
+                const bool hov = Hover(x, ry, w, rh - 6.0f);
+                Rect(x, ry, w, rh - 6.0f, hov ? kBtnHi : kBtn);
+                Rect(x, ry, 3.0f, rh - 6.0f, kAccent);
+                Text(x + 18.0f, ry + 6.0f, 0.72f, kText, net::steam::FriendName(h.id));
+                Text(x + 18.0f, ry + 26.0f, 0.56f, kOk, "Hosting");
+                if (Button(x + w - 118.0f, ry + 7.0f, 106.0f, 32.0f, "Join", 1)) {
+                    const uint64_t id = h.id;
+                    g_menuPending = [id] { CloseMenu(); g_joinTarget = id; StartSession(Want::Join); };
+                }
+                ry += rh;
+                ++rows;
+            }
+            // friends in this game who are not hosting
+            for (uint64_t f : s_inGame) {
+                if (rows >= 5) break;
+                bool hosting = false;
+                for (const HostSeen& h : g_hostsSeen) if (h.id == f) hosting = true;
+                if (hosting) continue;
+                Rect(x, ry, w, rh - 6.0f, _rgba(32, 35, 41, 255));
+                Text(x + 18.0f, ry + 6.0f, 0.72f, kFaint, net::steam::FriendName(f));
+                Text(x + 18.0f, ry + 26.0f, 0.56f, kFaint, "Playing, not hosting");
+                ry += rh;
+                ++rows;
+            }
+            if (g_hostsSeen.empty()) {
+                static const char* dots[4] = { "", ".", "..", "..." };
+                char m[96];
+                snprintf(m, sizeof(m), "Looking for friends who are hosting%s", dots[static_cast<int>(g_clock * 2.0f) & 3]);
+                Text(x, ry + 6.0f, 0.62f, kSub, m);
+                Text(x, ry + 28.0f, 0.58f, kFaint, s_inGame.empty() ? "None of your Steam friends are playing TLOU2 right now."
+                                                                    : "Ask your friend to press Insert and pick Host a game.");
+            }
+        }
+
         void DrawMenuSession(float x, float y, float w)
         {
             using namespace ui;
+            if (g_menuJoinList && !net::session::IsRunning()) { DrawJoinList(x, y, w); return; }
+            g_menuJoinList = false;
             uint32_t sc = kOff;
             const char* status = MenuStatusText(sc);
             Text(x, y, 0.95f, kText, status);
@@ -2267,7 +2357,10 @@ namespace coop {
             const float bw = (w - 16.0f) * 0.5f, bh = 46.0f;
             if (!net::session::IsRunning() && !g_searching) {
                 if (Button(x, by, bw, bh, "Host a game", 1)) g_menuPending = [] { CloseMenu(); StartSession(Want::Host); };
-                if (Button(x + bw + 16.0f, by, bw, bh, "Join a friend", 0)) g_menuPending = [] { CloseMenu(); StartSession(Want::Join); };
+                if (Button(x + bw + 16.0f, by, bw, bh, "Join a friend", 0)) {
+                    if (!g_cfg.joinIp.empty()) g_menuPending = [] { CloseMenu(); StartSession(Want::Join); };   // LAN: join_ip
+                    else { g_menuJoinList = true; g_browsing = true; g_nextBrowseQuery = 0.0f; AUDIO::PLAY_SOUND(SID("sfx-change")); }
+                }
                 Text(x, by + bh + 8.0f, 0.58f, kFaint, "Your own save is never touched while you are in a friend's game.");
             }
             else {
@@ -2310,7 +2403,6 @@ namespace coop {
             static const Row rows[] = {
                 { "Friendly fire",       "Your bullets hurt your friend (the host's setting counts).", &g_cfg.friendlyFire, "friendlyfire" },
                 { "Friend's name tag",   "Show your friend's name above their character.",                     &g_cfg.nametags,     "nametags" },
-                { "Status line",         "The CO-OP line in the top-left corner.",                             &g_cfg.overlay,      "overlay" },
                 { "Share my log",        "Copy your tlou2-coop.log to your friend while connected.",           &g_cfg.shareLog,     "share_log" },
                 { "Check for updates",   "Ask GitHub for a newer build when the game starts.",                 &g_cfg.updateCheck,  "update_check" },
                 { "God mode (testing)",  "You take no damage. This session only.",                             &g_cfg.godMode,      nullptr },
@@ -2435,7 +2527,7 @@ namespace coop {
                 const bool hov = Hover(tx - 8.0f, Y + 72.0f, ts.x + 16.0f, 34.0f);
                 Text(tx, Y + 80.0f, 0.68f, i == g_menuTab ? kText : (hov ? _rgba(200, 205, 212, 255) : kSub), tabs[i]);
                 if (i == g_menuTab) Rect(tx, Y + 104.0f, ts.x, 2.0f, kAccent);
-                if (hov && g_mClick && i != g_menuTab) { g_menuTab = i; AUDIO::PLAY_SOUND(SID("sfx-change")); }
+                if (hov && g_mClick && i != g_menuTab) { g_menuTab = i; g_menuJoinList = false; g_browsing = false; AUDIO::PLAY_SOUND(SID("sfx-change")); }
                 tx += ts.x + 34.0f;
             }
             Rect(X, Y + 106.0f, W, 1.0f, kLine);
@@ -2716,6 +2808,7 @@ namespace coop {
         }
 
         DrawOverlay();
+        DrawToast();
         TickMenu(GameFocused());
     }
 
