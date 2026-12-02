@@ -2221,6 +2221,51 @@ namespace coop {
             ui::Text(x + 26.0f, y + (h - t.y) * 0.5f, 0.62f, _rgba(240, 242, 245, static_cast<uint32_t>(255 * a)), g_flash);
         }
 
+        // M3.87: every time the game starts, a small pop-up in the bottom-right corner reminds
+        // that Insert opens the co-op menu. It waits for the main menu (or a loaded game: the
+        // intro videos come first), stays 10 s, slides / fades, and goes as soon as the menu
+        // is opened.
+        void DrawStartHint()
+        {
+            static ULONGLONG s_start = 0;
+            static bool s_done = false;
+            if (s_done) return;
+            if (g_menuOpen.load()) { s_done = true; return; }
+            if (!s_start) {
+                const bool ready = MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main) || ENTITY::DOES_EXIST(SID("player"));
+                if (!ready) return;
+                s_start = GetTickCount64();
+                TO1_LOG("[menu] start hint shown (Insert opens the co-op menu)\n");
+            }
+            const float t = (GetTickCount64() - s_start) / 1000.0f;
+            constexpr float kShow = 10.0f, kFade = 0.5f;
+            if (t > kShow) { s_done = true; return; }
+            const float a = t < kFade ? t / kFade : (t > kShow - kFade ? (kShow - t) / kFade : 1.0f);
+            const float slide = (1.0f - a) * 24.0f;                   // slides in from the right
+            const auto A = [a](uint32_t c) { return (c & 0x00FFFFFFu) | (static_cast<uint32_t>(((c >> 24) & 0xFF) * a) << 24); };
+
+            const char* pre = "Press";
+            const char* key = "Insert";
+            const char* post = "to open the co-op menu";
+            const float sz = 0.62f;
+            const vec2 sp = ui::Size(pre, sz), sk = ui::Size(key, 0.58f), so = ui::Size(post, sz);
+            const float kw = sk.x + 20.0f, gap = 10.0f;
+            const float w = 22.0f + sp.x + gap + kw + gap + so.x + 22.0f, h = 46.0f;
+            const float x = 1280.0f - 24.0f - w + slide, y = 720.0f - 24.0f - h;
+            ui::Rect(x + 3.0f, y + 4.0f, w, h, A(_rgba(0, 0, 0, 90)));                 // shadow
+            ui::Rect(x, y, w, h, A(_rgba(24, 27, 32, 240)));
+            ui::Rect(x, y, 3.0f, h, A(_rgba(40, 150, 118, 255)));                       // accent edge
+            float cx = x + 22.0f;
+            const float ty = y + (h - sp.y) * 0.5f;
+            ui::Text(cx, ty, sz, A(_rgba(240, 242, 245, 255)), pre);
+            cx += sp.x + gap;
+            ui::Rect(cx, y + 10.0f, kw, h - 20.0f, A(_rgba(58, 64, 74, 255)));        // key cap
+            ui::Rect(cx, y + h - 12.0f, kw, 2.0f, A(_rgba(36, 40, 47, 255)));
+            ui::Text(cx + 10.0f, y + (h - sk.y) * 0.5f - 1.0f, 0.58f, A(_rgba(240, 242, 245, 255)), key);
+            cx += kw + gap;
+            ui::Text(cx, ty, sz, A(_rgba(196, 202, 210, 255)), post);
+        }
+
         const char* MenuStatusText(uint32_t& color)
         {
             if (g_searching && !net::session::IsRunning()) { color = ui::kWait; return "Looking for a hosting friend..."; }
@@ -2809,6 +2854,7 @@ namespace coop {
 
         DrawOverlay();
         DrawToast();
+        DrawStartHint();
         TickMenu(GameFocused());
     }
 
