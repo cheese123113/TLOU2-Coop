@@ -25,6 +25,9 @@
 #include <safetyhook.hpp>
 
 #include <Windows.h>
+#include <mmdeviceapi.h>
+#include <audiopolicy.h>
+#pragma comment(lib, "ole32.lib")
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -2077,6 +2080,57 @@ namespace coop {
         int        g_menuTab = 0;                          // 0 session, 1 settings, 2 about
         bool       g_menuJoinList = false;                 // M3.85: the session tab shows the hosting-friends list
         bool       g_menuJustOpened = false;               // M3.89: the pause note is logged once per opening
+        // M3.90: set-clock-multiplier/f is NOT per frame after all (M3.89 test: the game stayed
+        // paused after the menu closed) -- the multiplier stays until set again, so closing the
+        // menu sets it back to 1.
+        bool       g_menuPausedGame = false;
+
+        // M3.90: the clock pause leaves the sound playing (M3.89 test). While the menu has the
+        // game paused, the game's own Windows audio session is muted (ISimpleAudioVolume of this
+        // process's default session on the default output), and unmuted when it closes -- only
+        // if it was not muted already.
+        bool g_menuMutedAudio = false;
+        bool SetGameAudioMuted(bool mute)
+        {
+            const HRESULT ci = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+            bool ok = false, wasMuted = false;
+            IMMDeviceEnumerator* en = nullptr;
+            IMMDevice* dev = nullptr;
+            IAudioSessionManager* mgr = nullptr;
+            ISimpleAudioVolume* vol = nullptr;
+            if (SUCCEEDED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL, __uuidof(IMMDeviceEnumerator), reinterpret_cast<void**>(&en))) &&
+                SUCCEEDED(en->GetDefaultAudioEndpoint(eRender, eConsole, &dev)) &&
+                SUCCEEDED(dev->Activate(__uuidof(IAudioSessionManager), CLSCTX_ALL, nullptr, reinterpret_cast<void**>(&mgr))) &&
+                SUCCEEDED(mgr->GetSimpleAudioVolume(nullptr, FALSE, &vol))) {
+                BOOL m = FALSE;
+                vol->GetMute(&m);
+                wasMuted = m != FALSE;
+                if (mute && !wasMuted) { ok = SUCCEEDED(vol->SetMute(TRUE, nullptr)); g_menuMutedAudio = ok; }
+                else if (!mute && g_menuMutedAudio) { ok = SUCCEEDED(vol->SetMute(FALSE, nullptr)); g_menuMutedAudio = false; }
+            }
+            if (vol) vol->Release();
+            if (mgr) mgr->Release();
+            if (dev) dev->Release();
+            if (en) en->Release();
+            if (SUCCEEDED(ci)) CoUninitialize();
+            // Windows can remember a muted app across starts: a marker file while we hold the
+            // mute, so the next start unmutes if the game quit with the menu open (FixLeftMute)
+            const std::string marker = GameDir() + "tlou2-coop-muted.flag";
+            if (mute && ok) { std::ofstream(marker) << "the co-op menu muted the game; the next start unmutes it\n"; }
+            else if (!mute) DeleteFileA(marker.c_str());
+            TO1_LOG("[menu] game sound %s: %s\n", mute ? "muted" : "unmuted", ok ? "ok" : (mute && wasMuted ? "it was muted already" : "FAILED"));
+            return ok;
+        }
+
+        // At start: the game quit while our menu had it muted -> unmute
+        void FixLeftMute()
+        {
+            const std::string marker = GameDir() + "tlou2-coop-muted.flag";
+            if (GetFileAttributesA(marker.c_str()) == INVALID_FILE_ATTRIBUTES) return;
+            TO1_LOG("[menu] the game quit while the co-op menu had it muted -> unmuting\n");
+            g_menuMutedAudio = true;
+            SetGameAudioMuted(false);
+        }
         StringId64 g_menuShownCheck = 0;                   // M3.88: game menu stack we asked to come back ...
         float      g_menuShownCheckAt = 0.0f;              // ... and when to check it did (log; show again if not)
         StringId64 g_menuHidden[2] = {};                   // game menu stacks we hid while open
@@ -2310,6 +2364,12 @@ namespace coop {
             g_menuOpen.store(false);
             g_menuJoinList = false;
             g_browsing = false;
+            if (g_menuPausedGame) {
+                g_menuPausedGame = false;
+                DC::Call<"set-clock-multiplier/f">(1.0f);
+                TO1_LOG("[menu] game running again (clock multiplier back to 1)\n");
+                if (g_menuMutedAudio) SetGameAudioMuted(false);
+            }
             // M3.88 (the game's main menu stayed gone after ours closed): menu2-show-page-stack
             // (exe+1B3D8A0) only flags the stack to come back (stack+0x4E6 = 1), it shows a
             // frame or more later; the old code then saw it still hidden and called
@@ -2558,7 +2618,11 @@ namespace coop {
                 if (g_menuJustOpened) { s_noted = false; g_menuJustOpened = false; }
                 const bool inGame = ENTITY::DOES_EXIST(SID("player"));
                 const bool coopOn = net::session::IsRunning();
-                if (inGame && !coopOn) DC::Call<"set-clock-multiplier/f">(0.0f);
+                if (inGame && !coopOn && !g_menuPausedGame) {
+                    DC::Call<"set-clock-multiplier/f">(0.0f);
+                    g_menuPausedGame = true;
+                    SetGameAudioMuted(true);
+                }
                 if (!s_noted && inGame) {
                     TO1_LOG("[menu] %s\n", coopOn ? "in a co-op session: the game keeps running while the menu is open"
                                                   : "game paused while the menu is open");
@@ -2678,6 +2742,7 @@ namespace coop {
             net::hooks::InstallThrowHook();
             coop::audio::InstallVoxHook();
             InstallMenuHooks();
+            FixLeftMute();
             for (const char* n : { "*trap-bomb-explosion-factions*", "*trap-bomb-explosion*", "disable-trap-bomb-detonation",
                                    "enable-trap-bomb", "trap-bomb", "arrow-explosive-factions" })
                 DumpDcSymbol(n);
