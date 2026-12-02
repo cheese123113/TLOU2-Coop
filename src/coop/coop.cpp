@@ -2076,6 +2076,8 @@ namespace coop {
         std::atomic<bool> g_menuOpen{ false };
         int        g_menuTab = 0;                          // 0 session, 1 settings, 2 about
         bool       g_menuJoinList = false;                 // M3.85: the session tab shows the hosting-friends list
+        StringId64 g_menuShownCheck = 0;                   // M3.88: game menu stack we asked to come back ...
+        float      g_menuShownCheckAt = 0.0f;              // ... and when to check it did (log; show again if not)
         StringId64 g_menuHidden[2] = {};                   // game menu stacks we hid while open
         float      g_mx = 640.0f, g_my = 360.0f;           // pointer, 1280x720
         bool       g_mDown = false, g_mClick = false;
@@ -2306,11 +2308,16 @@ namespace coop {
             g_menuOpen.store(false);
             g_menuJoinList = false;
             g_browsing = false;
+            // M3.88 (the game's main menu stayed gone after ours closed): menu2-show-page-stack
+            // (exe+1B3D8A0) only flags the stack to come back (stack+0x4E6 = 1), it shows a
+            // frame or more later; the old code then saw it still hidden and called
+            // menu2-hide-page-stack(st, 0) -- which hides it again (exe+1B3C4B0 ignores its
+            // bool). Now: show only, and the log says a second later whether it is back.
             for (StringId64& st : g_menuHidden) {
                 if (!st) continue;
-                DC::Call<"menu2-show-page-stack">(static_cast<uint64_t>(st), 1ull);
-                if (!(DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(st)) & 0xFF))
-                    DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(st), 0ull);
+                DC::Call<"menu2-show-page-stack">(static_cast<uint64_t>(st));
+                g_menuShownCheck = st;
+                g_menuShownCheckAt = g_clock + 1.0f;
                 st = 0;
             }
             // give the game its cursor clip back
@@ -2512,6 +2519,22 @@ namespace coop {
 
         void TickMenu(bool focused)
         {
+            // M3.88: a second after closing, check the game menu we hid really came back
+            if (g_menuShownCheck && g_clock >= g_menuShownCheckAt && !g_menuOpen.load()) {
+                const StringId64 st = g_menuShownCheck;
+                const bool shown = (DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(st)) & 0xFF) != 0;
+                static int s_retries = 0;
+                if (shown || ++s_retries > 3) {
+                    TO1_LOG("[menu] game menu stack %016llX shown again: %s\n", static_cast<unsigned long long>(st), shown ? "yes" : "NO (gave up)");
+                    g_menuShownCheck = 0;
+                    s_retries = 0;
+                }
+                else {
+                    DC::Call<"menu2-show-page-stack">(static_cast<uint64_t>(st));
+                    g_menuShownCheckAt = g_clock + 1.0f;
+                    TO1_LOG("[menu] game menu stack %016llX still hidden -> asked again\n", static_cast<unsigned long long>(st));
+                }
+            }
             // nothing reaches the game while the menu is open (no camera, shooting, pause) --
             // also on the frame it closes, so the Esc that closes it does not pause the game
             if (g_menuOpen.load()) DC::Call<"joypad-disable-all-commands-except">(SID("debug-cheat"), 0ull, 0ull);
