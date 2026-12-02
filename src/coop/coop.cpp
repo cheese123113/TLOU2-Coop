@@ -992,6 +992,7 @@ namespace coop {
             float     lastPos[3] = {};                     // our player's position last frame
             bool      joinReload = false;                  // the forced reload is the join's, not a host restart
         } g_where;
+        float g_joinHideUntil = -1.0f;                     // M3.81: guest invisible to the AI until then (TickJoinStealth)
 
         // How long the partner may stand in the next chapter part, after walking into it before
         // the host, waiting for the host to arrive (the host's own loading screen) before it is
@@ -1110,6 +1111,8 @@ namespace coop {
                 return;
             }
             // In the host's part: once the level has settled, stand 1.2 m beside the host.
+            // M3.81: until then and for 3 s after, enemies cannot see us (time to get our bearings)
+            if (!g_where.placed) g_joinHideUntil = g_clock + 3.0f;
             if (!g_where.placed && g_clock - g_where.playerSince > 3.0f) {
                 g_where.placed = true;
                 g_where.placedNode = cur.node;
@@ -1118,6 +1121,67 @@ namespace coop {
                 TeleportPlayer(p, q);
                 TO1_LOG("[coop] placed next to the host at %.1f %.1f %.1f\n", p.x, p.y, p.z);
                 Flash("Joined - you are next to the host");
+            }
+        }
+
+        // ---------------------------------------------------------------- join grace (M3.81)
+        // Enemies spotted the player who joined at once. For a moment after joining nobody can
+        // see them: set-object-invisible-to-ai(object, on) (the call Twelve Weeks used on its
+        // puppets), re-applied twice a second while it lasts (a load replaces the object).
+        //  - GUEST: our own player, from the moment the host's part is loaded until 3 s after
+        //    we were placed next to the host.
+        //  - BOTH: every partner copy, from when it appears until it has stood within 5 m of our
+        //    player for 3 s (it may first appear at the checkpoint start, before the partner is
+        //    placed next to the host), 15 s at most.
+        void TickJoinStealth()
+        {
+            {
+                static bool s_on = false;
+                static float s_next = 0.0f;
+                const bool want = net::session::IsRunning() && !net::session::IsHost() && g_clock < g_joinHideUntil;
+                const bool have = DcManager::LookupObject(SID("player")) != 0;
+                if (want && have && (!s_on || g_clock >= s_next)) {
+                    s_next = g_clock + 0.5f;
+                    DC::Call<"set-object-invisible-to-ai">(SID("player"), 1ull);
+                    if (!s_on) TO1_LOG("[coop] joining: enemies can't see you until 3 s after you are next to the host\n");
+                    s_on = true;
+                }
+                else if (!want && s_on) {
+                    s_on = false;
+                    if (have) DC::Call<"set-object-invisible-to-ai">(SID("player"), 0ull);
+                    TO1_LOG("[coop] joining: enemies can see you now\n");
+                }
+            }
+            struct Hide { uintptr_t obj = 0; float spawnAt = 0.0f, nearSince = -1.0f, next = 0.0f; bool on = false, done = false; };
+            static Hide s_hide[kMaxNetPlayers];
+            if (!net::session::IsRunning()) return;
+            const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+            for (NetPlayer& p : NetPlayers::Remotes()) {
+                if (p.netSlot < 0 || p.netSlot >= kMaxNetPlayers) continue;
+                Hide& h = s_hide[p.netSlot];
+                const StringId64 npc = (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) ? p.npcSid : 0;
+                const uintptr_t obj = npc ? static_cast<uintptr_t>(DcManager::LookupObject(npc)) : 0;
+                if (obj != h.obj) { h = Hide{}; h.obj = obj; h.spawnAt = g_clock; }
+                if (!obj || h.done) continue;
+                const Vector3 pp = LOCATOR::GET_TRANSFORM(npc).Position;
+                const float dx = pp.x - me.x, dy = pp.y - me.y, dz = pp.z - me.z;
+                if (dx * dx + dy * dy + dz * dz < 25.0f) { if (h.nearSince < 0.0f) h.nearSince = g_clock; }
+                else h.nearSince = -1.0f;
+                const bool over = (h.nearSince >= 0.0f && g_clock - h.nearSince > 3.0f) || g_clock - h.spawnAt > 15.0f;
+                if (over) {
+                    h.done = true;
+                    if (h.on) {
+                        DC::Call<"set-object-invisible-to-ai">(npc, 0ull);
+                        TO1_LOG("[coop] slot %d's character: enemies can see it now (%.1f s after it appeared)\n", p.netSlot, g_clock - h.spawnAt);
+                    }
+                    continue;
+                }
+                if (!h.on || g_clock >= h.next) {
+                    h.next = g_clock + 0.5f;
+                    DC::Call<"set-object-invisible-to-ai">(npc, 1ull);
+                    if (!h.on) TO1_LOG("[coop] slot %d's character appeared -> enemies can't see it until it has been next to us for 3 s\n", p.netSlot);
+                    h.on = true;
+                }
             }
         }
 
@@ -2151,6 +2215,7 @@ namespace coop {
         TickWhereHost();
         TickWhereClient();
         TickGuestLife();
+        TickJoinStealth();
         TickGodMode();
         TickPendingHurts();
         TickPlacedItems();
