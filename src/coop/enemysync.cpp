@@ -503,6 +503,10 @@ namespace coop::enemies {
             float weaponNext = 0.0f;                       // next gun check (once a second)
             int   weaponUps = 0;                           // npc-weapon-up calls on this copy
             float weaponUpAt = -100.0f;
+            float hostVel[2] = {};                         // M3.96: the host enemy's velocity (x, z), smoothed
+            float prevPos[3] = {};                         // our copy's position last frame
+            bool  havePrev = false;
+            float localSpeed = 0.0f;                       // our copy's own speed (horizontal), smoothed
         };
         std::unordered_map<StringId64, Follower> g_followers;
         constexpr float kFollowerTimeout = 3.0f;           // not in the host's list for 3 s -> leave it alone
@@ -663,36 +667,91 @@ namespace coop::enemies {
         // more than kPullDistance away and NOT on our screen, it is put there (npc-teleport-to)
         // where nobody sees the jump. Past kPullAlways it goes even when on screen (a load, a
         // respawn). At most once every kPullEvery per enemy.
-        constexpr float kPullDistance = 6.0f, kPullAlways = 25.0f, kPullEvery = 3.0f;
-        void TickLocalPull(StringId64 npc, Follower& f)
+        // M3.96 (the enemies drifted apart a little): the copy keeps its own AI, but it is kept
+        // much closer to the host enemy's spot:
+        //  - the goal is where the host's enemy is NOW: its last report moved on by its velocity
+        //    for the time since (+ ~0.1 s on the way), at most 0.4 s ahead;
+        //  - while the copy walks or runs it is slid toward that goal every frame, at most 35% of
+        //    its own pace (1.6 m/s max), so it blends into its own movement -- not while it is in
+        //    a melee move (a grab must stay where it is);
+        //  - when it is more than kHiddenSnap off and neither end is on our screen it is put there
+        //    (once a second at most); past kPullAlways it goes even on screen (a load, a respawn).
+        constexpr float kNudgeFrom = 0.6f, kHiddenSnap = 3.0f, kPullAlways = 25.0f, kSnapEvery = 1.0f;
+        constexpr float kNudgeShare = 0.35f, kNudgeMax = 1.6f;
+        // drift numbers for the log, every 10 s
+        float g_driftSum = 0.0f, g_driftMax = 0.0f;
+        int   g_driftN = 0, g_nudgeFrames = 0, g_hiddenMoves = 0, g_farMoves = 0;
+        float g_nextDriftLog = 0.0f;
+
+        bool CameraSees(const float* p)
         {
-            if (g_clock - f.lastCmdAt < kPullEvery) return;
+            const uintptr_t camLoc = CAMERA::GET_CAMERA_LOCATOR();
+            if (!camLoc) return false;
+            const Vector3 cp = LOCATOR::GET_LOCATOR_POSITION(camLoc);
+            const Quaternion q = LOCATOR::GET_LOCATOR_ROTATION(camLoc);
+            const float fw[3] = { 2.0f * (q.x * q.z + q.w * q.y), 2.0f * (q.y * q.z - q.w * q.x), 1.0f - 2.0f * (q.x * q.x + q.y * q.y) };
+            const float v[3] = { p[0] - cp.x, p[1] + 1.0f - cp.y, p[2] - cp.z };
+            const float d = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+            return d < 2.0f || (d < 80.0f && (v[0] * fw[0] + v[1] * fw[1] + v[2] * fw[2]) / d > 0.45f);
+        }
+
+        void TickLocalPull(StringId64 npc, Follower& f, float dt)
+        {
+            const float fdt = dt > 0.0f ? dt : 1.0f / 60.0f;
             const Transform t = LOCATOR::GET_TRANSFORM(npc);
-            const float cur[3] = { t.Position.x, t.Position.y, t.Position.z };
-            const float err = Dist3(cur, f.targetPos);
-            if (err < kPullDistance) return;
-            bool seen = false;
-            if (err < kPullAlways) {
-                if (const uintptr_t camLoc = CAMERA::GET_CAMERA_LOCATOR()) {
-                    const Vector3 cp = LOCATOR::GET_LOCATOR_POSITION(camLoc);
-                    const Quaternion q = LOCATOR::GET_LOCATOR_ROTATION(camLoc);
-                    const float fw[3] = { 2.0f * (q.x * q.z + q.w * q.y), 2.0f * (q.y * q.z - q.w * q.x), 1.0f - 2.0f * (q.x * q.x + q.y * q.y) };
-                    // seen = either end of the jump (where it is now, where it goes) is in view
-                    for (const float* p : { cur, static_cast<const float*>(f.targetPos) }) {
-                        const float v[3] = { p[0] - cp.x, p[1] + 1.0f - cp.y, p[2] - cp.z };
-                        const float d = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
-                        if (d < 2.0f || (d < 80.0f && (v[0] * fw[0] + v[1] * fw[1] + v[2] * fw[2]) / d > 0.45f)) seen = true;
-                    }
-                }
-                if (seen) return;
+            float cur[3] = { t.Position.x, t.Position.y, t.Position.z };
+            if (!std::isfinite(cur[0]) || !std::isfinite(cur[2])) return;
+            if (f.havePrev) {
+                const float dx = cur[0] - f.prevPos[0], dz = cur[2] - f.prevPos[2];
+                const float v = std::sqrt(dx * dx + dz * dz) / fdt;
+                if (v < 20.0f) f.localSpeed = f.localSpeed * 0.8f + v * 0.2f;
             }
-            f.lastCmdAt = g_clock;
-            DC::Call<"npc-teleport-to">(npc, MEMORY::ALLOC_BOUND_FRAME(
-                Vector3{ f.targetPos[0], f.targetPos[1], f.targetPos[2] }, YawQuat(f.targetYaw)));
-            static int s_logs = 0;
-            if (++s_logs <= 30 || s_logs % 100 == 0)
-                TO1_LOG("[enemies] %016llX was %.1f m from the host's -> moved there%s (enemies=local, #%d)\n",
-                    static_cast<unsigned long long>(npc), err, err >= kPullAlways ? " (too far, even on screen)" : " off screen", s_logs);
+            memcpy(f.prevPos, cur, sizeof(cur));
+            f.havePrev = true;
+
+            const float ahead = std::clamp(g_clock - f.lastSeen + 0.1f, 0.0f, 0.4f);
+            const float goal[3] = { f.targetPos[0] + f.hostVel[0] * ahead, f.targetPos[1], f.targetPos[2] + f.hostVel[1] * ahead };
+            const float err = Dist3(cur, goal);
+            const float hx = goal[0] - cur[0], hz = goal[2] - cur[2];
+            const float errH = std::sqrt(hx * hx + hz * hz);
+            g_driftSum += err; ++g_driftN;
+            if (err > g_driftMax) g_driftMax = err;
+
+            // big gaps: put it there (off screen, or always when very far)
+            const bool tooFar = err >= kPullAlways;
+            if (tooFar || (err >= kHiddenSnap && g_clock - f.lastCmdAt >= kSnapEvery && !CameraSees(cur) && !CameraSees(goal))) {
+                f.lastCmdAt = g_clock;
+                DC::Call<"npc-teleport-to">(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ goal[0], goal[1], goal[2] }, YawQuat(f.targetYaw)));
+                f.havePrev = false;
+                if (tooFar) ++g_farMoves; else ++g_hiddenMoves;
+                static int s_logs = 0;
+                if (++s_logs <= 20 || s_logs % 100 == 0)
+                    TO1_LOG("[enemies] %016llX was %.1f m from the host's -> moved there%s (enemies=local, #%d)\n",
+                        static_cast<unsigned long long>(npc), err, tooFar ? " (too far, even on screen)" : " off screen", s_logs);
+                return;
+            }
+            // small gaps while it moves: slide it toward the goal, blended into its own pace
+            if (errH < kNudgeFrom) return;
+            const float pace = (std::max)(f.localSpeed, f.hostSpeed);
+            if (pace < 0.5f) return;
+            if (DC::Call<"character-in-melee-attack?">(npc) & 0xFF) return;
+            const float step = (std::min)(errH, (std::min)(kNudgeMax, pace * kNudgeShare) * fdt);
+            cur[0] += hx / errH * step;
+            cur[2] += hz / errH * step;
+            LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ cur[0], cur[1], cur[2] }, t.Rotation));
+            memcpy(f.prevPos, cur, sizeof(cur));                 // our own slide is not its pace
+            ++g_nudgeFrames;
+        }
+
+        void LogDrift()
+        {
+            if (g_clock < g_nextDriftLog) return;
+            g_nextDriftLog = g_clock + 10.0f;
+            if (!g_driftN) return;
+            TO1_LOG("[sync] last 10 s: enemies %.1f m from the host's on average, %.1f m at most | slid %d frames, moved off screen %d, moved far %d\n",
+                g_driftSum / g_driftN, g_driftMax, g_nudgeFrames, g_hiddenMoves, g_farMoves);
+            g_driftSum = g_driftMax = 0.0f;
+            g_driftN = g_nudgeFrames = g_hiddenMoves = g_farMoves = 0;
         }
 
         void TickFollowers(float dt)
@@ -703,7 +762,7 @@ namespace coop::enemies {
                 if (!ENTITY::DOES_EXIST(npc) || g_clock - f.lastSeen > kFollowerTimeout) { it = g_followers.erase(it); continue; }
                 if (IsDead(npc) || !f.haveTarget) { ++it; continue; }    // a corpse ragdolls on its own
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) { ++it; continue; }   // playing the partner's melee stream / posed by it
-                if (coop::LocalEnemyAi()) { TickLocalPull(npc, f); ++it; continue; }   // M3.78: own AI, only pulled
+                if (coop::LocalEnemyAi()) { TickLocalPull(npc, f, dt); ++it; continue; }   // M3.78: own AI, only pulled
 
                 // A checkpoint load (joining, the host restarting) replaces every enemy with a fresh
                 // one of the same name, often after we already took the old one over: M3.69 test,
@@ -811,6 +870,7 @@ namespace coop::enemies {
                 }
                 ++it;
             }
+            if (coop::LocalEnemyAi()) LogDrift();         // M3.96: drift numbers every 10 s
             PublishFollowerPtrs();
         }
 
@@ -1549,6 +1609,13 @@ namespace coop::enemies {
                     const float dx = s.pos[0] - f.targetPos[0], dz = s.pos[2] - f.targetPos[2];
                     const float v = std::sqrt(dx * dx + dz * dz) / age;
                     f.hostSpeed = f.hostSpeed * 0.5f + v * 0.5f;
+                    // M3.96: its velocity, to aim at where it is NOW (reports are ~0.1-0.2 s old);
+                    // a jump (respawn, teleport) is not a velocity
+                    if (v < 9.0f) {
+                        f.hostVel[0] = f.hostVel[0] * 0.5f + (dx / age) * 0.5f;
+                        f.hostVel[1] = f.hostVel[1] * 0.5f + (dz / age) * 0.5f;
+                    }
+                    else { f.hostVel[0] = f.hostVel[1] = 0.0f; }
                 }
             }
             memcpy(f.targetPos, s.pos, sizeof(f.targetPos));
