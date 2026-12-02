@@ -2076,6 +2076,7 @@ namespace coop {
         std::atomic<bool> g_menuOpen{ false };
         int        g_menuTab = 0;                          // 0 session, 1 settings, 2 about
         bool       g_menuJoinList = false;                 // M3.85: the session tab shows the hosting-friends list
+        bool       g_menuJustOpened = false;               // M3.89: the pause note is logged once per opening
         StringId64 g_menuShownCheck = 0;                   // M3.88: game menu stack we asked to come back ...
         float      g_menuShownCheckAt = 0.0f;              // ... and when to check it did (log; show again if not)
         StringId64 g_menuHidden[2] = {};                   // game menu stacks we hid while open
@@ -2280,6 +2281,7 @@ namespace coop {
         void OpenMenu()
         {
             g_menuOpen.store(true);
+            g_menuJustOpened = true;
             // a game menu on screen (main / pause menu) would react to the same clicks: hide it
             int h = 0;
             for (const MenuStack st : { MenuStack::main, MenuStack::ingame }) {
@@ -2545,6 +2547,24 @@ namespace coop {
                 else if (esc && g_menuOpen.load()) CloseMenu();
             }
             if (!g_menuOpen.load()) return;
+
+            // M3.89: in game, the game is paused while the menu is open. set-clock-multiplier/f
+            // (exe+423F00: the game clocks' time multiplier, "/f" = for this frame) with 0 every
+            // frame; when the menu closes the calls stop and the game runs on by itself (it can
+            // never stay paused). Not during a co-op session: your partner's game keeps running,
+            // and yours has to keep up with it (enemies, positions, the connection).
+            {
+                static bool s_noted = false;
+                if (g_menuJustOpened) { s_noted = false; g_menuJustOpened = false; }
+                const bool inGame = ENTITY::DOES_EXIST(SID("player"));
+                const bool coopOn = net::session::IsRunning();
+                if (inGame && !coopOn) DC::Call<"set-clock-multiplier/f">(0.0f);
+                if (!s_noted && inGame) {
+                    TO1_LOG("[menu] %s\n", coopOn ? "in a co-op session: the game keeps running while the menu is open"
+                                                  : "game paused while the menu is open");
+                    s_noted = true;
+                }
+            }
 
             // the pointer: the Windows cursor in the game window, mapped to 1280x720
             if (focused) {
