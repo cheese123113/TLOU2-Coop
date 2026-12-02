@@ -1218,19 +1218,64 @@ namespace coop {
         // than 1.5 m from our player for 1 s (or 20 s), then gets it back
         // (npc-enable-character-collider, exe+636180, vtable[0x1840]). Both games do this with
         // their copy, so neither player is blocked.
+        // M3.97 (cutscene research step 1): which cutscene is playing. The cinematic manager is
+        // the global at exe+92B7320 (getter exe+1B31910, used by cinematic-playing?): +0x98 the
+        // current cinematic's name id (cinematic-playing? looks the process up by it), +0xA8 a
+        // handle {object, process id} to its process (name id at process+0xC0). Ids go to the log
+        // raw (decoded offline with the name list), with the manager bytes around them and the
+        // cutscene's frame (cinematic-get-current-frame, no arguments).
+        void LogCutsceneInfo(const char* when)
+        {
+            const uintptr_t mgr = ReadPtr(g_base + 0x92B7320);
+            uint64_t nameId = 0, hObj = 0, procName = 0;
+            uint32_t hPid = 0;
+            uintptr_t proc = 0;
+            if (mgr) {
+                SafeRead(mgr + 0x98, &nameId, 8);
+                SafeRead(mgr + 0xA8, &hObj, 8);
+                SafeRead(mgr + 0xB0, &hPid, 4);
+                if (const uintptr_t p = PlausiblePtr(hObj) ? ReadPtr(hObj + 8) : 0) {
+                    uint32_t pid = 0;
+                    if (SafeRead(p + 0x94, &pid, 4) && pid == hPid) { proc = p; SafeRead(p + 0xC0, &procName, 8); }
+                }
+            }
+            const int64_t frame = static_cast<int64_t>(DC::Call<"cinematic-get-current-frame">());
+            TO1_LOG("[cutscene] %s: name %016llX, process %p name %016llX, frame %lld%s\n", when,
+                static_cast<unsigned long long>(nameId), reinterpret_cast<void*>(proc),
+                static_cast<unsigned long long>(procName), static_cast<long long>(frame), mgr ? "" : " (no cinematic manager)");
+            if (std::strcmp(when, "started") == 0 && mgr) {
+                for (int off = 0x80; off < 0xC0; off += 0x10) {
+                    uint64_t a = 0, b = 0;
+                    SafeRead(mgr + off, &a, 8); SafeRead(mgr + off + 8, &b, 8);
+                    TO1_LOG("[cutscene]   manager +%02X: %016llX %016llX\n", off, static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
+                }
+            }
+        }
+
         void TickCutsceneCollision()
         {
             static bool  s_playing = false;
-            static float s_next = 0.0f, s_startedAt = 0.0f;
+            static float s_next = 0.0f, s_startedAt = 0.0f, s_lastFrameLog = 0.0f;
             struct Off { uintptr_t obj = 0; StringId64 npc = 0; float since = 0.0f, apartSince = -1.0f; };
             static Off s_off[kMaxNetPlayers];
-            if (!net::session::IsRunning()) { s_playing = false; return; }
+            // M3.97 (cutscene research step 1): cutscenes are logged with their name also when
+            // playing alone; the collision part below only runs in a co-op session
+            const bool coopOn = net::session::IsRunning();
+            if (!ENTITY::DOES_EXIST(SID("player")) && !s_playing) return;
             if (g_clock >= s_next) {
                 s_next = g_clock + 0.2f;
                 const bool playing = DC::Call<"cinematic-playing?">(0ull) != 0;
                 if (playing && !s_playing) {
                     s_startedAt = g_clock;
-                    TO1_LOG("[cutscene] a cutscene started\n");
+                    LogCutsceneInfo("started");
+                }
+                else if (playing && g_clock - s_lastFrameLog >= 5.0f) {
+                    s_lastFrameLog = g_clock;
+                    LogCutsceneInfo("playing");
+                }
+                if (playing && !s_playing) s_lastFrameLog = g_clock;
+                if (!playing && s_playing && !coopOn) {
+                    TO1_LOG("[cutscene] the cutscene ended (%.1f s)\n", g_clock - s_startedAt);
                 }
                 else if (!playing && s_playing) {
                     TO1_LOG("[cutscene] the cutscene ended (%.1f s) -> no collision with the partner's character until you are apart\n", g_clock - s_startedAt);
