@@ -2178,6 +2178,51 @@ namespace coop {
             if (g_menuOpen.load(std::memory_order_relaxed)) return TRUE;
             return g_hkClipCursor.call<BOOL>(r);
         }
+        // M3.93: while the menu is open the game must not get the mouse (its pause menu is open
+        // under ours and would take the clicks). Its window gets no mouse / raw-input messages
+        // (window subclass), and its GetCursorPos sees the cursor parked in the window's top-
+        // right corner. The menu itself reads the real cursor through the hook's trampoline.
+        SafetyHookInline g_hkGetCursorPos;
+        HWND    g_menuWnd = nullptr;
+        WNDPROC g_menuOrigWndProc = nullptr;
+        bool    g_menuWndUnicode = true;
+        BOOL WINAPI hk_GetCursorPos(LPPOINT p)
+        {
+            const BOOL r = g_hkGetCursorPos.call<BOOL>(p);
+            if (r && p && g_menuOpen.load(std::memory_order_relaxed) && g_menuWnd) {
+                RECT rc{};
+                if (GetClientRect(g_menuWnd, &rc)) {
+                    POINT c{ rc.right - 2, 2 };
+                    ClientToScreen(g_menuWnd, &c);
+                    *p = c;
+                }
+            }
+            return r;
+        }
+        BOOL RealCursorPos(POINT* p) { return g_hkGetCursorPos ? g_hkGetCursorPos.call<BOOL>(p) : GetCursorPos(p); }
+        LRESULT CALLBACK MenuWndProc(HWND h, UINT m, WPARAM w, LPARAM l)
+        {
+            if (g_menuOpen.load(std::memory_order_relaxed)) {
+                if (m >= WM_MOUSEFIRST && m <= WM_MOUSELAST) return 0;
+                if (m == WM_INPUT) return g_menuWndUnicode ? DefWindowProcW(h, m, w, l) : DefWindowProcA(h, m, w, l);
+            }
+            return g_menuWndUnicode ? CallWindowProcW(g_menuOrigWndProc, h, m, w, l) : CallWindowProcA(g_menuOrigWndProc, h, m, w, l);
+        }
+        void SubclassGameWindow(HWND w)
+        {
+            if (!w || w == g_menuWnd) return;
+            if (g_menuWnd && g_menuOrigWndProc) {                // a new window (rare): undo the old one
+                if (g_menuWndUnicode) SetWindowLongPtrW(g_menuWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_menuOrigWndProc));
+                else SetWindowLongPtrA(g_menuWnd, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(g_menuOrigWndProc));
+            }
+            g_menuWndUnicode = IsWindowUnicode(w) != FALSE;
+            const LONG_PTR prev = g_menuWndUnicode ? SetWindowLongPtrW(w, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(MenuWndProc))
+                                                   : SetWindowLongPtrA(w, GWLP_WNDPROC, reinterpret_cast<LONG_PTR>(MenuWndProc));
+            g_menuOrigWndProc = reinterpret_cast<WNDPROC>(prev);
+            g_menuWnd = prev ? w : nullptr;
+            TO1_LOG("[menu] game window input filter: %s\n", prev ? "on" : "FAILED");
+        }
+
         void InstallMenuHooks()
         {
             HMODULE u = GetModuleHandleA("user32.dll");
@@ -2187,6 +2232,9 @@ namespace coop {
             if (FARPROC f = GetProcAddress(u, "ClipCursor"))
                 g_hkClipCursor = safetyhook::create_inline(reinterpret_cast<void*>(f), reinterpret_cast<void*>(hk_ClipCursor));
             TO1_LOG("[menu] cursor hooks: SetCursorPos %s, ClipCursor %s\n", g_hkSetCursorPos ? "ok" : "FAILED", g_hkClipCursor ? "ok" : "FAILED");
+            if (FARPROC f = GetProcAddress(u, "GetCursorPos"))
+                g_hkGetCursorPos = safetyhook::create_inline(reinterpret_cast<void*>(f), reinterpret_cast<void*>(hk_GetCursorPos));
+            TO1_LOG("[menu] GetCursorPos hook: %s\n", g_hkGetCursorPos ? "ok" : "FAILED");
             g_hkCmdActive = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x158F370), reinterpret_cast<void*>(hk_CmdActive));
             TO1_LOG("[menu] pause hook (command check exe+158F370): %s\n", g_hkCmdActive ? "ok" : "FAILED");
         }
@@ -2360,11 +2408,14 @@ namespace coop {
 
         void OpenMenu()
         {
+            SubclassGameWindow(GetForegroundWindow());     // M3.93: the game gets no mouse while open
             g_menuOpen.store(true);
             g_menuJustOpened = true;
             // a game menu on screen (main / pause menu) would react to the same clicks: hide it
             int h = 0;
-            for (const MenuStack st : { MenuStack::main, MenuStack::ingame }) {
+            // M3.93: only the main menu; in game the "ingame" stack is the pause menu, and hiding
+            // it ends the pause (it stays open under ours, without mouse input)
+            for (const MenuStack st : { MenuStack::main }) {
                 const uint64_t shown = DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(st));
                 if ((shown & 0xFF) && MENU2::GET_TOP_PAGE_IN_STACK(st)) {
                     DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(st), 1ull);
@@ -2650,12 +2701,8 @@ namespace coop {
                         }
                         break;
                     }
-                    // its pause menu opens a moment after the press: keep it hidden under ours
-                    if (g_menuOpen.load() && (DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(MenuStack::ingame)) & 0xFF)) {
-                        DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(MenuStack::ingame), 1ull);
-                        if (!g_menuPauseHid) TO1_LOG("[menu] the game's pause menu hidden under ours\n");
-                        g_menuPauseHid = true;
-                    }
+                    // M3.93: its pause menu stays (hiding it un-paused the game, M3.92 log); our
+                    // menu covers it and the game gets no mouse input meanwhile (MenuWndProc)
                     break;
                 case MenuPause::Resuming: {
                     // its pause menu was asked to come back; press "pause" again to resume
@@ -2709,7 +2756,7 @@ namespace coop {
             if (focused) {
                 if (HWND wnd = GetForegroundWindow()) {
                     POINT p{}; RECT rc{};
-                    GetCursorPos(&p); ScreenToClient(wnd, &p); GetClientRect(wnd, &rc);
+                    RealCursorPos(&p); ScreenToClient(wnd, &p); GetClientRect(wnd, &rc);
                     if (rc.right > 0 && rc.bottom > 0) {
                         g_mx = std::clamp(p.x * 1280.0f / rc.right, 0.0f, 1279.0f);
                         g_my = std::clamp(p.y * 720.0f / rc.bottom, 0.0f, 719.0f);
@@ -2723,7 +2770,7 @@ namespace coop {
 
             using namespace ui;
             const float W = 620.0f, H = 500.0f, X = (1280.0f - W) * 0.5f, Y = (720.0f - H) * 0.5f;
-            Rect(0.0f, 0.0f, 1280.0f, 720.0f, kDim);
+            Rect(0.0f, 0.0f, 1280.0f, 720.0f, TIME::IS_GAME_PAUSED() ? _rgba(0, 0, 0, 225) : kDim);   // M3.93: darker over the game's pause menu
             Rect(X + 4.0f, Y + 6.0f, W, H, _rgba(0, 0, 0, 90));          // soft shadow
             Rect(X, Y, W, H, kPanel);
             Rect(X, Y, W, 64.0f, kHeader);
