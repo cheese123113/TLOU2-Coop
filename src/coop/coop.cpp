@@ -1159,12 +1159,13 @@ namespace coop {
                 if (want && have && (!s_on || g_clock >= s_next)) {
                     s_next = g_clock + 0.5f;
                     DC::Call<"set-object-invisible-to-ai">(SID("player"), 1ull);
+                    DC::Call<"set-unsmellable-to-npcs">(SID("player"), 1ull);   // M3.94: dogs track by smell
                     if (!s_on) TO1_LOG("[coop] joining: enemies can't see you until 3 s after you are next to the host\n");
                     s_on = true;
                 }
                 else if (!want && s_on) {
                     s_on = false;
-                    if (have) DC::Call<"set-object-invisible-to-ai">(SID("player"), 0ull);
+                    if (have) { DC::Call<"set-object-invisible-to-ai">(SID("player"), 0ull); DC::Call<"set-unsmellable-to-npcs">(SID("player"), 0ull); }
                     TO1_LOG("[coop] joining: enemies can see you now\n");
                 }
             }
@@ -1183,11 +1184,14 @@ namespace coop {
                 const float dx = pp.x - me.x, dy = pp.y - me.y, dz = pp.z - me.z;
                 if (dx * dx + dy * dy + dz * dz < 25.0f) { if (h.nearSince < 0.0f) h.nearSince = g_clock; }
                 else h.nearSince = -1.0f;
-                const bool over = (h.nearSince >= 0.0f && g_clock - h.nearSince > 3.0f) || g_clock - h.spawnAt > 15.0f;
+                // M3.94: and at least 8 s after it appeared -- after a checkpoint load both players start
+                // on the same spot, so "next to us" began while the partner was still loading
+                const bool over = (h.nearSince >= 0.0f && g_clock - h.nearSince > 3.0f && g_clock - h.spawnAt > 8.0f) || g_clock - h.spawnAt > 15.0f;
                 if (over) {
                     h.done = true;
                     if (h.on) {
                         DC::Call<"set-object-invisible-to-ai">(npc, 0ull);
+                        DC::Call<"set-unsmellable-to-npcs">(npc, 0ull);
                         TO1_LOG("[coop] slot %d's character: enemies can see it now (%.1f s after it appeared)\n", p.netSlot, g_clock - h.spawnAt);
                     }
                     continue;
@@ -1195,6 +1199,7 @@ namespace coop {
                 if (!h.on || g_clock >= h.next) {
                     h.next = g_clock + 0.5f;
                     DC::Call<"set-object-invisible-to-ai">(npc, 1ull);
+                    DC::Call<"set-unsmellable-to-npcs">(npc, 1ull);
                     if (!h.on) TO1_LOG("[coop] slot %d's character appeared -> enemies can't see it until it has been next to us for 3 s\n", p.netSlot);
                     h.on = true;
                 }
