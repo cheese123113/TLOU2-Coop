@@ -2089,10 +2089,18 @@ namespace coop {
         // more, which resumes.
         constexpr uint64_t kCmdPause = 0x49C3DAA7C502684Dull;    // "pause"
         SafetyHookInline   g_hkCmdActive;
-        std::atomic<int>   g_injectPause{ 0 };                   // frames left that "pause" reads as pressed
+        std::atomic<int>   g_injectPause{ 0 };                   // frames left that "pause" reads as pressed (resume)
+        // M3.92 (M3.91 test: paused, then unpaused itself a moment later): two frames of
+        // "pressed" when opening -- the first opened the pause menu, the second reached that
+        // pause menu and closed it again. Opening now uses ONE press: the first check of "pause"
+        // takes it.
+        std::atomic<bool>  g_injectPauseOnce{ false };
         bool __fastcall hk_CmdActive(uintptr_t input, uint64_t cmd, char a3, int a4)
         {
-            if (cmd == kCmdPause && g_injectPause.load(std::memory_order_relaxed) > 0) return true;
+            if (cmd == kCmdPause) {
+                if (g_injectPauseOnce.exchange(false, std::memory_order_relaxed)) return true;
+                if (g_injectPause.load(std::memory_order_relaxed) > 0) return true;
+            }
             return g_hkCmdActive.fastcall<bool>(input, cmd, a3, a4);
         }
         enum class MenuPause { None, Requesting, Paused, Resuming };
@@ -2631,6 +2639,17 @@ namespace coop {
                     else if (ms > 1500) { g_menuPause = MenuPause::None; TO1_LOG("[menu] the game did not pause (pause press not taken)\n"); }
                     break;
                 case MenuPause::Paused:
+                    // the game unpaused while our menu is still open: pause it once more
+                    if (g_menuOpen.load() && !paused) {
+                        static int s_repauses = 0;
+                        if (++s_repauses <= 3) {
+                            TO1_LOG("[menu] the game unpaused while the menu is open -> pausing again (#%d)\n", s_repauses);
+                            g_menuPause = MenuPause::Requesting;
+                            g_menuPauseAt = GetTickCount64();
+                            g_injectPauseOnce.store(true);
+                        }
+                        break;
+                    }
                     // its pause menu opens a moment after the press: keep it hidden under ours
                     if (g_menuOpen.load() && (DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(MenuStack::ingame)) & 0xFF)) {
                         DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(MenuStack::ingame), 1ull);
@@ -2662,7 +2681,8 @@ namespace coop {
             }
             // nothing reaches the game while the menu is open (no camera, shooting, pause) --
             // also on the frame it closes, so the Esc that closes it does not pause the game
-            if (g_menuOpen.load() && g_injectPause.load() == 0) DC::Call<"joypad-disable-all-commands-except">(SID("debug-cheat"), 0ull, 0ull);
+            if (g_menuOpen.load() && g_injectPause.load() == 0 && !g_injectPauseOnce.load())
+                DC::Call<"joypad-disable-all-commands-except">(SID("debug-cheat"), 0ull, 0ull);
             if (focused) {
                 const bool ins = Pressed(VK_INSERT);
                 const bool esc = Pressed(VK_ESCAPE);
@@ -2680,7 +2700,7 @@ namespace coop {
                 if (inGame && !coopOn && !TIME::IS_GAME_PAUSED() && g_menuPause == MenuPause::None) {
                     g_menuPause = MenuPause::Requesting;
                     g_menuPauseAt = GetTickCount64();
-                    g_injectPause.store(2);
+                    g_injectPauseOnce.store(true);
                 }
                 else if (inGame && coopOn) TO1_LOG("[menu] in a co-op session: the game keeps running while the menu is open\n");
             }
