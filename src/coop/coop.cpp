@@ -56,7 +56,7 @@ namespace coop {
             bool godMode = false;               // test only: godmode=1, the local player takes no damage (F3 toggles)
             bool updateCheck = true;            // update_check=0: never ask GitHub for a newer build
             bool shareLog = true;               // share_log=0: do not stream our log to the partner
-            bool localEnemyAi = false;          // M3.78: enemies=local, the joined player's enemies keep their own AI
+            bool localEnemyAi = true;           // M3.80 default (M3.78: option): enemies=local, the joined player's enemies keep their own AI
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
@@ -97,7 +97,7 @@ namespace coop {
                  "; friendlyfire = 1 lets your shots hurt your partner (the host's setting counts for both)\n"
                  "; update_check = 1 checks GitHub for a newer build at startup (F4 installs it; 0 = never check)\n"
                  "; share_log = 1 sends your tlou2-coop.log to your partner while connected (0 = never)\n"
-                 "; enemies = how enemies act for the player who joins. host = they copy the host's enemies exactly (same spots on both screens). local = they run their own AI, so they move, aim and hold guns like single player, but can stand a few metres apart on the two screens (deaths and health still shared)\n"
+                 "; enemies = how enemies act for the player who joins. local (recommended) = they run their own AI: they move, aim and hold guns like single player; deaths and health are shared, but they can stand a few metres apart on the two screens. host = UNFINISHED, not recommended: they copy the host's enemies exactly, but jitter, aim at the wrong spot and hold no guns\n"
                  "name=Player\n"
                  "look=auto\n"
                  "join_ip=\n"
@@ -107,7 +107,7 @@ namespace coop {
                  "friendlyfire=0\n"
                  "update_check=1\n"
                  "share_log=1\n"
-                 "enemies=host\n";
+                 "enemies=local\n";
         }
 
         void LoadConfig()
@@ -136,7 +136,7 @@ namespace coop {
                 else if (key == "godmode")                g_cfg.godMode = (val == "1");
                 else if (key == "update_check")           g_cfg.updateCheck = (val != "0");
                 else if (key == "share_log")              g_cfg.shareLog = (val != "0");
-                else if (key == "enemies")                g_cfg.localEnemyAi = (val == "local");
+                else if (key == "enemies")                g_cfg.localEnemyAi = (val != "host");   // M3.80: anything but host = local
                 else if (key == "boot_task") {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
@@ -155,7 +155,7 @@ namespace coop {
             }
             TO1_LOG("[coop] config: name=\"%s\" look=\"%s\" join_ip=%s spawners=%zu overlay=%d enemies=%s\n",
                 g_cfg.name.c_str(), g_cfg.look.c_str(), g_cfg.joinIp.c_str(), g_cfg.spawners.size(), g_cfg.overlay ? 1 : 0,
-                g_cfg.localEnemyAi ? "local (own AI when joined)" : "host (copy the host's enemies)");
+                g_cfg.localEnemyAi ? "local (own AI when joined)" : "host (copy the host's enemies -- unfinished)");
         }
 
         // ---------------------------------------------------------------- safe memory reads
