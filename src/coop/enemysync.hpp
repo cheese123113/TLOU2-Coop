@@ -18,6 +18,7 @@ namespace coop::enemies {
     void SendAliveSnapshot();                              // host: every enemy alive here -> partners
     void NoteShot(uint32_t shooterId);                     // host, from the shot hook (any thread): an enemy fired
     void OnEnemyFire(uint8_t senderSlot, const uint8_t* data, uint8_t size);   // partner: copy fires
+    void OnAlert(uint8_t senderSlot, const uint8_t* data, uint8_t size);       // M3.95: shared alerts
 
     // Partner hit reactions: a partner's gunshot / arrow arrived (its replay already makes the
     // enemy react); any other partner hit is replayed with a (gunshot-style) hit reaction.

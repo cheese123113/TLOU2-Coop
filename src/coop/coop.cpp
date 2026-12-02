@@ -1169,7 +1169,7 @@ namespace coop {
                     TO1_LOG("[coop] joining: enemies can see you now\n");
                 }
             }
-            struct Hide { uintptr_t obj = 0; float spawnAt = 0.0f, nearSince = -1.0f, next = 0.0f; bool on = false, done = false; };
+            struct Hide { StringId64 key = 0; float spawnAt = 0.0f, nearSince = -1.0f, next = 0.0f; bool on = false, done = false; };
             static Hide s_hide[kMaxNetPlayers];
             if (!net::session::IsRunning()) return;
             const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
@@ -1178,7 +1178,10 @@ namespace coop {
                 Hide& h = s_hide[p.netSlot];
                 const StringId64 npc = (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) ? p.npcSid : 0;
                 const uintptr_t obj = npc ? static_cast<uintptr_t>(DcManager::LookupObject(npc)) : 0;
-                if (obj != h.obj) { h = Hide{}; h.obj = obj; h.spawnAt = g_clock; }
+                // M3.95: keyed on the copy itself, not its game object: the lookup flicks between
+                // objects for the same copy, and each flick restarted the hiding (20+ times a second)
+                const StringId64 key = obj ? npc : 0;
+                if (key != h.key) { h = Hide{}; h.key = key; h.spawnAt = g_clock; }
                 if (!obj || h.done) continue;
                 const Vector3 pp = LOCATOR::GET_TRANSFORM(npc).Position;
                 const float dx = pp.x - me.x, dy = pp.y - me.y, dz = pp.z - me.z;

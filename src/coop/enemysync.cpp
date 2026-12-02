@@ -976,6 +976,86 @@ namespace coop::enemies {
         DC::Call<"npc-fire-weapon">(npc);                  // visual: its bullets do no damage here
     }
 
+    // ---------------------------------------------------------------------- shared alerts (M3.95)
+    // With enemies=local each game's enemies notice players on their own, so an enemy could be
+    // fighting the joined player on the host's screen while the same enemy on the joined player's
+    // screen had not noticed him (M3.94 test). Both games now tell each other which enemies are
+    // in combat with which player (npc-in-combat? exe+63DFE0, npc-get-target-entity-object
+    // exe+63BBB0 = the target's name), with the enemy's awareness of that player there
+    // (npc-get-awareness exe+638FF0). The other game makes its copy of the enemy aware of the
+    // same player (npc-make-aware-of exe+641130 with that awareness value), unless it already is.
+    namespace {
+        struct AlertSent { uint8_t who = 0xFF; int32_t aw = 0; float at = -100.0f; };
+        std::unordered_map<StringId64, AlertSent> g_alertSent;
+        std::unordered_map<StringId64, float> g_alertApplied;
+        float g_nextAlertScan = 0.0f;
+
+        bool AlertsOn()
+        {
+            if (!net::session::IsRunning() || !net::session::IsConnected()) return false;
+            return net::session::IsHost() || coop::LocalEnemyAi();   // the host's enemies always run their own AI
+        }
+
+        void TickAlerts()
+        {
+            if (!AlertsOn() || g_clock < g_nextAlertScan) return;
+            g_nextAlertScan = g_clock + 0.25f;
+            StringId64 mate = 0;
+            for (NetPlayer& p : NetPlayers::Remotes()) if (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) { mate = p.npcSid; break; }
+            if (!mate) return;
+            static int s_rawLogs = 0;
+            for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
+                if (!(DC::Call<"npc-in-combat?">(npc) & 0xFF)) continue;
+                const uint64_t tgt = DC::Call<"npc-get-target-entity-object">(npc);
+                if (s_rawLogs < 6) {
+                    ++s_rawLogs;
+                    TO1_LOG("[alert] %016llX in combat, target %016llX (player %016llX, partner's copy %016llX)\n",
+                        static_cast<unsigned long long>(npc), static_cast<unsigned long long>(tgt),
+                        static_cast<unsigned long long>(SID("player")), static_cast<unsigned long long>(mate));
+                }
+                uint8_t who;
+                StringId64 whoSid;
+                if (tgt == SID("player")) { who = 0; whoSid = SID("player"); }
+                else if (tgt == mate)     { who = 1; whoSid = mate; }
+                else continue;                                     // a buddy, another NPC
+                const int32_t aw = static_cast<int32_t>(DC::Call<"npc-get-awareness">(npc, whoSid));
+                AlertSent& s = g_alertSent[npc];
+                if (s.who == who && s.aw == aw && g_clock - s.at < 2.5f) continue;
+                s.who = who; s.aw = aw; s.at = g_clock;
+                CoopAlertEvent e{ npc, who, aw };
+                net::session::SendEvent(NEVT_COOP_ALERT, e);
+            }
+        }
+    }
+
+    void OnAlert(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        if (size < sizeof(CoopAlertEvent) || !AlertsOn()) return;
+        CoopAlertEvent e;
+        memcpy(&e, data, sizeof(e));
+        const StringId64 npc = static_cast<StringId64>(e.npc);
+        if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) return;
+        // who: 0 = the sender's player (its copy here), 1 = us
+        StringId64 target = 0;
+        if (e.who == 1) target = SID("player");
+        else for (NetPlayer& p : NetPlayers::Remotes())
+            if (p.netSlot == senderSlot && p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) target = p.npcSid;
+        if (!target) return;
+        float& last = g_alertApplied[npc];
+        if (g_clock - last < 1.0f && last > 0.0f) return;
+        const bool fighting = (DC::Call<"npc-in-combat?">(npc) & 0xFF) != 0;
+        const bool aware = (DC::Call<"npc-is-aware-of?">(npc, target) & 0xFF) != 0;
+        if (fighting && aware) return;
+        last = g_clock;
+        DC::Call<"npc-make-aware-of">(npc, target, static_cast<uint64_t>(static_cast<uint32_t>(e.awareness)), 0ull);
+        static int s_logs = 0;
+        if (++s_logs <= 40 || s_logs % 100 == 0)
+            TO1_LOG("[alert] %016llX fights %s in the partner's game -> made aware of %s here (awareness %d; was %s, %s, #%d)\n",
+                static_cast<unsigned long long>(npc), e.who == 1 ? "us" : "them", e.who == 1 ? "us" : "their copy",
+                e.awareness, fighting ? "fighting" : "not fighting", aware ? "aware" : "unaware", s_logs);
+    }
+
     bool IsFollowerPtr(uintptr_t npc)
     {
         if (!npc) return false;
@@ -1415,6 +1495,8 @@ namespace coop::enemies {
         g_followers.clear();
         for (auto& p : g_followerPtrs) p.store(0, std::memory_order_relaxed);
         g_alive = AliveSnap{};
+        g_alertSent.clear();
+        g_alertApplied.clear();
         g_spawnTries.clear();
         g_nextReconcile = 0.0f;
     }
@@ -1431,6 +1513,7 @@ namespace coop::enemies {
         TickRxCombat();
         TickDamage(dt);
         TickRxEnemyAnim();
+        TickAlerts();           // M3.95: shared alerts
         if (net::session::IsHost()) {
             TickHostPositions(dt);
             static float s_nextIds = 0.0f;
