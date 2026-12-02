@@ -191,7 +191,11 @@ namespace {
 			vec2 charSize{};
 			char text_[4096]{};
 			const char* next_special = strpbrk(text, "<\n");  // Find next '<' or '\n'
+			// M3.86: a '<' that is not one of the tags above is plain text. It used to give a
+			// zero-length segment here and this loop never advanced ("< Back" froze the game).
+			if (next_special == text) next_special = strpbrk(text + 1, "<\n");
 			size_t text_len = next_special ? (next_special - text) : strlen(text);
+			if (text_len >= sizeof(text_) - 1) text_len = sizeof(text_) - 1;
 			strncpy(text_, text, text_len);
 			text_[text_len] = '\0';  // Ensure null termination
 			Text_GetTextWidthHeight(&charSize, 0x80000000, text_, currentScaleX, currentScaleY);
@@ -310,7 +314,9 @@ vec2 DebugDrawCommon::GetTextWidthHeightWithTags(const char* text, float fontSiz
 
 		char segment[4096]{};
 		const char* next_special = strpbrk(text, "<\n");
+		if (next_special == text) next_special = strpbrk(text + 1, "<\n");   // M3.86: a lone '<' is text (was an endless loop)
 		size_t len = next_special ? (next_special - text) : strlen(text);
+		if (len >= sizeof(segment) - 1) len = sizeof(segment) - 1;
 		strncpy(segment, text, len);
 		segment[len] = '\0';
 

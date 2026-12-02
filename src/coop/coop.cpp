@@ -2279,7 +2279,7 @@ namespace coop {
         void DrawJoinList(float x, float y, float w)
         {
             using namespace ui;
-            if (Button(x, y, 84.0f, 30.0f, "< Back", 0)) { g_menuJoinList = false; g_browsing = false; return; }
+            if (Button(x, y, 84.0f, 30.0f, "Back", 0)) { g_menuJoinList = false; g_browsing = false; return; }
             Text(x + 100.0f, y + 6.0f, 0.78f, kText, "Friends hosting");
             if (!net::steam::Available()) {
                 Text(x, y + 56.0f, 0.62f, kSub, "Steam is not available.");
