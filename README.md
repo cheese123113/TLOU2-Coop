@@ -57,18 +57,45 @@ spawner=        ; optional: NPC spawner names to borrow for the partner characte
 overlay=1       ; status line in the top-left corner
 nametags=1      ; your partner's name above their character
 friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts for both)
+update_check=1  ; check GitHub for a newer build at startup (F4 installs it); 0 = never check
+share_log=1     ; send your tlou2-coop.log to your partner while connected; 0 = never
+enemies=local   ; how enemies act for the player who joins (see below); host = unfinished
 ```
+
+**`enemies`** only matters for the player who joins. The host's own enemies always run normally.
+
+- `local` (default, recommended): the enemies on your screen run their own AI. They move, take
+  cover, aim, hold their guns and shoot like in single player. Deaths and health are shared: an
+  enemy killed on either screen dies on both. The catch is that the two screens don't match
+  exactly, so an enemy can stand a few metres from where it is on your partner's screen. An
+  enemy that drifts more than 6 m away is moved back to the host's spot while it is off your
+  screen.
+- `host` (**unfinished, not recommended**): the enemies on your screen copy the host's enemies,
+  so they stand in the same spots on both screens. They jitter, aim at the wrong place, hold no
+  guns, and hits from the host's game can stunlock you.
+
+A missing `enemies` line counts as `local`.
 
 ## What works
 
 - **See each other:** your partner is a character in your world that copies their movement,
   animation, held weapon and gunshots (muzzle flash, sound, arrows), with a name tag. This
   includes Seattle's open-world area.
-- **Shared enemies:** the host's game runs the enemies. On the joined player's screen the same
-  enemies follow the host's, walking, running, turning and firing with their own animations.
-  Enemies see and attack both players. Damage and kills from either player apply to both.
+- **Shared enemies:** both players fight the same enemies. Damage and kills from either player
+  apply to both. By default each game runs the enemies' AI itself (`enemies=local`, see above).
+  The other mode, where the joined player's enemies copy the host's, is still there but unfinished.
   An enemy your partner hits with melee plays the same reaction on your screen: its animation
   is copied from your partner's game for 2 seconds after each hit, whatever the weapon or move.
+- **Finishers and grabs:** stealth kills, executions and finishers play on both screens. The enemy
+  is placed next to the attacking player's character on the other screen, so the two halves of
+  the animation line up. When an enemy grabs or chokes a player, the other player sees that enemy
+  holding the grabbed player's character (since M3.79, untested).
+- **Checkpoint restarts:** when the host restarts the encounter or reloads a checkpoint, the
+  joined player's game does the same. Joining always reloads the host's checkpoint, so both
+  worlds start from the same point.
+- **Dogs:** enemy dogs and their handlers work on both screens, with no leash left hanging between them.
+- **Music:** the joined player's game plays the host's music track, for example the combat music
+  when a fight starts (testing).
 - **Doors and pickups:** a door one player opens opens for both. An item one player picks up
   disappears for the other. If the host dies or reloads, items picked up since the checkpoint
   come back for both.
@@ -87,7 +114,11 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 ## Known issues
 
 - Both players can grab the same item if they take it at the same moment.
-- Enemy melee, grabs, flinches and infected/dog special moves are not copied yet.
+- With `enemies=local`, alerts aren't shared yet: if enemies spot your partner, the enemies on
+  your screen only come after you once they notice you themselves. Each player only takes hits
+  from the enemies on their own screen.
+- Enemy voice lines (callouts, barks) are not copied to the other screen.
+- Infected and dog special moves are not copied yet.
 - Thrown items (bottles, bricks, molotovs, bombs) are shown since M3.40 (untested). A partner's
   molotov or bomb can hurt you even with friendly fire off.
 - Turning friendly fire off (the default) only stops bullets. Your arrows, explosions and melee
@@ -101,9 +132,9 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 | Milestone | What | State |
 |---|---|---|
 | M1 | See each other: same chapter, partner character with movement, animation, weapon, name tag | done |
-| M2 | Shared combat: host-run enemies, shared damage and kills, enemy animations and gunfire, death / reload sync, difficulty sync | done (testing) |
+| M2 | Shared combat: shared enemies (own AI per game, or copied from the host), shared damage and kills, finishers and grabs, death / reload / restart sync, difficulty sync | done (testing) |
 | M3 | Shared progress: doors, pickups, chapter changes, cutscenes and story moments | in progress |
-| M4 | Polish: downed / revive, in-game join menu, thrown items, enemy grabs, infected / dog specials, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
+| M4 | Polish: downed / revive, in-game join menu, thrown items, shared enemy alerts and voice lines, infected / dog specials, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
 | M5 | **No Return** co-op: play roguelike runs together (same encounters, shared waves, run rewards) | planned |
 | Maybe | Theater versus mode: the Abby vs Ellie fight played by the two players against each other (host as Abby, partner as Ellie, the AI Ellie removed, player-vs-player damage on) | idea |
 
