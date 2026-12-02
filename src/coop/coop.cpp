@@ -61,6 +61,7 @@ namespace coop {
             bool updateCheck = true;            // update_check=0: never ask GitHub for a newer build
             bool shareLog = true;               // share_log=0: do not stream our log to the partner
             bool localEnemyAi = true;           // M3.80 default (M3.78: option): enemies=local, the joined player's enemies keep their own AI
+            bool cutscenePull = true;           // M3.99 cutscene_pull=0: a cutscene the friend starts does not move us there
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
@@ -102,6 +103,7 @@ namespace coop {
                  "; update_check = 1 checks GitHub for a newer build at startup (F4 installs it; 0 = never check)\n"
                  "; share_log = 1 sends your tlou2-coop.log to your partner while connected (0 = never)\n"
                  "; enemies = how enemies act for the player who joins. local (recommended) = they run their own AI: they move, aim and hold guns like single player; deaths and health are shared, but they can stand a few metres apart on the two screens. host = UNFINISHED, not recommended: they copy the host's enemies exactly, but jitter, aim at the wrong spot and hold no guns\n"
+                 "; cutscene_pull = 1 moves you to where your friend started a cutscene, so it plays for you too (0 = never)\n"
                  "name=Player\n"
                  "look=auto\n"
                  "join_ip=\n"
@@ -111,7 +113,8 @@ namespace coop {
                  "friendlyfire=0\n"
                  "update_check=1\n"
                  "share_log=1\n"
-                 "enemies=local\n";
+                 "enemies=local\n"
+                 "cutscene_pull=1\n";
         }
 
         void LoadConfig()
@@ -141,6 +144,7 @@ namespace coop {
                 else if (key == "update_check")           g_cfg.updateCheck = (val != "0");
                 else if (key == "share_log")              g_cfg.shareLog = (val != "0");
                 else if (key == "enemies")                g_cfg.localEnemyAi = (val != "host");   // M3.80: anything but host = local
+                else if (key == "cutscene_pull")          g_cfg.cutscenePull = (val != "0");
                 else if (key == "boot_task") {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
@@ -1227,7 +1231,7 @@ namespace coop {
         // M3.98 (from the M3.97 log, Nora confrontation): manager +0x98 stayed 0 -- the name is
         // the cutscene PROCESS's name id (+0xC0), e.g. cin-nor-nora-confrontation-1. The frame
         // is a float (cinematic frames at 30 per second), logged as one now.
-        void LogCutsceneInfo(const char* when)
+        uint64_t CurrentCutsceneName()
         {
             const uintptr_t mgr = ReadPtr(g_base + 0x92B7320);
             uint64_t hObj = 0, procName = 0;
@@ -1240,9 +1244,126 @@ namespace coop {
                     if (SafeRead(p + 0x94, &pid, 4) && pid == hPid) SafeRead(p + 0xC0, &procName, 8);
                 }
             }
+            return procName;
+        }
+
+        void LogCutsceneInfo(const char* when)
+        {
             const float frame = std::bit_cast<float>(static_cast<uint32_t>(DC::Call<"cinematic-get-current-frame">()));
-            TO1_LOG("[cutscene] %s: %016llX, frame %.0f%s\n", when,
-                static_cast<unsigned long long>(procName), frame, mgr ? "" : " (no cinematic manager)");
+            TO1_LOG("[cutscene] %s: %016llX, frame %.0f\n", when, static_cast<unsigned long long>(CurrentCutsceneName()), frame);
+        }
+
+        // ---------------------------------------------------------------- cutscene pull (M3.99)
+        // Cutscene step 3: each game starts a cutscene only for the player who walked into its
+        // trigger. Whoever starts one now tells the other game (NEVT_COOP_CUTSCENE: its name, the
+        // chapter part, and where that player stood just before it began); the other player is
+        // moved to that spot so its own game starts the same cutscene the normal way (the story
+        // scripts around it run as usual). Not when: cutscene_pull=0, no player / dead, a
+        // cutscene already plays here, or we are in another chapter part. A cutscene that starts
+        // from an interaction (a door, a button) is not started by standing there -- that is
+        // logged, nothing else is done yet.
+        struct PosSample { float t = -100.0f; Vector3 p{}; Quaternion q{}; };
+        PosSample g_posHist[8];
+        int       g_posHistAt = 0;
+        float     g_nextPosSample = 0.0f;
+        struct CutPull {
+            bool pending = false;                          // an event arrived, not handled yet
+            float recvAt = 0.0f;
+            CoopCutsceneEvent e{};
+            uint64_t name = 0;                             // the cutscene we were moved for
+            float at = -100.0f;                            // when we were moved
+            bool watching = false;                         // waiting to see whether ours starts
+        } g_cutPull;
+
+        void SamplePlayerPos()
+        {
+            if (g_clock < g_nextPosSample) return;
+            g_nextPosSample = g_clock + 0.1f;
+            const Transform t = LOCATOR::GET_TRANSFORM(SID("player"));
+            if (!std::isfinite(t.Position.x) || !std::isfinite(t.Position.z)) return;
+            g_posHist[g_posHistAt] = { g_clock, t.Position, t.Rotation };
+            g_posHistAt = (g_posHistAt + 1) % 8;
+        }
+
+        // where our player stood ~0.4 s before now (the cutscene may already have moved it)
+        bool PosBeforeCutscene(Vector3& p, Quaternion& q)
+        {
+            const PosSample* best = nullptr;
+            for (const PosSample& s : g_posHist) {
+                if (s.t < g_clock - 2.0f) continue;
+                if (s.t <= g_clock - 0.4f) { if (!best || s.t > best->t) best = &s; }
+            }
+            if (!best)                                     // no sample that old: the oldest recent one
+                for (const PosSample& s : g_posHist)
+                    if (s.t >= g_clock - 2.0f && (!best || s.t < best->t)) best = &s;
+            if (!best) return false;
+            p = best->p; q = best->q;
+            return true;
+        }
+
+        void SendCutsceneStart(uint64_t name)
+        {
+            if (g_cutPull.name && name == g_cutPull.name && g_clock - g_cutPull.at < 20.0f) {
+                TO1_LOG("[cutscene] it started here because we were moved for it -> not sent back\n");
+                return;
+            }
+            CoopCutsceneEvent e{};
+            TaskId id;
+            Vector3 p; Quaternion q;
+            if (!CurrentTask(id) || !PosBeforeCutscene(p, q)) {
+                TO1_LOG("[cutscene] not sent to the friend (no chapter part or position)\n");
+                return;
+            }
+            e.cin = name; e.node = id.node;
+            e.pos[0] = p.x; e.pos[1] = p.y; e.pos[2] = p.z;
+            e.rot[0] = q.x; e.rot[1] = q.y; e.rot[2] = q.z; e.rot[3] = q.w;
+            net::session::SendEvent(NEVT_COOP_CUTSCENE, e);
+            TO1_LOG("[cutscene] told the friend: %016llX started here, at %.1f %.1f %.1f\n",
+                static_cast<unsigned long long>(name), p.x, p.y, p.z);
+        }
+
+        void TickCutscenePull(bool playing)
+        {
+            CutPull& c = g_cutPull;
+            if (c.pending) {
+                c.pending = false;
+                const CoopCutsceneEvent& e = c.e;
+                const char* skip = nullptr;
+                TaskId id;
+                if (g_clock - c.recvAt > 3.0f) skip = "the message is too old (we were loading)";
+                else if (!g_cfg.cutscenePull) skip = "Join friend's cutscenes is off";
+                else if (!ENTITY::DOES_EXIST(SID("player")) || ENTITY::GET_HEALTH(SID("player")) <= 0.0f) skip = "no player here (loading or dead)";
+                else if (playing) skip = "a cutscene already plays here";
+                else if (!CurrentTask(id) || id.node != e.node) skip = "we are in another chapter part";
+                if (skip) {
+                    TO1_LOG("[cutscene] the friend started %016llX -> not moved there: %s\n", static_cast<unsigned long long>(e.cin), skip);
+                }
+                else {
+                    const Vector3 p{ e.pos[0], e.pos[1], e.pos[2] };
+                    const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                    const float dx = p.x - me.x, dy = p.y - me.y, dz = p.z - me.z;
+                    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (d > 2.0f) TeleportPlayer(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] });
+                    c.name = e.cin; c.at = g_clock; c.watching = true;
+                    Flash("Your friend started a cutscene - joining it");
+                    TO1_LOG("[cutscene] the friend started %016llX -> %s (%.1f m away)\n",
+                        static_cast<unsigned long long>(e.cin), d > 2.0f ? "moved to where it started" : "already there", d);
+                }
+            }
+            if (c.watching) {
+                if (playing) {
+                    c.watching = false;
+                    const uint64_t here = CurrentCutsceneName();
+                    TO1_LOG("[cutscene] the cutscene started here too, %.1f s after we were moved (%s)\n", g_clock - c.at,
+                        here == c.name ? "the same one" : "a DIFFERENT one");
+                }
+                else if (g_clock - c.at > 6.0f) {
+                    c.watching = false;
+                    TO1_LOG("[cutscene] the cutscene did NOT start here within 6 s of being moved (%016llX; it probably starts from an interaction, or our story is not that far yet)\n",
+                        static_cast<unsigned long long>(c.name));
+                    Flash("The cutscene did not start here - catch up with your friend");
+                }
+            }
         }
 
         // M3.98 (cutscene step 2): while a cutscene plays on our screen the partner's character
@@ -1275,14 +1396,18 @@ namespace coop {
                             TO1_LOG("[cutscene] slot %d's character is hidden on this screen during the cutscene\n", p.netSlot);
                     }
                 }
+                if (!playing && ENTITY::DOES_EXIST(SID("player"))) SamplePlayerPos();
                 if (playing && !s_playing) {
                     s_startedAt = g_clock;
                     LogCutsceneInfo("started");
+                    if (coopOn) SendCutsceneStart(CurrentCutsceneName());   // M3.99
                 }
                 else if (playing && g_clock - s_lastFrameLog >= 5.0f) {
                     s_lastFrameLog = g_clock;
                     LogCutsceneInfo("playing");
                 }
+                if (coopOn) TickCutscenePull(playing);
+                else g_cutPull = CutPull{};
                 if (playing && !s_playing) s_lastFrameLog = g_clock;
                 if (!playing && s_playing && !coopOn) {
                     TO1_LOG("[cutscene] the cutscene ended (%.1f s)\n", g_clock - s_startedAt);
@@ -2661,6 +2786,7 @@ namespace coop {
             static const Row rows[] = {
                 { "Friendly fire",       "Your bullets hurt your friend (the host's setting counts).", &g_cfg.friendlyFire, "friendlyfire" },
                 { "Friend's name tag",   "Show your friend's name above their character.",                     &g_cfg.nametags,     "nametags" },
+                { "Join friend's cutscenes", "Go to your friend when they start a cutscene, so you see it too.", &g_cfg.cutscenePull, "cutscene_pull" },
                 { "Share my log",        "Copy your tlou2-coop.log to your friend while connected.",           &g_cfg.shareLog,     "share_log" },
                 { "Check for updates",   "Ask GitHub for a newer build when the game starts.",                 &g_cfg.updateCheck,  "update_check" },
                 { "God mode (testing)",  "You take no damage. This session only.",                             &g_cfg.godMode,      nullptr },
@@ -3150,6 +3276,15 @@ namespace coop {
         DrawToast();
         DrawStartHint();
         TickMenu(GameFocused());
+    }
+
+    void OnCutscene(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        (void)senderSlot;
+        if (size < sizeof(CoopCutsceneEvent)) return;
+        memcpy(&g_cutPull.e, data, sizeof(CoopCutsceneEvent));
+        g_cutPull.recvAt = g_clock;
+        g_cutPull.pending = true;                          // handled on the next tick (TickCutscenePull)
     }
 
     void OnWhere(uint8_t senderSlot, const uint8_t* data, uint8_t size)

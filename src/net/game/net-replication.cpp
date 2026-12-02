@@ -1972,6 +1972,9 @@ namespace net::replication {
         case NEVT_COOP_ALERT:
             coop::enemies::OnAlert(senderSlot, data, size);
             break;
+        case NEVT_COOP_CUTSCENE:
+            coop::OnCutscene(senderSlot, data, size);
+            break;
 
         default:
             break;

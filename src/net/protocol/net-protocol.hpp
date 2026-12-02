@@ -10,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 65;          // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT
+constexpr uint16_t kProtocolVersion = 66;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -183,7 +183,15 @@ enum NetEventType : uint8_t {
     NEVT_COOP_MUSIC,         // CoopMusicEvent        -- co-op: host -> partner, the music playlist playing here
     NEVT_COOP_VOX,           // CoopVoxEvent          -- co-op: host -> partner, this enemy says this line
     NEVT_COOP_ALERT,         // CoopAlertEvent        -- co-op: both ways, this enemy is fighting one of us here
+    NEVT_COOP_CUTSCENE,      // CoopCutsceneEvent     -- co-op: both ways, a cutscene just started here
 };
+
+// M3.99 (cutscene step 3): a cutscene started in the sender's game. `cin` = the cinematic's
+// name id (its process name, e.g. cin-nor-nora-confrontation-1), `node` = the sender's chapter
+// part, pos/rot = where the sender's player stood just before it started. The receiver is
+// moved there so its own game starts the same cutscene the normal way.
+struct CoopCutsceneEvent { NetSid64 cin; NetSid64 node; float pos[3]; float rot[4]; };
+static_assert(sizeof(CoopCutsceneEvent) == 44, "CoopCutsceneEvent layout");
 
 struct CoopMusicEvent { NetSid64 playlist; };
 struct CoopVoxEvent   { NetSid64 npc; NetSid64 line; };

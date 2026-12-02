@@ -79,6 +79,7 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 update_check=1  ; check GitHub for a newer build at startup (F4 installs it); 0 = never check
 share_log=1     ; send your tlou2-coop.log to your partner while connected; 0 = never
 enemies=local   ; how enemies act for the player who joins (see below); host = unfinished
+cutscene_pull=1 ; move to where your friend started a cutscene, so it plays for you too; 0 = never
 ```
 
 **`enemies`** only matters for the player who joins. The host's own enemies always run normally.
@@ -114,6 +115,11 @@ A missing `enemies` line counts as `local`.
   worlds start from the same point.
 - **Joining safely:** enemies can't see the player who joins until 3 seconds after they are
   placed next to the host, on both screens, so you get your bearings first.
+- **Cutscenes (testing):** when either player starts a cutscene, the other player is moved to
+  where it started, so their own game plays the same cutscene (since M3.99, untested). Cutscenes
+  that start from an interaction, like opening a door, don't start this way yet. You can turn
+  this off in the menu (Join friend's cutscenes). While a cutscene plays, your partner's
+  character and name tag are hidden on your screen (since M3.98).
 - **After cutscenes:** each game puts its player on the same spot after a cutscene. The other
   player's character has no collision until you have moved apart, so you don't get stuck inside
   each other.
@@ -147,7 +153,8 @@ A missing `enemies` line counts as `local`.
   molotov or bomb can hurt you even with friendly fire off.
 - Turning friendly fire off (the default) only stops bullets. Your arrows, explosions and melee
   can still hurt your partner.
-- Cutscenes are not shared yet: each player sees a cutscene when their own game triggers it.
+- Cutscenes play on each game separately and aren't kept in step yet. A cutscene that starts
+  from an interaction (a door, a button) only plays for the player who did it.
 - Boss fights have not been tested in co-op yet.
 - Your partner's character can flicker for a few seconds after it appears, then it settles.
 - Two players only.
