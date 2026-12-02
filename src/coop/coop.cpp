@@ -2080,10 +2080,26 @@ namespace coop {
         int        g_menuTab = 0;                          // 0 session, 1 settings, 2 about
         bool       g_menuJoinList = false;                 // M3.85: the session tab shows the hosting-friends list
         bool       g_menuJustOpened = false;               // M3.89: the pause note is logged once per opening
-        // M3.90: set-clock-multiplier/f is NOT per frame after all (M3.89 test: the game stayed
-        // paused after the menu closed) -- the multiplier stays until set again, so closing the
-        // menu sets it back to 1.
-        bool       g_menuPausedGame = false;
+        // M3.91: the game's OWN pause while the menu is open (M3.89/M3.90 froze only the game
+        // clock: scripted events and their sound went on). The menu manager's update (exe+FEFB00)
+        // opens the pause menu when the "pause" command is pressed; it asks the input system
+        // through exe+158F370 (input, command sid, 0, -1). For a couple of frames that check
+        // answers "pressed" for "pause": the game pauses itself (game, scripts, sound) and its
+        // pause menu is hidden under ours. Closing ours shows it again and presses "pause" once
+        // more, which resumes.
+        constexpr uint64_t kCmdPause = 0x49C3DAA7C502684Dull;    // "pause"
+        SafetyHookInline   g_hkCmdActive;
+        std::atomic<int>   g_injectPause{ 0 };                   // frames left that "pause" reads as pressed
+        bool __fastcall hk_CmdActive(uintptr_t input, uint64_t cmd, char a3, int a4)
+        {
+            if (cmd == kCmdPause && g_injectPause.load(std::memory_order_relaxed) > 0) return true;
+            return g_hkCmdActive.fastcall<bool>(input, cmd, a3, a4);
+        }
+        enum class MenuPause { None, Requesting, Paused, Resuming };
+        MenuPause  g_menuPause = MenuPause::None;
+        ULONGLONG  g_menuPauseAt = 0;                            // real time (the game clock stops)
+        bool       g_menuPauseHid = false;                       // we hid the game's pause menu
+        bool       g_menuPausedGame = false;                     // (M3.90 clock pause; no longer used)
 
         // M3.90: the clock pause leaves the sound playing (M3.89 test). While the menu has the
         // game paused, the game's own Windows audio session is muted (ISimpleAudioVolume of this
@@ -2163,6 +2179,8 @@ namespace coop {
             if (FARPROC f = GetProcAddress(u, "ClipCursor"))
                 g_hkClipCursor = safetyhook::create_inline(reinterpret_cast<void*>(f), reinterpret_cast<void*>(hk_ClipCursor));
             TO1_LOG("[menu] cursor hooks: SetCursorPos %s, ClipCursor %s\n", g_hkSetCursorPos ? "ok" : "FAILED", g_hkClipCursor ? "ok" : "FAILED");
+            g_hkCmdActive = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x158F370), reinterpret_cast<void*>(hk_CmdActive));
+            TO1_LOG("[menu] pause hook (command check exe+158F370): %s\n", g_hkCmdActive ? "ok" : "FAILED");
         }
 
         void SaveSetting(const char* key, const char* value)
@@ -2364,11 +2382,14 @@ namespace coop {
             g_menuOpen.store(false);
             g_menuJoinList = false;
             g_browsing = false;
-            if (g_menuPausedGame) {
-                g_menuPausedGame = false;
-                DC::Call<"set-clock-multiplier/f">(1.0f);
-                TO1_LOG("[menu] game running again (clock multiplier back to 1)\n");
-                if (g_menuMutedAudio) SetGameAudioMuted(false);
+            // M3.91: we paused the game -> bring its pause menu back and resume (TickMenuPause)
+            if (g_menuPause == MenuPause::Paused || g_menuPause == MenuPause::Requesting) {
+                if (g_menuPauseHid) {
+                    DC::Call<"menu2-show-page-stack">(static_cast<uint64_t>(MenuStack::ingame));
+                    g_menuPauseHid = false;
+                }
+                g_menuPause = MenuPause::Resuming;
+                g_menuPauseAt = GetTickCount64();
             }
             // M3.88 (the game's main menu stayed gone after ours closed): menu2-show-page-stack
             // (exe+1B3D8A0) only flags the stack to come back (stack+0x4E6 = 1), it shows a
@@ -2597,9 +2618,51 @@ namespace coop {
                     TO1_LOG("[menu] game menu stack %016llX still hidden -> asked again\n", static_cast<unsigned long long>(st));
                 }
             }
+            // M3.91: the game's own pause (see hk_CmdActive). One frame of the injected press is
+            // used up per tick; on those frames the game's commands are not switched off (the
+            // pause press has to get through).
+            if (g_injectPause.load() > 0) g_injectPause.fetch_sub(1);
+            {
+                const ULONGLONG ms = GetTickCount64() - g_menuPauseAt;
+                const bool paused = TIME::IS_GAME_PAUSED();
+                switch (g_menuPause) {
+                case MenuPause::Requesting:
+                    if (paused) { g_menuPause = MenuPause::Paused; TO1_LOG("[menu] game paused (its own pause, %llu ms)\n", static_cast<unsigned long long>(ms)); }
+                    else if (ms > 1500) { g_menuPause = MenuPause::None; TO1_LOG("[menu] the game did not pause (pause press not taken)\n"); }
+                    break;
+                case MenuPause::Paused:
+                    // its pause menu opens a moment after the press: keep it hidden under ours
+                    if (g_menuOpen.load() && (DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(MenuStack::ingame)) & 0xFF)) {
+                        DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(MenuStack::ingame), 1ull);
+                        if (!g_menuPauseHid) TO1_LOG("[menu] the game's pause menu hidden under ours\n");
+                        g_menuPauseHid = true;
+                    }
+                    break;
+                case MenuPause::Resuming: {
+                    // its pause menu was asked to come back; press "pause" again to resume
+                    static int s_presses = 0;
+                    if (!paused) {
+                        TO1_LOG("[menu] game resumed (%llu ms)\n", static_cast<unsigned long long>(ms));
+                        g_menuPause = MenuPause::None;
+                        s_presses = 0;
+                    }
+                    else if ((s_presses == 0 && ms > 150) || (s_presses == 1 && ms > 1200)) {
+                        g_injectPause.store(2);
+                        ++s_presses;
+                    }
+                    else if (ms > 2500) {
+                        TO1_LOG("[menu] the game is still paused after closing the menu -- its pause menu is open, Esc resumes\n");
+                        g_menuPause = MenuPause::None;
+                        s_presses = 0;
+                    }
+                    break;
+                }
+                default: break;
+                }
+            }
             // nothing reaches the game while the menu is open (no camera, shooting, pause) --
             // also on the frame it closes, so the Esc that closes it does not pause the game
-            if (g_menuOpen.load()) DC::Call<"joypad-disable-all-commands-except">(SID("debug-cheat"), 0ull, 0ull);
+            if (g_menuOpen.load() && g_injectPause.load() == 0) DC::Call<"joypad-disable-all-commands-except">(SID("debug-cheat"), 0ull, 0ull);
             if (focused) {
                 const bool ins = Pressed(VK_INSERT);
                 const bool esc = Pressed(VK_ESCAPE);
@@ -2608,26 +2671,18 @@ namespace coop {
             }
             if (!g_menuOpen.load()) return;
 
-            // M3.89: in game, the game is paused while the menu is open. set-clock-multiplier/f
-            // (exe+423F00: the game clocks' time multiplier, "/f" = for this frame) with 0 every
-            // frame; when the menu closes the calls stop and the game runs on by itself (it can
-            // never stay paused). Not during a co-op session: your partner's game keeps running,
-            // and yours has to keep up with it (enemies, positions, the connection).
-            {
-                static bool s_noted = false;
-                if (g_menuJustOpened) { s_noted = false; g_menuJustOpened = false; }
+            // M3.91: opened in game, on our own (not in a co-op session: the partner's game keeps
+            // running and ours has to keep up) and not paused already -> pause the game itself.
+            if (g_menuJustOpened) {
+                g_menuJustOpened = false;
                 const bool inGame = ENTITY::DOES_EXIST(SID("player"));
                 const bool coopOn = net::session::IsRunning();
-                if (inGame && !coopOn && !g_menuPausedGame) {
-                    DC::Call<"set-clock-multiplier/f">(0.0f);
-                    g_menuPausedGame = true;
-                    SetGameAudioMuted(true);
+                if (inGame && !coopOn && !TIME::IS_GAME_PAUSED() && g_menuPause == MenuPause::None) {
+                    g_menuPause = MenuPause::Requesting;
+                    g_menuPauseAt = GetTickCount64();
+                    g_injectPause.store(2);
                 }
-                if (!s_noted && inGame) {
-                    TO1_LOG("[menu] %s\n", coopOn ? "in a co-op session: the game keeps running while the menu is open"
-                                                  : "game paused while the menu is open");
-                    s_noted = true;
-                }
+                else if (inGame && coopOn) TO1_LOG("[menu] in a co-op session: the game keeps running while the menu is open\n");
             }
 
             // the pointer: the Windows cursor in the game window, mapped to 1280x720
