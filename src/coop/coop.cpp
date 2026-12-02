@@ -1224,47 +1224,57 @@ namespace coop {
         // handle {object, process id} to its process (name id at process+0xC0). Ids go to the log
         // raw (decoded offline with the name list), with the manager bytes around them and the
         // cutscene's frame (cinematic-get-current-frame, no arguments).
+        // M3.98 (from the M3.97 log, Nora confrontation): manager +0x98 stayed 0 -- the name is
+        // the cutscene PROCESS's name id (+0xC0), e.g. cin-nor-nora-confrontation-1. The frame
+        // is a float (cinematic frames at 30 per second), logged as one now.
         void LogCutsceneInfo(const char* when)
         {
             const uintptr_t mgr = ReadPtr(g_base + 0x92B7320);
-            uint64_t nameId = 0, hObj = 0, procName = 0;
+            uint64_t hObj = 0, procName = 0;
             uint32_t hPid = 0;
-            uintptr_t proc = 0;
             if (mgr) {
-                SafeRead(mgr + 0x98, &nameId, 8);
                 SafeRead(mgr + 0xA8, &hObj, 8);
                 SafeRead(mgr + 0xB0, &hPid, 4);
                 if (const uintptr_t p = PlausiblePtr(hObj) ? ReadPtr(hObj + 8) : 0) {
                     uint32_t pid = 0;
-                    if (SafeRead(p + 0x94, &pid, 4) && pid == hPid) { proc = p; SafeRead(p + 0xC0, &procName, 8); }
+                    if (SafeRead(p + 0x94, &pid, 4) && pid == hPid) SafeRead(p + 0xC0, &procName, 8);
                 }
             }
-            const int64_t frame = static_cast<int64_t>(DC::Call<"cinematic-get-current-frame">());
-            TO1_LOG("[cutscene] %s: name %016llX, process %p name %016llX, frame %lld%s\n", when,
-                static_cast<unsigned long long>(nameId), reinterpret_cast<void*>(proc),
-                static_cast<unsigned long long>(procName), static_cast<long long>(frame), mgr ? "" : " (no cinematic manager)");
-            if (std::strcmp(when, "started") == 0 && mgr) {
-                for (int off = 0x80; off < 0xC0; off += 0x10) {
-                    uint64_t a = 0, b = 0;
-                    SafeRead(mgr + off, &a, 8); SafeRead(mgr + off + 8, &b, 8);
-                    TO1_LOG("[cutscene]   manager +%02X: %016llX %016llX\n", off, static_cast<unsigned long long>(a), static_cast<unsigned long long>(b));
-                }
-            }
+            const float frame = std::bit_cast<float>(static_cast<uint32_t>(DC::Call<"cinematic-get-current-frame">()));
+            TO1_LOG("[cutscene] %s: %016llX, frame %.0f%s\n", when,
+                static_cast<unsigned long long>(procName), frame, mgr ? "" : " (no cinematic manager)");
         }
+
+        // M3.98 (cutscene step 2): while a cutscene plays on our screen the partner's character
+        // is hidden there -- hide-object-for-one-frame(object) (exe+D4B040: one object argument,
+        // its vtable[0x980]) every frame, so it comes back by itself the moment we stop calling
+        // it -- and its name tag is not drawn.
+        std::atomic<bool> g_cutscenePlaying{ false };
 
         void TickCutsceneCollision()
         {
             static bool  s_playing = false;
-            static float s_next = 0.0f, s_startedAt = 0.0f, s_lastFrameLog = 0.0f;
+            static float s_startedAt = 0.0f, s_lastFrameLog = 0.0f;
             struct Off { uintptr_t obj = 0; StringId64 npc = 0; float since = 0.0f, apartSince = -1.0f; };
             static Off s_off[kMaxNetPlayers];
             // M3.97 (cutscene research step 1): cutscenes are logged with their name also when
             // playing alone; the collision part below only runs in a co-op session
             const bool coopOn = net::session::IsRunning();
             if (!ENTITY::DOES_EXIST(SID("player")) && !s_playing) return;
-            if (g_clock >= s_next) {
-                s_next = g_clock + 0.2f;
+            {
+                // M3.98: checked every frame now (was 5 a second): the partner must be hidden from
+                // the cutscene's first frame
                 const bool playing = DC::Call<"cinematic-playing?">(0ull) != 0;
+                g_cutscenePlaying.store(playing, std::memory_order_relaxed);
+                if (playing && coopOn) {
+                    static int s_hideLogs = 0;
+                    for (NetPlayer& p : NetPlayers::Remotes()) {
+                        if (!p.spawned || !p.npcSid || !ENTITY::DOES_EXIST(p.npcSid)) continue;
+                        DC::Call<"hide-object-for-one-frame">(p.npcSid);
+                        if (!s_playing && s_hideLogs++ < 50)
+                            TO1_LOG("[cutscene] slot %d's character is hidden on this screen during the cutscene\n", p.netSlot);
+                    }
+                }
                 if (playing && !s_playing) {
                     s_startedAt = g_clock;
                     LogCutsceneInfo("started");
@@ -1278,7 +1288,7 @@ namespace coop {
                     TO1_LOG("[cutscene] the cutscene ended (%.1f s)\n", g_clock - s_startedAt);
                 }
                 else if (!playing && s_playing) {
-                    TO1_LOG("[cutscene] the cutscene ended (%.1f s) -> no collision with the partner's character until you are apart\n", g_clock - s_startedAt);
+                    TO1_LOG("[cutscene] the cutscene ended (%.1f s) -> the partner's character is shown again, no collision with the partner's character until you are apart\n", g_clock - s_startedAt);
                     for (NetPlayer& p : NetPlayers::Remotes()) {
                         if (p.netSlot < 0 || p.netSlot >= kMaxNetPlayers || !p.spawned || !p.npcSid || !ENTITY::DOES_EXIST(p.npcSid)) continue;
                         Off& o = s_off[p.netSlot];
@@ -2119,7 +2129,8 @@ namespace coop {
         // (Flash) are drawn as a toast at the top of the screen (DrawToast, below).
         void DrawOverlay()
         {
-            DrawNameTags();
+            if (!g_cutscenePlaying.load(std::memory_order_relaxed))   // M3.98: no name tag over a cutscene
+                DrawNameTags();
         }
 
         // ---------------------------------------------------------------- CO-OP menu (M3.83)
