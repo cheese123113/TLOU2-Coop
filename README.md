@@ -36,13 +36,28 @@ To uninstall, delete `winmm.dll` and `tlou2-coop.ini` (and `winmm.dll.old` if th
 ## How to play
 
 - Both players are **Steam friends**.
-- Press **Insert** for the CO-OP menu (mouse driven): session, settings and about.
+- Press **Insert** for the CO-OP menu. A reminder pops up in the bottom-right corner every time
+  the game starts.
 - **Host:** load into the campaign, open the menu and click **Host a game** (or press **F7**).
 - **Friend:** open the menu, click **Join a friend** and pick the host from the list of Steam
   friends who are hosting (or press **F8** to join the first one found). This works from the main
   menu too: the game loads the host's chapter and puts you next to the host.
-- **Leave** in the menu (or **F6**) ends the session. The menu's Session tab shows the connection
-  and ping.
+- **Leave** in the menu (or **F6**) ends the session.
+
+### The CO-OP menu (Insert)
+
+- Works with the mouse. Insert or Esc closes it. While it is open the game doesn't react to your
+  mouse or keys.
+- **Session:** connection status, your friend's name and ping, Host / Join / Leave, the list of
+  friends who are hosting, and **Install** when a newer build is out.
+- **Settings:** friendly fire, name tag, log sharing, update check, god mode (testing) and the
+  enemies mode. Changes are saved to `tlou2-coop.ini` straight away.
+- **About:** version, credits and keys.
+- In game, on your own, opening the menu **pauses the game** (the game's own pause, so scripted
+  events and sound stop too) and closing it resumes. During a co-op session the game keeps running,
+  because your friend's game doesn't stop.
+- Short notices (joining, hosting, an update being available) appear as a small toast at the top
+  of the screen.
 
 No port forwarding, IP addresses or extra programs: it uses Steam's own peer-to-peer networking
 (direct connection or a Valve relay) through the game's own Steam library. For LAN play without
@@ -97,6 +112,11 @@ A missing `enemies` line counts as `local`.
 - **Checkpoint restarts:** when the host restarts the encounter or reloads a checkpoint, the
   joined player's game does the same. Joining always reloads the host's checkpoint, so both
   worlds start from the same point.
+- **Joining safely:** enemies can't see the player who joins until 3 seconds after they are
+  placed next to the host, on both screens, so you get your bearings first.
+- **After cutscenes:** each game puts its player on the same spot after a cutscene. The other
+  player's character has no collision until you have moved apart, so you don't get stuck inside
+  each other.
 - **Dogs:** enemy dogs and their handlers work on both screens, with no leash left hanging between them.
 - **Music:** the joined player's game plays the host's music track, for example the combat music
   when a fight starts (testing).
@@ -127,7 +147,8 @@ A missing `enemies` line counts as `local`.
   molotov or bomb can hurt you even with friendly fire off.
 - Turning friendly fire off (the default) only stops bullets. Your arrows, explosions and melee
   can still hurt your partner.
-- Cutscenes are not shared yet.
+- Cutscenes are not shared yet: each player sees a cutscene when their own game triggers it.
+- Boss fights have not been tested in co-op yet.
 - Your partner's character can flicker for a few seconds after it appears, then it settles.
 - Two players only.
 
@@ -138,7 +159,7 @@ A missing `enemies` line counts as `local`.
 | M1 | See each other: same chapter, partner character with movement, animation, weapon, name tag | done |
 | M2 | Shared combat: shared enemies (own AI per game, or copied from the host), shared damage and kills, finishers and grabs, death / reload / restart sync, difficulty sync | done (testing) |
 | M3 | Shared progress: doors, pickups, chapter changes, cutscenes and story moments | in progress |
-| M4 | Polish: downed / revive, in-game join menu, thrown items, shared enemy alerts and voice lines, infected / dog specials, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
+| M4 | Polish: downed / revive, thrown items, shared enemy alerts and voice lines, infected / dog specials, boss fights, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
 | M5 | **No Return** co-op: play roguelike runs together (same encounters, shared waves, run rewards) | planned |
 | Maybe | Theater versus mode: the Abby vs Ellie fight played by the two players against each other (host as Abby, partner as Ellie, the AI Ellie removed, player-vs-player damage on) | idea |
 
