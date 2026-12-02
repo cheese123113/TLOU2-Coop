@@ -2605,7 +2605,13 @@ namespace coop {
             static uint32_t s_seq = 0;
             static uint64_t s_logged = 0;
             const uint64_t ex = net::hooks::LastLocalExecutionMs();
-            if (!ex || !net::session::IsRunning() || GetTickCount64() - ex > kPoseStreamMs || g_clock < s_next) return;
+            // M3.79: also while an enemy has us in a grab (we are the defender of its attack)
+            const bool grab = coop::enemies::LocalGrabActive();
+            if (!net::session::IsRunning() || g_clock < s_next) return;
+            if (!grab && (!ex || GetTickCount64() - ex > kPoseStreamMs)) return;
+            static bool s_grabLogged = false;
+            if (grab && !s_grabLogged) TO1_LOG("[pose] grabbed by an enemy -> streaming our finished pose to the partner while it lasts\n");
+            s_grabLogged = grab;
             s_next = g_clock + kPoseInterval;
             static float q[kCoopPoseJoints][4];
             float t0[3];

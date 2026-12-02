@@ -203,8 +203,14 @@ namespace coop::enemies {
         float      g_rvLast = 0.0f;
         float      g_rvPos[3] = {}, g_rvRot[4] = {};
         int        g_rvPackets = 0;
+        uint8_t    g_rvSender = 0xFF;
+        // M3.79: an enemy grabbing US (we are the defender of its melee attack) is streamed the
+        // same way, so the partner sees it holding our copy -- but its kill is never held / sent
+        // at the end (it is not our kill).
+        bool       g_vpGrab = false;
+        float      g_vpGrabOffSince = -1.0f;
 
-        bool KillReportHeld(StringId64 npc) { return npc && npc == g_vpNpc; }
+        bool KillReportHeld(StringId64 npc) { return npc && npc == g_vpNpc && !g_vpGrab; }
 
         void TickTxEnemyAnim()
         {
@@ -237,6 +243,7 @@ namespace coop::enemies {
                 if (ex && GetTickCount64() - ex < 1000 && net::session::IsRunning()) {
                     if (const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(npc))) {
                         g_vpNpc = npc;
+                        g_vpGrab = false;
                         g_vpStart = g_clock;
                         g_vpNext = 0.0f;
                         g_vpPackets = 0;
@@ -293,6 +300,43 @@ namespace coop::enemies {
         float   g_rxNextPosLog = 0.0f;
         float g_rxPos[3] = {}, g_rxRot[4] = {};
 
+        // M3.79 (finishers / grabs did not line up): a streamed enemy was put at its spot in the
+        // attacker's game, but the attacker's copy here stands a little elsewhere. Now it is placed
+        // RELATIVE to that copy: its offset from the attacker there (the attacker's latest state
+        // packet), turned by the difference in facing, applied to the copy here. False = the
+        // enemy is not right next to the attacker (> 4 m): keep the absolute spot.
+        bool RelToPartner(uint8_t sender, const float* ePos, const float* eRot, float* outPos, float* outRot)
+        {
+            auto yawOf = [](float x, float y, float z, float w) { return std::atan2(2.0f * (w * y + x * z), 1.0f - 2.0f * (y * y + x * x)); };
+            for (NetPlayer& p : NetPlayers::Remotes()) {
+                if (p.netSlot != sender || !p.npcSid || !ENTITY::DOES_EXIST(p.npcSid)) continue;
+                const PlayerNetState& st = p.stateNew;
+                const float off[3] = { ePos[0] - st.posX, ePos[1] - st.posY, ePos[2] - st.posZ };
+                if (!std::isfinite(off[0] + off[1] + off[2]) || off[0] * off[0] + off[2] * off[2] > 16.0f || std::fabs(off[1]) > 3.0f) return false;
+                const Transform t = LOCATOR::GET_TRANSFORM(p.npcSid);
+                const float d = yawOf(t.Rotation.x, t.Rotation.y, t.Rotation.z, t.Rotation.w) - yawOf(st.rotX, st.rotY, st.rotZ, st.rotW);
+                if (!std::isfinite(d)) return false;
+                const float c = std::cos(d), s = std::sin(d);
+                outPos[0] = t.Position.x + off[0] * c + off[2] * s;
+                outPos[1] = t.Position.y + off[1];
+                outPos[2] = t.Position.z - off[0] * s + off[2] * c;
+                const float hy = std::sin(d * 0.5f), hw = std::cos(d * 0.5f);   // yaw(d) * the enemy's rotation
+                outRot[0] = hw * eRot[0] + hy * eRot[2];
+                outRot[1] = hw * eRot[1] + hy * eRot[3];
+                outRot[2] = hw * eRot[2] - hy * eRot[0];
+                outRot[3] = hw * eRot[3] - hy * eRot[1];
+                return true;
+            }
+            return false;
+        }
+
+        void LogRelPlace(const char* what, StringId64 npc, const float* absPos, const float* relPos)
+        {
+            const float dx = relPos[0] - absPos[0], dy = relPos[1] - absPos[1], dz = relPos[2] - absPos[2];
+            TO1_LOG("[%s] %016llX placed next to the partner's copy here (%.2f m from its spot in their game)\n",
+                what, static_cast<unsigned long long>(npc), std::sqrt(dx * dx + dy * dy + dz * dz));
+        }
+
         void StopRxEnemyAnim(const char* why)
         {
             if (!g_rxAnimNpc) return;
@@ -327,9 +371,16 @@ namespace coop::enemies {
             // placed where the sender's enemy is (a finisher pulls the victim next to the attacker),
             // with the partner-copy body guards so the engine does not move it back
             if (g_rxHavePlace) net::hooks::SetGuardedReplayEnemy(static_cast<uintptr_t>(DcManager::LookupObject(g_rxAnimNpc)));
-            if (g_rxHavePlace)
+            if (g_rxHavePlace) {
+                float pp[3], pr[4];
+                const bool rel = RelToPartner(g_rxSender, g_rxPos, g_rxRot, pp, pr);
+                static StringId64 s_logged = 0;
+                if (rel && s_logged != g_rxAnimNpc) { s_logged = g_rxAnimNpc; LogRelPlace("enemy-anim", g_rxAnimNpc, g_rxPos, pp); }
+                const float* P = rel ? pp : g_rxPos;
+                const float* R = rel ? pr : g_rxRot;
                 LOCATOR::SET_OBJECT_LOCATOR(g_rxAnimNpc, MEMORY::ALLOC_BOUND_FRAME(
-                    Vector3{ g_rxPos[0], g_rxPos[1], g_rxPos[2] }, Quaternion{ g_rxRot[0], g_rxRot[1], g_rxRot[2], g_rxRot[3] }));
+                    Vector3{ P[0], P[1], P[2] }, Quaternion{ R[0], R[1], R[2], R[3] }));
+            }
         }
 
         void TickDamage(float dt)
@@ -945,6 +996,55 @@ namespace coop::enemies {
             TO1_LOG("[enemies] local kill %016llX (%s) -> sent\n", static_cast<unsigned long long>(npc), why);
         }
 
+        // M3.79, DEFENDER side: are we on the receiving end of an enemy's melee attack (a grab, a
+        // choke, a struggle)? Checked 10 times a second: character-in-melee-attack-as-defender?
+        // (exe+E6B9C0: the character's melee attack (vtable[0xE90]) has it as the defender). Then
+        // which enemy: character-in-melee-attack-of-other-character?(player, npc) (exe+E6BA70:
+        // the player takes part in npc's attack), for enemies within 5 m. That enemy's pose goes
+        // to the partner like an execution victim's (TickVictimPose).
+        void TickGrabDetect()
+        {
+            if (!net::session::IsRunning()) return;
+            if (g_vpNpc && !g_vpGrab) return;              // our execution is being streamed
+            static float s_next = 0.0f;
+            if (g_clock < s_next) return;
+            s_next = g_clock + 0.1f;
+            const bool def = DC::Call<"character-in-melee-attack-as-defender?">(SID("player")) != 0;
+            if (g_vpGrab) {
+                if (def) g_vpGrabOffSince = -1.0f;
+                else if (g_vpGrabOffSince < 0.0f) g_vpGrabOffSince = g_clock;
+                return;
+            }
+            if (!def) return;
+            const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+            StringId64 found = 0;
+            for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
+                const Vector3 p = LOCATOR::GET_TRANSFORM(npc).Position;
+                const float dx = p.x - me.x, dy = p.y - me.y, dz = p.z - me.z;
+                if (dx * dx + dy * dy + dz * dz > 25.0f) continue;
+                if (DC::Call<"character-in-melee-attack-of-other-character?">(SID("player"), npc) != 0 ||
+                    DC::Call<"character-in-melee-attack-of-other-character?">(npc, SID("player")) != 0) { found = npc; break; }
+            }
+            static int s_logs = 0;
+            if (!found) {
+                if (++s_logs <= 10) TO1_LOG("[grab] we are the defender of a melee attack, but no enemy within 5 m is in it\n");
+                return;
+            }
+            const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(found));
+            if (!obj) return;
+            g_vpNpc = found;
+            g_vpGrab = true;
+            g_vpGrabOffSince = -1.0f;
+            g_vpStart = g_clock;
+            g_vpNext = 0.0f;
+            g_vpPackets = 0;
+            NetSetVictimCaptureObj(obj);
+            if (++s_logs <= 40 || s_logs % 50 == 0)
+                TO1_LOG("[grab] %016llX has us in a melee attack -> streaming its pose to the partner (next to our copy there)\n",
+                    static_cast<unsigned long long>(found));
+        }
+
         // ATTACKER side
         void TickVictimPose()
         {
@@ -952,8 +1052,19 @@ namespace coop::enemies {
             const StringId64 npc = g_vpNpc;
             const float age = g_clock - g_vpStart;
             const bool gone = !ENTITY::DOES_EXIST(npc);
-            const bool limp = !gone && age > 0.6f && IsRagdolling(npc);
-            if (gone || limp || age > 6.0f || !net::session::IsRunning()) {
+            if (g_vpGrab) {
+                const bool released = g_vpGrabOffSince >= 0.0f && g_clock - g_vpGrabOffSince > 0.3f;
+                if (gone || released || age > 10.0f || !net::session::IsRunning()) {
+                    NetSetVictimCaptureObj(0);
+                    g_vpNpc = 0;
+                    g_vpGrab = false;
+                    TO1_LOG("[grab] %016llX pose stream over (%s, %.1f s, %d packets)\n", static_cast<unsigned long long>(npc),
+                        gone ? "gone" : (released ? "let go" : "time"), age, g_vpPackets);
+                    return;
+                }
+            }
+            const bool limp = !g_vpGrab && !gone && age > 0.6f && IsRagdolling(npc);
+            if (!g_vpGrab && (gone || limp || age > 6.0f || !net::session::IsRunning())) {
                 NetSetVictimCaptureObj(0);
                 g_vpNpc = 0;
                 TO1_LOG("[victim] %016llX pose stream over (%s, %.1f s, %d packets)\n", static_cast<unsigned long long>(npc),
@@ -994,14 +1105,20 @@ namespace coop::enemies {
                 return;
             }
             net::hooks::SetGuardedReplayEnemy(static_cast<uintptr_t>(DcManager::LookupObject(g_rvNpc)));
+            float pp[3], pr[4];
+            const bool rel = RelToPartner(g_rvSender, g_rvPos, g_rvRot, pp, pr);   // M3.79: next to the partner's copy
+            static StringId64 s_logged = 0;
+            if (rel && s_logged != g_rvNpc) { s_logged = g_rvNpc; LogRelPlace("victim", g_rvNpc, g_rvPos, pp); }
+            const float* P = rel ? pp : g_rvPos;
+            const float* R = rel ? pr : g_rvRot;
             LOCATOR::SET_OBJECT_LOCATOR(g_rvNpc, MEMORY::ALLOC_BOUND_FRAME(
-                Vector3{ g_rvPos[0], g_rvPos[1], g_rvPos[2] }, Quaternion{ g_rvRot[0], g_rvRot[1], g_rvRot[2], g_rvRot[3] }));
+                Vector3{ P[0], P[1], P[2] }, Quaternion{ R[0], R[1], R[2], R[3] }));
         }
     }
 
     void OnVictimPose(uint8_t senderSlot, const uint8_t* data, size_t size)
     {
-        (void)senderSlot;
+        g_rvSender = senderSlot;
         if (size < offsetof(CoopVictimPosePayload, q)) return;
         static CoopVictimPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
@@ -1307,6 +1424,7 @@ namespace coop::enemies {
         if (!(dt > 0.0f) || dt > 1.0f) return;             // paused / loading
         g_clock += dt;
         TickTxEnemyAnim();      // first: a melee victim must be known before TickDamage sees it die
+        TickGrabDetect();       // M3.79: an enemy grabbing us -> its pose to the partner
         TickVictimPose();
         TickRxVictimPose();
         TickCombatStream();
@@ -1359,6 +1477,7 @@ namespace coop::enemies {
     }
 
     bool MeleeStreamActive() { return g_txAnimNpc != 0 || g_rxAnimNpc != 0; }
+    bool LocalGrabActive() { return g_vpGrab && g_vpNpc != 0; }
 
     void NotePartnerShot(uint8_t senderSlot)
     {
