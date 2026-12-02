@@ -1185,6 +1185,63 @@ namespace coop {
             }
         }
 
+        // ---------------------------------------------------------------- after a cutscene (M3.82)
+        // Each game plays the cutscene for its own player and puts it at the same scripted spot
+        // afterwards -- where the partner's copy then stands too: the two ended up inside each
+        // other. cinematic-playing?(0) (exe+1B2E610; 0 = the current cinematic) is polled 5 times
+        // a second; when a cutscene ends, every partner copy loses its character collider
+        // (npc-disable-character-collider, exe+634FD0, vtable[0x1848]) until it has stood more
+        // than 1.5 m from our player for 1 s (or 20 s), then gets it back
+        // (npc-enable-character-collider, exe+636180, vtable[0x1840]). Both games do this with
+        // their copy, so neither player is blocked.
+        void TickCutsceneCollision()
+        {
+            static bool  s_playing = false;
+            static float s_next = 0.0f, s_startedAt = 0.0f;
+            struct Off { uintptr_t obj = 0; StringId64 npc = 0; float since = 0.0f, apartSince = -1.0f; };
+            static Off s_off[kMaxNetPlayers];
+            if (!net::session::IsRunning()) { s_playing = false; return; }
+            if (g_clock >= s_next) {
+                s_next = g_clock + 0.2f;
+                const bool playing = DC::Call<"cinematic-playing?">(0ull) != 0;
+                if (playing && !s_playing) {
+                    s_startedAt = g_clock;
+                    TO1_LOG("[cutscene] a cutscene started\n");
+                }
+                else if (!playing && s_playing) {
+                    TO1_LOG("[cutscene] the cutscene ended (%.1f s) -> no collision with the partner's character until you are apart\n", g_clock - s_startedAt);
+                    for (NetPlayer& p : NetPlayers::Remotes()) {
+                        if (p.netSlot < 0 || p.netSlot >= kMaxNetPlayers || !p.spawned || !p.npcSid || !ENTITY::DOES_EXIST(p.npcSid)) continue;
+                        Off& o = s_off[p.netSlot];
+                        o.npc = p.npcSid;
+                        o.obj = static_cast<uintptr_t>(DcManager::LookupObject(p.npcSid));
+                        o.since = g_clock;
+                        o.apartSince = -1.0f;
+                        DC::Call<"npc-disable-character-collider">(p.npcSid);
+                    }
+                }
+                s_playing = playing;
+            }
+            const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+            for (int k = 0; k < kMaxNetPlayers; ++k) {
+                Off& o = s_off[k];
+                if (!o.npc) continue;
+                // the copy is gone or was replaced (its new object has its collider anyway)
+                if (!ENTITY::DOES_EXIST(o.npc) || static_cast<uintptr_t>(DcManager::LookupObject(o.npc)) != o.obj) { o = Off{}; continue; }
+                const Vector3 pp = LOCATOR::GET_TRANSFORM(o.npc).Position;
+                const float dx = pp.x - me.x, dz = pp.z - me.z;
+                if (dx * dx + dz * dz > 1.5f * 1.5f) { if (o.apartSince < 0.0f) o.apartSince = g_clock; }
+                else o.apartSince = -1.0f;
+                const bool apart = o.apartSince >= 0.0f && g_clock - o.apartSince > 1.0f;
+                if (apart || g_clock - o.since > 20.0f) {
+                    DC::Call<"npc-enable-character-collider">(o.npc);
+                    TO1_LOG("[cutscene] slot %d's character has collision again (%s, %.1f s after the cutscene)\n",
+                        k, apart ? "you are apart" : "time", g_clock - o.since);
+                    o = Off{};
+                }
+            }
+        }
+
         // ---------------------------------------------------------------- Steam friend lobby
         // Channel 1 carries two one-byte messages. 'Q' = "is anyone hosting?" (joiner -> each
         // friend in this game), 'H' = "I am hosting" (host -> each friend in this game, every 2 s,
@@ -2216,6 +2273,7 @@ namespace coop {
         TickWhereClient();
         TickGuestLife();
         TickJoinStealth();
+        TickCutsceneCollision();
         TickGodMode();
         TickPendingHurts();
         TickPlacedItems();
