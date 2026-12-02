@@ -35,6 +35,9 @@ namespace coop {
     // with NEVT_COOP_WHERE), off by default. Read by the bullet hook.
     bool FriendlyFire();
     bool ShareLog();                   // share_log (default on): stream our log to the partner
+    // enemies=local (M3.78), and we are the joined player: our enemies keep their own AI (only
+    // deaths / health shared, a hidden pull toward the host enemy's spot), no hits from the host's game.
+    bool LocalEnemyAi();
 
     // World sync helpers: every pickup item of the loaded levels (spawners of the same process
     // type as "item-pickup-*" / "coll-*" / "collectible-*"), and how many levels are loaded.

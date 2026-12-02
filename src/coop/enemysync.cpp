@@ -606,6 +606,44 @@ namespace coop::enemies {
         }
 
         bool IsCombatReplayed(StringId64 npc);   // combat animation streaming (below)
+
+        // M3.78 enemies=local (joined player): the enemy keeps its own AI -- it moves, aims, holds
+        // its gun and fights like single player. Only kept near the host enemy's spot: when it is
+        // more than kPullDistance away and NOT on our screen, it is put there (npc-teleport-to)
+        // where nobody sees the jump. Past kPullAlways it goes even when on screen (a load, a
+        // respawn). At most once every kPullEvery per enemy.
+        constexpr float kPullDistance = 6.0f, kPullAlways = 25.0f, kPullEvery = 3.0f;
+        void TickLocalPull(StringId64 npc, Follower& f)
+        {
+            if (g_clock - f.lastCmdAt < kPullEvery) return;
+            const Transform t = LOCATOR::GET_TRANSFORM(npc);
+            const float cur[3] = { t.Position.x, t.Position.y, t.Position.z };
+            const float err = Dist3(cur, f.targetPos);
+            if (err < kPullDistance) return;
+            bool seen = false;
+            if (err < kPullAlways) {
+                if (const uintptr_t camLoc = CAMERA::GET_CAMERA_LOCATOR()) {
+                    const Vector3 cp = LOCATOR::GET_LOCATOR_POSITION(camLoc);
+                    const Quaternion q = LOCATOR::GET_LOCATOR_ROTATION(camLoc);
+                    const float fw[3] = { 2.0f * (q.x * q.z + q.w * q.y), 2.0f * (q.y * q.z - q.w * q.x), 1.0f - 2.0f * (q.x * q.x + q.y * q.y) };
+                    // seen = either end of the jump (where it is now, where it goes) is in view
+                    for (const float* p : { cur, static_cast<const float*>(f.targetPos) }) {
+                        const float v[3] = { p[0] - cp.x, p[1] + 1.0f - cp.y, p[2] - cp.z };
+                        const float d = std::sqrt(v[0] * v[0] + v[1] * v[1] + v[2] * v[2]);
+                        if (d < 2.0f || (d < 80.0f && (v[0] * fw[0] + v[1] * fw[1] + v[2] * fw[2]) / d > 0.45f)) seen = true;
+                    }
+                }
+                if (seen) return;
+            }
+            f.lastCmdAt = g_clock;
+            DC::Call<"npc-teleport-to">(npc, MEMORY::ALLOC_BOUND_FRAME(
+                Vector3{ f.targetPos[0], f.targetPos[1], f.targetPos[2] }, YawQuat(f.targetYaw)));
+            static int s_logs = 0;
+            if (++s_logs <= 30 || s_logs % 100 == 0)
+                TO1_LOG("[enemies] %016llX was %.1f m from the host's -> moved there%s (enemies=local, #%d)\n",
+                    static_cast<unsigned long long>(npc), err, err >= kPullAlways ? " (too far, even on screen)" : " off screen", s_logs);
+        }
+
         void TickFollowers(float dt)
         {
             for (auto it = g_followers.begin(); it != g_followers.end();) {
@@ -614,6 +652,7 @@ namespace coop::enemies {
                 if (!ENTITY::DOES_EXIST(npc) || g_clock - f.lastSeen > kFollowerTimeout) { it = g_followers.erase(it); continue; }
                 if (IsDead(npc) || !f.haveTarget) { ++it; continue; }    // a corpse ragdolls on its own
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) { ++it; continue; }   // playing the partner's melee stream / posed by it
+                if (coop::LocalEnemyAi()) { TickLocalPull(npc, f); ++it; continue; }   // M3.78: own AI, only pulled
 
                 // A checkpoint load (joining, the host restarting) replaces every enemy with a fresh
                 // one of the same name, often after we already took the old one over: M3.69 test,
@@ -879,6 +918,7 @@ namespace coop::enemies {
     {
         (void)senderSlot;
         if (net::session::IsHost() || size < sizeof(NetSid64)) return;
+        if (coop::LocalEnemyAi()) return;                  // M3.78: our enemies fire by themselves
         NetSid64 npc = 0;
         memcpy(&npc, data, sizeof(npc));
         if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) return;
@@ -1186,6 +1226,7 @@ namespace coop::enemies {
     void OnCombatPose(uint8_t senderSlot, const uint8_t* data, size_t size)
     {
         (void)senderSlot;
+        if (coop::LocalEnemyAi()) return;                  // M3.78: our enemies animate themselves
         if (size < offsetof(CoopVictimPosePayload, q)) return;
         static CoopVictimPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));

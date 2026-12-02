@@ -56,6 +56,7 @@ namespace coop {
             bool godMode = false;               // test only: godmode=1, the local player takes no damage (F3 toggles)
             bool updateCheck = true;            // update_check=0: never ask GitHub for a newer build
             bool shareLog = true;               // share_log=0: do not stream our log to the partner
+            bool localEnemyAi = false;          // M3.78: enemies=local, the joined player's enemies keep their own AI
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
@@ -96,6 +97,7 @@ namespace coop {
                  "; friendlyfire = 1 lets your shots hurt your partner (the host's setting counts for both)\n"
                  "; update_check = 1 checks GitHub for a newer build at startup (F4 installs it; 0 = never check)\n"
                  "; share_log = 1 sends your tlou2-coop.log to your partner while connected (0 = never)\n"
+                 "; enemies = how enemies act for the player who joins. host = they copy the host's enemies exactly (same spots on both screens). local = they run their own AI, so they move, aim and hold guns like single player, but can stand a few metres apart on the two screens (deaths and health still shared)\n"
                  "name=Player\n"
                  "look=auto\n"
                  "join_ip=\n"
@@ -104,7 +106,8 @@ namespace coop {
                  "nametags=1\n"
                  "friendlyfire=0\n"
                  "update_check=1\n"
-                 "share_log=1\n";
+                 "share_log=1\n"
+                 "enemies=host\n";
         }
 
         void LoadConfig()
@@ -133,6 +136,7 @@ namespace coop {
                 else if (key == "godmode")                g_cfg.godMode = (val == "1");
                 else if (key == "update_check")           g_cfg.updateCheck = (val != "0");
                 else if (key == "share_log")              g_cfg.shareLog = (val != "0");
+                else if (key == "enemies")                g_cfg.localEnemyAi = (val == "local");
                 else if (key == "boot_task") {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
@@ -149,8 +153,9 @@ namespace coop {
                     }
                 }
             }
-            TO1_LOG("[coop] config: name=\"%s\" look=\"%s\" join_ip=%s spawners=%zu overlay=%d\n",
-                g_cfg.name.c_str(), g_cfg.look.c_str(), g_cfg.joinIp.c_str(), g_cfg.spawners.size(), g_cfg.overlay ? 1 : 0);
+            TO1_LOG("[coop] config: name=\"%s\" look=\"%s\" join_ip=%s spawners=%zu overlay=%d enemies=%s\n",
+                g_cfg.name.c_str(), g_cfg.look.c_str(), g_cfg.joinIp.c_str(), g_cfg.spawners.size(), g_cfg.overlay ? 1 : 0,
+                g_cfg.localEnemyAi ? "local (own AI when joined)" : "host (copy the host's enemies)");
         }
 
         // ---------------------------------------------------------------- safe memory reads
@@ -2237,6 +2242,8 @@ namespace coop {
 
     bool ShareLog() { return g_cfg.shareLog; }
 
+    bool LocalEnemyAi() { return g_cfg.localEnemyAi && !net::session::IsHost(); }
+
     bool FriendlyFire()
     {
         return net::session::IsHost() ? g_cfg.friendlyFire : g_hostFriendlyFire.load(std::memory_order_relaxed);
@@ -2672,6 +2679,10 @@ namespace coop {
             }
             return;
         }
+        // M3.78 enemies=local (guest): the enemies here run their own AI and may shoot the host's
+        // copy; the host only takes hits in its own game. Only friendly fire is passed on.
+        if (LocalEnemyAi() && (!FriendlyFire() || GetTickCount64() - g_puppetShotAt[ownerSlot].load(std::memory_order_relaxed) < 300))
+            return;
         CoopHurtEvent e{ amount, 0 };
         // a bullet from an enemy hit the puppet just now -> name that enemy
         if (GetTickCount64() - g_puppetShotAt[ownerSlot].load(std::memory_order_relaxed) < 300)
@@ -2780,6 +2791,12 @@ namespace coop {
         memcpy(&e, data, sizeof(e));
         if (!(e.amount > 0.0f) || e.amount > 1.0e5f) return;
         if (InRestartFence("an enemy hit from the partner's game")) return;
+        if (LocalEnemyAi()) {                  // M3.78: the enemies here shoot us themselves
+            static int s_logs = 0;
+            if (++s_logs <= 5 || s_logs % 50 == 0)
+                TO1_LOG("[coop] hit for %.1f in slot %u's game -> not taken (enemies=local: only hits in this game count, #%d)\n", e.amount, senderSlot, s_logs);
+            return;
+        }
         const StringId64 enemy = static_cast<StringId64>(e.attacker);
         if (enemy && ENTITY::DOES_EXIST(enemy) && g_pendingHurts.size() < 32) {
             if (const uint64_t ray = KickLosRay(enemy)) {
