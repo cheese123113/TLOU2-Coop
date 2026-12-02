@@ -2119,25 +2119,33 @@ namespace coop {
 
         // ---- drawing helpers (virtual 1280x720)
         namespace ui {
-            constexpr uint32_t kDim      = _rgba(0, 0, 0, 150);
-            constexpr uint32_t kPanel    = _rgba(18, 20, 24, 244);
-            constexpr uint32_t kHeader   = _rgba(24, 27, 32, 255);
-            constexpr uint32_t kLine     = _rgba(255, 255, 255, 22);
-            constexpr uint32_t kAccent   = _rgba(88, 204, 164, 255);
-            constexpr uint32_t kAccentHi = _rgba(122, 222, 188, 255);
-            constexpr uint32_t kText     = _rgba(236, 238, 241, 255);
-            constexpr uint32_t kSub      = _rgba(150, 157, 166, 255);
-            constexpr uint32_t kFaint    = _rgba(98, 104, 113, 255);
-            constexpr uint32_t kBtn      = _rgba(38, 42, 49, 255);
-            constexpr uint32_t kBtnHi    = _rgba(52, 58, 66, 255);
-            constexpr uint32_t kDanger   = _rgba(196, 78, 78, 255);
-            constexpr uint32_t kDangerHi = _rgba(220, 100, 100, 255);
-            constexpr uint32_t kDark     = _rgba(14, 16, 19, 255);
-            constexpr uint32_t kOk       = _rgba(88, 204, 164, 255);
-            constexpr uint32_t kWait     = _rgba(232, 184, 92, 255);
-            constexpr uint32_t kOff      = _rgba(120, 126, 134, 255);
+            // M3.84: box colours are given as seen on screen; Rect converts them (the engine
+            // brightens rectangle colours like linear values -- M3.83 screenshot: the dark panel
+            // came out mid grey, the teal pale mint). Text colours are used as they are.
+            constexpr uint32_t kDim      = _rgba(0, 0, 0, 160);
+            constexpr uint32_t kPanel    = _rgba(24, 27, 32, 246);
+            constexpr uint32_t kHeader   = _rgba(32, 36, 42, 255);
+            constexpr uint32_t kLine     = _rgba(70, 76, 86, 255);
+            constexpr uint32_t kAccent   = _rgba(40, 150, 118, 255);
+            constexpr uint32_t kAccentHi = _rgba(54, 172, 138, 255);
+            constexpr uint32_t kText     = _rgba(240, 242, 245, 255);   // text colours: as they are
+            constexpr uint32_t kSub      = _rgba(196, 202, 210, 255);
+            constexpr uint32_t kFaint    = _rgba(168, 175, 184, 255);
+            constexpr uint32_t kBtn      = _rgba(46, 51, 59, 255);
+            constexpr uint32_t kBtnHi    = _rgba(62, 68, 78, 255);
+            constexpr uint32_t kDanger   = _rgba(170, 58, 58, 255);
+            constexpr uint32_t kDangerHi = _rgba(196, 74, 74, 255);
+            constexpr uint32_t kDark     = _rgba(240, 242, 245, 255);   // (was dark text on teal: now white)
+            constexpr uint32_t kOk       = _rgba(96, 214, 172, 255);    // status colours (dot + chip text)
+            constexpr uint32_t kWait     = _rgba(240, 192, 100, 255);
+            constexpr uint32_t kOff      = _rgba(170, 176, 184, 255);
 
-            void Rect(float x, float y, float w, float h, uint32_t c) { DebugDrawCommon::DrawRectangle(x, y, x + w, y + h, c); }
+            uint32_t Lin(uint32_t c)
+            {
+                auto ch = [](uint32_t v) { return static_cast<uint32_t>(std::pow(v / 255.0f, 2.2f) * 255.0f + 0.5f); };
+                return (c & 0xFF000000u) | (ch((c >> 16) & 0xFF) << 16) | (ch((c >> 8) & 0xFF) << 8) | ch(c & 0xFF);
+            }
+            void Rect(float x, float y, float w, float h, uint32_t c) { DebugDrawCommon::DrawRectangle(x, y, x + w, y + h, Lin(c)); }
             void Frame(float x, float y, float w, float h, uint32_t c)
             {
                 Rect(x, y, w, 1.0f, c); Rect(x, y + h - 1.0f, w, 1.0f, c);
@@ -2260,14 +2268,14 @@ namespace coop {
             if (!net::session::IsRunning() && !g_searching) {
                 if (Button(x, by, bw, bh, "Host a game", 1)) g_menuPending = [] { CloseMenu(); StartSession(Want::Host); };
                 if (Button(x + bw + 16.0f, by, bw, bh, "Join a friend", 0)) g_menuPending = [] { CloseMenu(); StartSession(Want::Join); };
-                Text(x, by + bh + 8.0f, 0.52f, kFaint, "Your own save is never touched while you are in a friend's game.");
+                Text(x, by + bh + 8.0f, 0.58f, kFaint, "Your own save is never touched while you are in a friend's game.");
             }
             else {
                 const char* label = (g_searching && !net::session::IsRunning()) ? "Stop looking"
                                   : net::session::IsHost() ? "Stop hosting" : "Leave the game";
                 if (Button(x, by, bw, bh, label, 2)) g_menuPending = [] { CloseMenu(); StopSession(); };
-                Text(x + bw + 16.0f, by + 8.0f, 0.55f, kFaint, "You keep playing on your own");
-                Text(x + bw + 16.0f, by + 24.0f, 0.55f, kFaint, "after the session ends.");
+                Text(x + bw + 16.0f, by + 8.0f, 0.6f, kFaint, "You keep playing on your own");
+                Text(x + bw + 16.0f, by + 24.0f, 0.6f, kFaint, "after the session ends.");
             }
 
             // update strip
@@ -2300,7 +2308,7 @@ namespace coop {
             using namespace ui;
             struct Row { const char* label; const char* desc; bool* value; const char* key; };
             static const Row rows[] = {
-                { "Friendly fire",       "Your bullets hurt your friend. The host's setting counts for both.", &g_cfg.friendlyFire, "friendlyfire" },
+                { "Friendly fire",       "Your bullets hurt your friend (the host's setting counts).", &g_cfg.friendlyFire, "friendlyfire" },
                 { "Friend's name tag",   "Show your friend's name above their character.",                     &g_cfg.nametags,     "nametags" },
                 { "Status line",         "The CO-OP line in the top-left corner.",                             &g_cfg.overlay,      "overlay" },
                 { "Share my log",        "Copy your tlou2-coop.log to your friend while connected.",           &g_cfg.shareLog,     "share_log" },
@@ -2313,7 +2321,7 @@ namespace coop {
                 const bool hov = Hover(x - 10.0f, ry, w + 20.0f, rh);
                 if (hov) Rect(x - 10.0f, ry, w + 20.0f, rh, _rgba(255, 255, 255, 10));
                 Text(x, ry + 5.0f, 0.68f, kText, r.label);
-                Text(x, ry + 24.0f, 0.5f, kSub, r.desc);
+                Text(x, ry + 24.0f, 0.56f, kSub, r.desc);
                 Switch(x + w - 44.0f, ry + 11.0f, *r.value, hov, true);
                 if (hov && g_mClick) {
                     *r.value = !*r.value;
@@ -2326,7 +2334,7 @@ namespace coop {
             // enemies: two choices; not while joined to someone (the copies would be stuck)
             const bool locked = net::session::IsRunning() && !net::session::IsHost();
             Text(x, ry + 5.0f, 0.68f, locked ? kFaint : kText, "Enemies when you join");
-            Text(x, ry + 24.0f, 0.5f, kSub, locked ? "Change it when you are not in a friend's game." : "Own AI looks right on your screen. Copy host is unfinished.");
+            Text(x, ry + 24.0f, 0.56f, kSub, locked ? "Change it outside a friend's game." : "Copy host is unfinished.");
             const float sw = 112.0f, sx = x + w - sw * 2.0f;
             const char* names[2] = { "Own AI", "Copy host" };
             for (int i = 0; i < 2; ++i) {
@@ -2406,15 +2414,15 @@ namespace coop {
             // header: title, version, status chip, close button
             Text(X + 28.0f, Y + 18.0f, 1.05f, kText, "CO-OP");
             const float tw = Size("CO-OP", 1.05f).x;
-            Text(X + 28.0f + tw + 10.0f, Y + 27.0f, 0.55f, kFaint, coop::version::kName);
+            Text(X + 28.0f + tw + 10.0f, Y + 27.0f, 0.6f, kFaint, coop::version::kName);
             {
                 uint32_t sc = kOff;
                 const char* s = MenuStatusText(sc);
                 const char* chip = sc == kOk ? "CONNECTED" : sc == kWait ? (net::session::IsHost() ? "HOSTING" : "WAITING") : "OFFLINE";
-                const float cw = Size(chip, 0.52f).x + 30.0f, cx = X + W - 60.0f - cw;
+                const float cw = Size(chip, 0.58f).x + 30.0f, cx = X + W - 60.0f - cw;
                 Rect(cx, Y + 20.0f, cw, 24.0f, _rgba(255, 255, 255, 12));
                 Rect(cx + 10.0f, Y + 29.0f, 7.0f, 7.0f, sc);
-                Text(cx + 22.0f, Y + 25.0f, 0.52f, sc, chip);
+                Text(cx + 22.0f, Y + 25.0f, 0.58f, sc, chip);
                 (void)s;
             }
             if (Button(X + W - 46.0f, Y + 18.0f, 28.0f, 28.0f, "x", 0)) g_menuPending = [] { CloseMenu(); };
@@ -2440,8 +2448,8 @@ namespace coop {
 
             // footer
             Rect(X, Y + H - 40.0f, W, 1.0f, kLine);
-            Text(X + 28.0f, Y + H - 28.0f, 0.52f, kFaint, "Insert or Esc closes this menu");
-            Text(X + W - 28.0f - Size("Settings are saved to tlou2-coop.ini", 0.52f).x, Y + H - 28.0f, 0.52f, kFaint, "Settings are saved to tlou2-coop.ini");
+            Text(X + 28.0f, Y + H - 28.0f, 0.58f, kFaint, "Insert or Esc closes this menu");
+            Text(X + W - 28.0f - Size("Settings are saved to tlou2-coop.ini", 0.58f).x, Y + H - 28.0f, 0.58f, kFaint, "Settings are saved to tlou2-coop.ini");
 
             Pointer(g_mx, g_my);
 
