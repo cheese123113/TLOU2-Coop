@@ -830,6 +830,9 @@ namespace coop {
         // (each try reads every spawner: a ~0.2 s hitch)
         float      g_noSpawnerAt = -100.0f;
         size_t     g_noSpawnerLevels = 0;
+        // M3.111: the pop-up saying so -- once per set of loaded levels, at most every 2 minutes
+        float      g_noSpawnerFlashAt = -1000.0f;
+        size_t     g_noSpawnerFlashLevels = 0;
         float      g_badSpawnersSince = -100.0f;          // (g_badSpawners / IsBadSpawner: above PuppetSpawnerCandidates)
 
         // A freshly spawned partner copy (co-op partner or the F10 test copy) flickers for its first
@@ -1459,7 +1462,7 @@ namespace coop {
             float at = -100.0f;                            // when we were moved
             bool watching = false;                         // waiting to see whether ours starts
             uint64_t interact = 0;                         // M3.109: the object the friend used
-            int presses = 0;                               // M3.109: request-interact calls made
+            int presses = 0;                               // M3.111: 1 = interact-with was used
         } g_cutPull;
 
         void SamplePlayerPos()
@@ -1560,23 +1563,26 @@ namespace coop {
                         here == c.name ? "the same one" : "a DIFFERENT one");
                 }
                 // M3.109: a cutscene that starts from an interaction (a door) does not start by
-                // standing there -- use the same object the friend used, the way the button
-                // does: request-interact(player, object, #f, #f) (exe+1BB65D0: the player's
-                // interaction controller [process+0x4A8] -> vtable[0x30](object)). At 0.6 s
-                // after the move and once more at 1.8 s.
-                else if (c.interact && c.presses < 2 && g_clock - c.at > (c.presses ? 1.8f : 0.6f)) {
-                    ++c.presses;
+                // standing there -- use the same object the friend used. M3.111: request-interact
+                // (M3.109) only marks the object as wanted, the player still had to press the
+                // button. interact-with(character, object, #f) (exe+1BB4320) does what the button
+                // does: points the player's interaction controller ([process+0x4A8] -> vtable[0x10])
+                // at the object and sends the object the 'interact event. Once only (a second one
+                // during the door animation could break it), as soon as our own button prompt is
+                // for that object, or after 3 s anyway.
+                else if (c.interact && c.presses == 0 && g_clock - c.at > 0.6f) {
                     const uint64_t ours = DC::Call<"get-best-nearby-interactable">();
                     if (!ENTITY::DOES_EXIST(c.interact)) {
-                        TO1_LOG("[cutscene] the object the friend used (%016llX) is not here -> not pressed\n",
+                        TO1_LOG("[cutscene] the object the friend used (%016llX) is not here -> not used\n",
                             static_cast<unsigned long long>(c.interact));
-                        c.presses = 2;
+                        c.presses = 1;
                     }
-                    else {
-                        DC::Call<"request-interact">(SID("player"), c.interact, 0ull, 0ull);
-                        TO1_LOG("[cutscene] the cutscene did not start by standing there -> using the object the friend used: %016llX \"%s\" (try %d; our button prompt is for %016llX)\n",
-                            static_cast<unsigned long long>(c.interact), SidName(c.interact) ? SidName(c.interact) : "?", c.presses,
-                            static_cast<unsigned long long>(ours));
+                    else if (ours == c.interact || g_clock - c.at > 3.0f) {
+                        c.presses = 1;
+                        DC::Call<"interact-with">(SID("player"), c.interact, 0ull);
+                        TO1_LOG("[cutscene] the cutscene did not start by standing there -> using the object the friend used: %016llX \"%s\" (%.1f s after the move; our button prompt is for %016llX)\n",
+                            static_cast<unsigned long long>(c.interact), SidName(c.interact) ? SidName(c.interact) : "?",
+                            g_clock - c.at, static_cast<unsigned long long>(ours));
                     }
                 }
                 else if (g_clock - c.at > 6.0f) {
@@ -4461,6 +4467,12 @@ namespace coop {
             g_noSpawnerAt = g_clock;
             g_noSpawnerLevels = levels.size();
             TO1_LOG("[coop] no spawner left to try -> next try in 30 s, or sooner when other levels load\n");
+            if (levels.size() != g_noSpawnerFlashLevels || g_clock - g_noSpawnerFlashAt > 120.0f) {
+                g_noSpawnerFlashAt = g_clock;
+                g_noSpawnerFlashLevels = levels.size();
+                Flash("No NPC spawner to borrow here - that's why you can't see your partner in this area");
+                TO1_LOG("[coop] pop-up: no spawner here, the partner can't be shown\n");
+            }
         }
         return 0;
     }

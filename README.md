@@ -118,7 +118,7 @@ A missing `enemies` line counts as `local`.
 - **Cutscenes (testing):** when either player starts a cutscene, the other player is moved to
   where it started, so their own game plays the same cutscene (since M3.99, untested). For a
   cutscene that starts from an interaction, like opening a door, the other player's game uses
-  the same door for them (since M3.109, untested). You can turn
+  the same door for them (since M3.111, untested). You can turn
   this off in the menu (Join friend's cutscenes). While a cutscene plays, your partner's
   character and name tag are hidden on your screen (since M3.98). A cutscene that starts when
   you reach a new area before your partner (or while they are still loading) is paused at its
