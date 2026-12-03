@@ -631,8 +631,50 @@ namespace coop {
             // (M3.104 tried the story companions' spawners -- Dina, Jesse -- as a last resort:
             // the M3.105 test crashed the host's game right after a copy from "cd-flo-theater-1"
             // appeared. Removed in M3.106: never use companion spawners.)
-            if (!usableCount())
+            // M3.107 (safe areas -- no human enemies, no infected): other kinds of human "npc-"
+            // spawners (townsfolk, patrols, ...), each process type in turn, most common first.
+            // Never the story companions' kind: a type that any companion spawner uses (a name
+            // not starting "npc-" with art dina / jesse / ...) is skipped -- a copy from one
+            // crashed the host's game in the M3.105 test.
+            if (!usableCount()) {
+                static const char* kBuddyArt[] = { "dina", "jesse", "lev", "yara", "manny", "mel", "owen", "tommy", "joel", "ellie", "abby" };
+                std::vector<StringId64> buddyTypes;
+                for (const SpawnerInfo& s : all) {
+                    if (!s.type || s.name.rfind("npc-", 0) == 0) continue;
+                    bool art = false;
+                    for (const char* k : kBuddyArt) art |= s.art.rfind(k, 0) == 0;
+                    if (art && std::find(buddyTypes.begin(), buddyTypes.end(), s.type) == buddyTypes.end()) buddyTypes.push_back(s.type);
+                }
+                std::vector<std::pair<StringId64, int>> other;
+                for (const auto& v : votes)
+                    if (v.first != humanType && std::find(buddyTypes.begin(), buddyTypes.end(), v.first) == buddyTypes.end()) other.push_back(v);
+                std::sort(other.begin(), other.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+                size_t added = 0;
+                for (const auto& v : other)
+                    for (const SpawnerInfo& s : all)
+                        if (isHumanSpawner(s, v.first)) { out.push_back(s); ++added; }
+                TO1_LOG("[coop] no usable enemy spawner -- %zu other human NPC spawner candidates in %zu other type(s) (%zu companion type(s) left out)\n",
+                    added, other.size(), buddyTypes.size());
+            }
+            if (!usableCount()) {
                 TO1_LOG("[coop] no usable NPC spawner here -- the partner's character can't be shown in this area\n");
+                // M3.107: what this area has, once per set of loaded levels (for finding spawners
+                // in safe areas): every spawner that looks like a character
+                static size_t s_loggedFor = ~size_t(0);
+                size_t key = all.size();
+                for (const SpawnerInfo& s : all) key = key * 31 + static_cast<size_t>(s.sid);
+                if (key != s_loggedFor) {
+                    s_loggedFor = key;
+                    int n = 0;
+                    for (const SpawnerInfo& s : all) {
+                        if (!LooksLikeCharacter(s) || s.name.rfind("cp-", 0) == 0 || s.name.rfind("obj-", 0) == 0) continue;
+                        if (++n > 80) { TO1_LOG("[coop]   ... (more not listed)\n"); break; }
+                        TO1_LOG("[coop]   area spawner: \"%s\" type %016llX art \"%s\"%s\n", s.name.c_str(),
+                            static_cast<unsigned long long>(s.type), s.art.c_str(), IsBadSpawner(s.sid) ? " (its copy vanished)" : "");
+                    }
+                    TO1_LOG("[coop]   %d character spawner(s) listed of %zu spawners loaded\n", n, all.size());
+                }
+            }
         }
 
         // ---------------------------------------------------------------- guest save block
