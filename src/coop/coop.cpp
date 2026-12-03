@@ -411,6 +411,8 @@ namespace coop {
         uint8_t    LevelFlags(uintptr_t lvl) { uint8_t v = 0; SafeRead(lvl + kLvlFlags, &v, 1); return v; }
         StringId64 LevelNameSid(uintptr_t lvl) { StringId64 v = 0; SafeRead(lvl + kLvlNameSid, &v, 8); return v; }
         bool       LevelLoaded(uintptr_t lvl) { const uint32_t s = LevelState(lvl); return s == 0xB || s == 0xC; }
+        // M3.115: state C = the level is active; copies from a state B level's spawner are removed at once
+        bool       SpawnerActive(uintptr_t sp) { const uintptr_t l = SpawnerLevel(sp); return l && LevelState(l) == 0xC; }
 
         std::string LevelLabel(uintptr_t lvl)
         {
@@ -629,13 +631,19 @@ namespace coop {
             // M3.103: spawners whose copies vanish at once are skipped (IsBadSpawner, in
             // SpawnPartnerNpc); when no human one is left, the fallbacks below are added
             auto usableCount = [&]() { size_t n = 0; for (const SpawnerInfo& s : out) if (!IsBadSpawner(s.sid)) ++n; return n; };
+            // M3.115: copies from spawners whose level is in state B were removed by the game within
+            // 0.05 s every time (23 of 23 in the M3.113 test logs, e.g. after a checkpoint reload at
+            // the stairs before the bow); state C levels kept theirs. The fallbacks below are added
+            // unless a usable spawner sits in a state C level; SpawnPartnerNpc tries those first.
+            auto activeCount = [&]() { size_t n = 0; for (const SpawnerInfo& s : out) if (!IsBadSpawner(s.sid) && SpawnerActive(s.sp)) ++n; return n; };
             size_t humans = 0;
             if (humanType)
                 for (const SpawnerInfo& s : all)
                     if (isHumanSpawner(s, humanType)) { out.push_back(s); ++humans; }
-            const size_t humanUsable = usableCount();
-            TO1_LOG("[coop] %zu human NPC spawner candidates, %zu usable (type %016llX)\n", humans, humanUsable, static_cast<unsigned long long>(humanType));
-            if (!humanUsable) {
+            const size_t humanUsable = usableCount(), humanActive = activeCount();
+            TO1_LOG("[coop] %zu human NPC spawner candidates, %zu usable, %zu in an active level (type %016llX)\n", humans, humanUsable, humanActive,
+                static_cast<unsigned long long>(humanType));
+            if (!humanActive) {
                 // Fallback (Seattle's open-world hub loads only infected NPC spawners): borrow a
                 // humanoid INFECTED spawner. Infected are humans underneath, so a human look fits
                 // their skeleton; dogs and the big / deformed ones (clicker, bloater, shambler,
@@ -664,7 +672,7 @@ namespace coop {
                     for (const char* k : kNotHumanoid) bad |= (s.name.find(k) != std::string::npos || s.art.find(k) != std::string::npos);
                     if (!bad) { out.push_back(s); ++inf; }
                 }
-                TO1_LOG("[coop] no usable human NPC spawner -- fallback: %zu humanoid infected spawner candidates (type %016llX)\n",
+                TO1_LOG("[coop] no usable human NPC spawner in an active level -- fallback: %zu humanoid infected spawner candidates (type %016llX)\n",
                     inf, static_cast<unsigned long long>(infType));
             }
             // (M3.104 tried the story companions' spawners -- Dina, Jesse -- as a last resort:
@@ -675,7 +683,7 @@ namespace coop {
             // Never the story companions' kind: a type that any companion spawner uses (a name
             // not starting "npc-" with art dina / jesse / ...) is skipped -- a copy from one
             // crashed the host's game in the M3.105 test.
-            if (!usableCount()) {
+            if (!activeCount()) {
                 static const char* kBuddyArt[] = { "dina", "jesse", "lev", "yara", "manny", "mel", "owen", "tommy", "joel", "ellie", "abby" };
                 std::vector<StringId64> buddyTypes;
                 for (const SpawnerInfo& s : all) {
@@ -1516,6 +1524,14 @@ namespace coop {
             uint64_t echoObj = 0;                          // an object the sync itself used here
             float echoAt = -100.0f;
         } g_intPull;
+        // M3.115: objects our player used lately (a friend's door we already went through is not used again)
+        struct RecentUse { uint64_t obj = 0; float at = -100.0f; } g_usedRecent[8];
+        int g_usedRecentAt = 0;
+        bool UsedLately(uint64_t obj, float within)
+        {
+            for (const RecentUse& r : g_usedRecent) if (r.obj == obj && g_clock - r.at < within) return true;
+            return false;
+        }
 
         SafetyHookInline g_hkSendEvent;
         uintptr_t __fastcall hk_SendEvent(uintptr_t out, uintptr_t from, uint64_t msg, uintptr_t to,
@@ -1675,14 +1691,34 @@ namespace coop {
                 if (u == g_intPull.echoObj && g_clock - g_intPull.echoAt < 20.0f) {}   // the sync used it here
                 else if (CurrentTask(id) && PosBeforeCutscene(p, q)) {
                     g_used = UsedObj{ u, g_clock, id, p, q };
+                    g_usedRecent[g_usedRecentAt] = { u, g_clock }; g_usedRecentAt = (g_usedRecentAt + 1) % 8;
                     TO1_LOG("[interact] we used %016llX \"%s\" (part %016llX task %016llX)\n", static_cast<unsigned long long>(u),
                         SidName(u) ? SidName(u) : "?", static_cast<unsigned long long>(id.node), static_cast<unsigned long long>(id.task));
                 }
             }
+            // M3.115: when our own scripted scene (animated camera, outside combat) began
+            static float s_sceneSince = -1.0f;
+            if (!g_sceneHide.load(std::memory_order_relaxed)) s_sceneSince = -1.0f;
+            else if (s_sceneSince < 0.0f) s_sceneSince = g_clock;
             if (g_used.obj) {
                 TaskId id;
                 if (g_clock - g_used.at > 15.0f) {
                     g_used = UsedObj{};                    // an ordinary use (a drawer, a pickup): nothing to share
+                }
+                // M3.115 (M3.113 test: the store's exit door was not followed): its door animation is
+                // a 17 s scripted scene and the story part only changes after it, past the 15 s
+                // above. A scene of 4 s or more that starts within 3 s of using the object is told
+                // to the friend at once, with newTask == oldTask (short climbs / squeezes are skipped)
+                else if (!playing && s_sceneSince >= 0.0f && s_sceneSince - g_used.at < 3.0f && g_clock - s_sceneSince >= 4.0f &&
+                    CurrentTask(id) && id.task == g_used.task.task) {
+                    CoopInteractEvent e{};
+                    e.obj = g_used.obj; e.node = g_used.task.node; e.oldTask = g_used.task.task; e.newTask = g_used.task.task;
+                    e.pos[0] = g_used.p.x; e.pos[1] = g_used.p.y; e.pos[2] = g_used.p.z;
+                    e.rot[0] = g_used.q.x; e.rot[1] = g_used.q.y; e.rot[2] = g_used.q.z; e.rot[3] = g_used.q.w;
+                    net::session::SendEvent(NEVT_COOP_INTERACT, e);
+                    TO1_LOG("[interact] using %016llX started a scripted scene (%.1f s so far) -> told the friend\n",
+                        static_cast<unsigned long long>(e.obj), g_clock - s_sceneSince);
+                    g_used = UsedObj{};
                 }
                 else if (!playing && CurrentTask(id) && id.task && id.task != g_used.task.task) {
                     CoopInteractEvent e{};
@@ -1711,8 +1747,12 @@ namespace coop {
                 else if (!CurrentTask(id)) skip = "no story part here";
                 else if (id.node != e.node || id.task != e.oldTask) skip = "we are not in that story part (past it already, or elsewhere)";
                 else if (!ENTITY::DOES_EXIST(e.obj)) skip = "that object is not here";
+                else if (UsedLately(e.obj, 120.0f)) skip = "we used it ourselves already";
+                else if (e.newTask == e.oldTask && g_sceneHide.load(std::memory_order_relaxed)) skip = "a scripted scene plays here";
+                else if (e.newTask == e.oldTask && DC::Call<"player-in-combat?">() != 0) skip = "we are in a fight";
                 if (skip) {
-                    TO1_LOG("[interact] the friend used %016llX and went on -> not followed: %s\n", static_cast<unsigned long long>(e.obj), skip);
+                    TO1_LOG("[interact] the friend used %016llX%s -> not followed: %s\n", static_cast<unsigned long long>(e.obj),
+                        e.newTask == e.oldTask ? " (a scripted scene)" : " and went on", skip);
                 }
                 else {
                     const Vector3 p{ e.pos[0], e.pos[1], e.pos[2] };
@@ -1721,9 +1761,10 @@ namespace coop {
                     const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
                     if (d > 2.0f) TeleportPlayer(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] });
                     r.stage = 1; r.at = g_clock;
-                    Flash("Your friend went on - following them");
-                    TO1_LOG("[interact] the friend used %016llX \"%s\" and went on -> %s (%.1f m away)\n", static_cast<unsigned long long>(e.obj),
-                        SidName(e.obj) ? SidName(e.obj) : "?", d > 2.0f ? "moved there" : "already there", d);
+                    Flash(e.newTask == e.oldTask ? "Your friend opened the way - following them" : "Your friend went on - following them");
+                    TO1_LOG("[interact] the friend used %016llX \"%s\"%s -> %s (%.1f m away)\n", static_cast<unsigned long long>(e.obj),
+                        SidName(e.obj) ? SidName(e.obj) : "?", e.newTask == e.oldTask ? " (a scripted scene)" : " and went on",
+                        d > 2.0f ? "moved there" : "already there", d);
                 }
             }
             if (r.stage == 1) {
@@ -1741,8 +1782,10 @@ namespace coop {
             }
             else if (r.stage == 2) {
                 TaskId id;
-                if (playing || (CurrentTask(id) && id.task && id.task != r.e.oldTask)) {
-                    TO1_LOG("[interact] followed the friend: %s %.1f s after using the object\n", playing ? "a cutscene started" : "new story part", g_clock - r.at);
+                const bool sceneHere = r.e.newTask == r.e.oldTask && g_sceneHide.load(std::memory_order_relaxed);   // M3.115
+                if (playing || sceneHere || (CurrentTask(id) && id.task && id.task != r.e.oldTask)) {
+                    TO1_LOG("[interact] followed the friend: %s %.1f s after using the object\n",
+                        playing ? "a cutscene started" : sceneHere ? "the scripted scene started" : "new story part", g_clock - r.at);
                     r.stage = 0;
                 }
                 else if (g_clock - r.at > 15.0f) {
@@ -1806,7 +1849,10 @@ namespace coop {
                     const bool cam = DC::Call<"is-camera-animated?">() != 0;
                     camOn = cam;
                     const bool combat = cam && DC::Call<"player-in-combat?">() != 0;
-                    scene = cam && !combat;
+                    // M3.115: a scene that started outside combat stays hidden to its end, even when
+                    // the game counts combat as on partway (the drop-down into Hillcrest's first
+                    // human fight: in combat 8 s into the 17 s scene, M3.113 test)
+                    scene = cam && (s_scene || !combat);
                     if (cam != s_cam || scene != s_scene) {
                         if (cam && !s_cam) s_camAt = g_clock;
                         TO1_LOG("[scene] animated camera %s%s -> the partner's character is %s\n", cam ? "on" : "off",
@@ -4646,6 +4692,8 @@ namespace coop {
         const ULONGLONG startMs = GetTickCount64();       // M3.110: logged -- each try reads every spawner
         std::vector<SpawnerInfo> cands;
         PuppetSpawnerCandidates(cands);
+        // M3.115: spawners in an active (state C) level first -- state B ones lose their copy at once
+        std::stable_partition(cands.begin(), cands.end(), [](const SpawnerInfo& s) { return SpawnerActive(s.sp); });
         const StringId64 lookSid = (look && look[0]) ? ToStringId64(look) : 0;
 
         int tried = 0;

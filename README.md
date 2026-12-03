@@ -120,10 +120,11 @@ A missing `enemies` line counts as `local`.
   cutscene that starts from an interaction, like opening a door, the other player's game uses
   the same door for them (since M3.111). When a player goes on through a scripted door or
   button that plays no cutscene (the story moves to its next part), the other player is moved
-  there and uses it too, if they are still in that part (since M3.112, untested). You can turn
+  there and uses it too, if they are still in that part (since M3.112). The same goes for a door
+  that plays a scripted scene of 4 s or more, like Hillcrest's store exit (since M3.115). You can turn
   this off in the menu (Join friend's cutscenes). While a cutscene plays, your partner's
   character and name tag are hidden on your screen (since M3.98), also in short scripted scenes
-  where the camera moves by itself, outside combat (since M3.113). A cutscene that starts when
+  where the camera moves by itself, if they start outside combat (since M3.113). A cutscene that starts when
   you reach a new area before your partner (or while they are still loading) is paused at its
   start until it starts on their screen too, so you watch it together (since M3.105, at most
   45 s; Esc plays it on right away).
