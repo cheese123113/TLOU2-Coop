@@ -210,6 +210,40 @@ static void NotePluginDropped(int chan, uint64_t sid)
     }
 }
 
+// M3.100 scripted-scene log: the game's scripted scenes with button prompts ("IGCs", names
+// igc-...) play as animation clips on the player, not through the cutscene system. Any clip of
+// the local player's captured list whose name id is in this table is published with the time
+// it was seen; coop.cpp (TickIgcLog, game thread) logs when one starts / changes / ends.
+struct IgcName { uint64_t id; const char* name; };
+static const IgcName kIgcNames[] = {
+#include "igc-names.inc"
+};
+static volatile long long g_igcSeenId = 0;
+static volatile long g_igcSeenMs = 0;
+static const IgcName* FindIgc(uint64_t id)
+{
+    size_t lo = 0, hi = sizeof(kIgcNames) / sizeof(kIgcNames[0]);
+    while (lo < hi) {
+        const size_t mid = (lo + hi) / 2;
+        if (kIgcNames[mid].id < id) lo = mid + 1; else hi = mid;
+    }
+    return (lo < sizeof(kIgcNames) / sizeof(kIgcNames[0]) && kIgcNames[lo].id == id) ? &kIgcNames[lo] : nullptr;
+}
+uint64_t NetTakeLocalIgc(long* ageMs, const char** name)
+{
+    const uint64_t id = static_cast<uint64_t>(g_igcSeenId);
+    *ageMs = id ? g_nowMs - g_igcSeenMs : 1 << 30;
+    const IgcName* e = id ? FindIgc(id) : nullptr;
+    *name = e ? e->name : "?";
+    return id;
+}
+static inline void NoteIgcClip(uint64_t id)
+{
+    if (!id || !FindIgc(id)) return;
+    _InterlockedExchange64(&g_igcSeenId, static_cast<long long>(id));
+    _InterlockedExchange(&g_igcSeenMs, g_nowMs);
+}
+
 void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxChan* ch) {
     const int tsChan = (ch == nullptr) ? 0 : 1;           // 0 = the player, 1 = an enemy channel
     uint32_t tlClips = 0, tlEmpties = 0;
@@ -253,6 +287,7 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
             if (tsChan == 0 && San(p)) {
                 const uint64_t raw0 = Rd<uint64_t>(p + ANIM_NAMEID);
                 for (uint64_t pm : kPlantMineAnims) if (pm == raw0) { tlPlant = true; break; }
+                NoteIgcClip(raw0);                             // M3.100 scripted-scene log
             }
             // ND resolves the ANIM OVERLAY before reading the identity (0x1409E27E1), so their
             // wire carries the post-overlay anim. Shipping the raw pointer's fields instead is
@@ -265,8 +300,10 @@ void CaptureLocalList(uintptr_t a3, uint32_t cursorIn, uint32_t cursorOut, TxCha
                 if (San(r)) p = r;
             }
             uint64_t  nameId = San(p) ? Rd<uint64_t>(p + ANIM_NAMEID) : 0;
-            if (tsChan == 0 && nameId)
+            if (tsChan == 0 && nameId) {
                 for (uint64_t pm : kPlantMineAnims) if (pm == nameId) { tlPlant = true; break; }
+                NoteIgcClip(nameId);
+            }
             memcpy(&out[o], &t[i], (size_t)sz * 4);
             if (nameId && sz == 6) {
                 // wire form: 7 dwords, the engine's own d1 kept in d6 (d1 then carries the skelId)

@@ -1446,6 +1446,47 @@ namespace coop {
             }
         }
 
+        // ---------------------------------------------------------------- scripted scenes (M3.100)
+        // Logging only. The scripted scenes with button prompts (struggles, boss moves, story
+        // moments: "IGCs", names igc-...) are animation clips on the player, not cutscenes. Our
+        // animation capture (anim-tx.cpp, runs in a co-op session) spots any clip from the game's
+        // igc- name list; here we log when one starts, changes (e.g. to its -fail- version) and
+        // ends, whether the cutscene system counted it as a cutscene, the story part, our
+        // health and where we stood -- so a test shows how these scenes have to be shared.
+        void TickIgcLog()
+        {
+            static uint64_t    s_cur = 0;
+            static const char* s_name = "";
+            static float       s_since = 0.0f, s_last = 0.0f;
+            static bool        s_noted = false;
+            if (!net::session::IsRunning()) { s_cur = 0; return; }
+            if (!s_noted) { s_noted = true; TO1_LOG("[igc] scripted-scene log is on (igc- clips on our player, co-op only)\n"); }
+            long age = 0;
+            const char* name = "?";
+            const uint64_t id = NetTakeLocalIgc(&age, &name);
+            const bool live = id && age >= 0 && age < 400;
+            if (live && id != s_cur) {
+                TaskId t;
+                const bool haveTask = CurrentTask(t);
+                const Vector3 p = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                if (s_cur)
+                    TO1_LOG("[igc] changed: %s -> %s (%016llX) after %.1f s\n", s_name, name, static_cast<unsigned long long>(id), g_clock - s_since);
+                else
+                    TO1_LOG("[igc] started: %s (%016llX) | cutscene system: %s | task %016llX / %016llX | health %.0f | at %.1f %.1f %.1f | %s\n",
+                        name, static_cast<unsigned long long>(id), g_cutscenePlaying.load(std::memory_order_relaxed) ? "yes" : "no",
+                        static_cast<unsigned long long>(haveTask ? t.node : 0), static_cast<unsigned long long>(haveTask ? t.task : 0),
+                        ENTITY::GET_HEALTH(SID("player")), p.x, p.y, p.z, net::session::IsHost() ? "host" : "joined");
+                s_cur = id; s_name = name; s_since = g_clock;
+            }
+            if (live) s_last = g_clock;
+            if (s_cur && g_clock - s_last > 0.5f) {
+                const bool alive = ENTITY::DOES_EXIST(SID("player")) && ENTITY::GET_HEALTH(SID("player")) > 0.0f;
+                TO1_LOG("[igc] ended: %s after %.1f s | %s | cutscene system: %s\n", s_name, g_clock - s_since,
+                    alive ? "we are alive" : "we are DEAD (failed?)", g_cutscenePlaying.load(std::memory_order_relaxed) ? "yes" : "no");
+                s_cur = 0;
+            }
+        }
+
         // ---------------------------------------------------------------- Steam friend lobby
         // Channel 1 carries two one-byte messages. 'Q' = "is anyone hosting?" (joiner -> each
         // friend in this game), 'H' = "I am hosting" (host -> each friend in this game, every 2 s,
@@ -3231,6 +3272,7 @@ namespace coop {
         TickGuestLife();
         TickJoinStealth();
         TickCutsceneCollision();
+        TickIgcLog();
         TickGodMode();
         TickPendingHurts();
         TickPlacedItems();
