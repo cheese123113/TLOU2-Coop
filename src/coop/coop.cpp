@@ -534,6 +534,10 @@ namespace coop {
         // NPC spawners: level designers name them "npc-..." and they share one process type
         // (0x99ABC3A158822080 in the Seattle levels). The type is learned from the "npc-" names
         // so other chapters work too. Human NPCs come first (closest skeleton to the player).
+        // M3.103: spawners whose partner copy vanished right after the spawn (see OnPartnerPuppetLostWithLevel)
+        std::vector<StringId64> g_badSpawners;
+        bool IsBadSpawner(StringId64 s) { return std::find(g_badSpawners.begin(), g_badSpawners.end(), s) != g_badSpawners.end(); }
+
         bool IsInfectedArt(const std::string& a)
         {
             static const char* kInf[] = { "infected", "clicker", "runner", "stalker", "shambler", "bloater", "rattler", "dog" };
@@ -570,7 +574,16 @@ namespace coop {
             }
             StringId64 humanType = 0; int best = 0;
             for (auto& v : votes) if (v.second > best) { best = v.second; humanType = v.first; }
-            if (!humanType) {
+            // M3.103: human spawners whose copies vanish at once are skipped (IsBadSpawner); when
+            // none is left, the infected fallback below is used as if there were no human type
+            bool humanUsable = false;
+            if (humanType)
+                for (const SpawnerInfo& s : all)
+                    if (s.sid && s.type == humanType && s.name.rfind("npc-", 0) == 0 && isPersonArt(s.art) &&
+                        !IsInfectedArt(s.name) && s.name.find("dog") == std::string::npos && !IsBadSpawner(s.sid)) { humanUsable = true; break; }
+            if (humanType && !humanUsable)
+                TO1_LOG("[coop] every human NPC spawner here lost its copy at once -> trying humanoid infected spawners\n");
+            if (!humanUsable) {
                 // Fallback (Seattle's open-world hub loads only infected NPC spawners): borrow a
                 // humanoid INFECTED spawner. Infected are humans underneath, so a human look fits
                 // their skeleton; dogs and the big / deformed ones (clicker, bloater, shambler,
@@ -703,6 +716,16 @@ namespace coop {
         int   g_spawnFails = 0;
         float g_clock = 0.0f;
         bool  g_hooksOn = false;
+        std::atomic<bool> g_cutscenePlaying{ false };     // M3.98: a cutscene plays on our screen (TickCutsceneCollision)
+
+        // M3.103: a spawner whose partner copy vanished right after the spawn (M3.102 test:
+        // "npc-res-store-reinf-2" in Hillcrest -- every copy gone within 10 ms, a new try every
+        // 3 s, the 0.2 s spawn each time = steady stutter, and nobody saw the other). It is not
+        // used again; the list is forgotten after 2 minutes (levels change).
+        StringId64 g_lastSpawnSpawner = 0;
+        std::string g_lastSpawnName;
+        float      g_lastSpawnAt = -100.0f;
+        float      g_badSpawnersSince = -100.0f;          // (g_badSpawners / IsBadSpawner: above PuppetSpawnerCandidates)
 
         // A freshly spawned partner copy (co-op partner or the F10 test copy) flickers for its first
         // ~12 s -- its pelvis is bent for single frames after the animation is done, then it settles
@@ -772,6 +795,8 @@ namespace coop {
             coop::enemies::Reset(); coop::logshare::Reset();
             coop::world::Reset();
             g_lastSpawnTry = -100.0f;
+            g_badSpawners.clear();
+            g_lastSpawnSpawner = 0;
 
             if (w == Want::Host) {
                 TO1_LOG("[coop] F7: hosting (Steam friends + UDP 7777)\n");
@@ -946,6 +971,7 @@ namespace coop {
             const uint64_t diff = DC::Call<"get-difficulty">();
             e.difficulty = diff <= 0xFE ? static_cast<uint8_t>(diff) : 0xFF;
             e.flags = g_cfg.friendlyFire ? kCoopWhereFriendlyFire : 0;
+            if (g_cutscenePlaying.load(std::memory_order_relaxed)) e.flags |= kCoopWhereHostInCutscene;   // M3.103
             static uint64_t s_loggedDiff = ~0ull;
             if (diff != s_loggedDiff) { s_loggedDiff = diff; TO1_LOG("[coop] host difficulty = %llu\n", static_cast<unsigned long long>(diff)); }
             net::session::SendEvent(NEVT_COOP_WHERE, e);
@@ -1072,6 +1098,28 @@ namespace coop {
                     TO1_LOG("[coop] the host reached our chapter part -> placing next to them\n");
                 }
             }
+            // M3.103: still joining (never placed next to the host yet) while a cutscene plays on
+            // the host's screen: wait. Loading the host's task now starts that cutscene from the
+            // beginning for us alone (M3.102 test); once it ends the host is on the next task.
+            {
+                static bool s_waitNoted = false;
+                const bool joining = g_where.placedNode == 0;
+                const bool hostCut = (g_where.w.flags & kCoopWhereHostInCutscene) != 0;
+                const bool wantLoad = (inPart && g_where.forceReload && g_where.joinReload)
+                    || (!inPart && (!g_where.loadIssued || g_clock - g_where.loadAt > 60.0f));
+                if (joining && hostCut && wantLoad) {
+                    if (!s_waitNoted) {
+                        s_waitNoted = true;
+                        TO1_LOG("[coop] the host is watching a cutscene -> joining when it ends\n");
+                        Flash("Your friend is watching a cutscene - joining when it ends...");
+                    }
+                    return;
+                }
+                if (s_waitNoted && !hostCut) {
+                    s_waitNoted = false;
+                    TO1_LOG("[coop] the host's cutscene ended -> joining now\n");
+                }
+            }
             if (inPart && g_where.forceReload) {
                 // The host died or reloaded a checkpoint: its world reset, so reload ours too
                 // (the enemy reconcile then matches the host's enemies again).
@@ -1136,7 +1184,8 @@ namespace coop {
             // In the host's part: once the level has settled, stand 1.2 m beside the host.
             // M3.81: until then and for 3 s after, enemies cannot see us (time to get our bearings)
             if (!g_where.placed) g_joinHideUntil = g_clock + 3.0f;
-            if (!g_where.placed && g_clock - g_where.playerSince > 3.0f) {
+            // M3.103: never moved while a cutscene plays on our screen (M3.102: placed mid-cutscene)
+            if (!g_where.placed && g_clock - g_where.playerSince > 3.0f && !g_cutscenePlaying.load(std::memory_order_relaxed)) {
                 g_where.placed = true;
                 g_where.placedNode = cur.node;
                 const Vector3 p{ g_where.w.pos[0] + 1.2f, g_where.w.pos[1], g_where.w.pos[2] };
@@ -1332,6 +1381,12 @@ namespace coop {
                 TO1_LOG("[cutscene] it started here because we were moved for it -> not sent back\n");
                 return;
             }
+            // M3.103: a joined player not yet placed next to the host: the cutscene comes from
+            // the join's load (the host saw it already) -- never pull the host into it
+            if (!net::session::IsHost() && !g_where.placed && g_where.placedNode == 0) {
+                TO1_LOG("[cutscene] started while we are still joining -> not sent to the friend\n");
+                return;
+            }
             CoopCutsceneEvent e{};
             TaskId id;
             Vector3 p; Quaternion q;
@@ -1394,8 +1449,7 @@ namespace coop {
         // M3.98 (cutscene step 2): while a cutscene plays on our screen the partner's character
         // is hidden there -- hide-object-for-one-frame(object) (exe+D4B040: one object argument,
         // its vtable[0x980]) every frame, so it comes back by itself the moment we stop calling
-        // it -- and its name tag is not drawn.
-        std::atomic<bool> g_cutscenePlaying{ false };
+        // it -- and its name tag is not drawn. (g_cutscenePlaying is declared near the top.)
 
         void TickCutsceneCollision()
         {
@@ -4043,6 +4097,24 @@ namespace coop {
 
     void OnPartnerPuppetLostWithLevel()
     {
+        // M3.103: gone within 2 s of its spawn = the spawner's NPC is removed by the level (not a
+        // reload): never use that spawner again for a while, back off the retries, and do not
+        // read it as the host restarting (M3.102: that reloaded the joined player mid-cutscene)
+        if (g_lastSpawnSpawner && g_clock - g_lastSpawnAt < 2.0f) {
+            if (!IsBadSpawner(g_lastSpawnSpawner)) {
+                if (g_badSpawners.empty()) g_badSpawnersSince = g_clock;
+                g_badSpawners.push_back(g_lastSpawnSpawner);
+                TO1_LOG("[coop] the partner's character from \"%s\" vanished %.2f s after it appeared -> that spawner is not used again (%zu skipped)\n",
+                    g_lastSpawnName.c_str(), g_clock - g_lastSpawnAt, g_badSpawners.size());
+            }
+            g_lastSpawnSpawner = 0;
+            ++g_spawnFails;
+            // next try with another spawner: in about 1 s for the first three, then every 10 s
+            // (each try is a ~0.2 s hitch while the spawners are read)
+            g_lastSpawnTry = g_clock - (g_badSpawners.size() <= 3 ? 2.0f : -7.0f);
+            return;
+        }
+        g_lastSpawnSpawner = 0;
         if (!net::session::IsHost()) return;
         const uint64_t nowMs = GetTickCount64();
         g_puppetLostAtMs = nowMs;
@@ -4077,6 +4149,10 @@ namespace coop {
         constexpr uintptr_t kSpFlags0 = 0x80, kSpFlags1 = 0x81;
         constexpr uint8_t   kDisabled = 0x08, kMultiSpawn = 0x10;
 
+        if (!g_badSpawners.empty() && g_clock - g_badSpawnersSince > 120.0f) {
+            TO1_LOG("[coop] forgetting %zu spawner(s) that lost their copy (2 minutes passed)\n", g_badSpawners.size());
+            g_badSpawners.clear();
+        }
         std::vector<SpawnerInfo> cands;
         PuppetSpawnerCandidates(cands);
         if (cands.empty()) {
@@ -4089,6 +4165,7 @@ namespace coop {
             uint8_t f0 = 0, f1 = 0;
             if (!SafeRead(s.sp + kSpFlags0, &f0, 1) || !SafeRead(s.sp + kSpFlags1, &f1, 1)) continue;
             if (f0 & kDisabled) continue;
+            if (IsBadSpawner(s.sid)) continue;             // M3.103: its copies vanish at once
             if (tried++ >= 8) break;
 
             const bool setBit = !(f1 & kMultiSpawn);
@@ -4103,7 +4180,11 @@ namespace coop {
                 s.name.c_str(), s.art.c_str(), look ? look : "", f0, f1, static_cast<unsigned long long>(npc),
                 npc ? (withLook ? " (with look)" : " (spawner's own look)") : "",
                 reused ? " WARNING: reused the level's own NPC" : (npc ? " (new copy)" : ""));
-            if (npc) { if (kHideNewCopies) HideNewCopy(npc); return npc; }
+            if (npc) {
+                if (kHideNewCopies) HideNewCopy(npc);
+                g_lastSpawnSpawner = s.sid; g_lastSpawnName = s.name; g_lastSpawnAt = g_clock;
+                return npc;
+            }
         }
         TO1_LOG("[coop] partner spawn: all %d tries failed (at %.1f %.1f %.1f)\n", tried, pos.x, pos.y, pos.z);
         return 0;
