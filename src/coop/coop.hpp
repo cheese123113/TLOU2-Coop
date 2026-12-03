@@ -27,6 +27,8 @@ namespace coop {
 
     // M3.99 NEVT_COOP_CUTSCENE: the partner's game started a cutscene -> move there so ours does too.
     void OnCutscene(uint8_t senderSlot, const uint8_t* data, uint8_t size);
+    // M3.105 NEVT_COOP_PART: the partner's chapter part and cutscene (for the cutscene hold).
+    void OnPart(uint8_t senderSlot, const uint8_t* data, uint8_t size);
 
     // The playable character of the current story day ("abby" on Abby's days, else "ellie").
     const char* LocalCharacterLook();

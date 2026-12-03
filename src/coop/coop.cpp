@@ -742,6 +742,10 @@ namespace coop {
         float g_clock = 0.0f;
         bool  g_hooksOn = false;
         std::atomic<bool> g_cutscenePlaying{ false };     // M3.98: a cutscene plays on our screen (TickCutsceneCollision)
+        // M3.105 cutscene hold (TickCutsceneHold): our cutscene is paused at its start until the
+        // partner's starts too; and the partner's chapter part / cutscene (NEVT_COOP_PART)
+        bool g_cutHoldActive = false;
+        struct PartnerPart { bool known = false; float at = -100.0f; StringId64 node = 0; uint64_t cin = 0; } g_partnerPart;
 
         // M3.103: a spawner whose partner copy vanished right after the spawn (M3.102 test:
         // "npc-res-store-reinf-2" in Hillcrest -- every copy gone within 10 ms, a new try every
@@ -1186,6 +1190,8 @@ namespace coop {
                             static_cast<unsigned long long>(cur.node), kAheadWait);
                         Flash("You reached the next chapter first - waiting for the host...");
                     }
+                    // M3.105: our cutscene waits (paused) for the host to reach it: keep waiting
+                    if (g_cutHoldActive) g_where.aheadSince = g_clock;
                     if (g_clock - g_where.aheadSince < kAheadWait) return;
                     g_where.aheadSince = -1.0f;
                     TO1_LOG("[coop] the host did not follow into the next part -> back to the host\n");
@@ -2994,6 +3000,104 @@ namespace coop {
             }
         }
 
+        // ---------------------------------------------------------------- cutscene hold (M3.105)
+        // A chapter part often starts with a cutscene. The player who gets there first used to
+        // watch it alone, and the other one -- loaded in by the where-sync 15-20 s later -- saw it
+        // from the start, out of step. Now: a cutscene that starts while the partner is in
+        // ANOTHER chapter part (or loading) is paused at its start (the game's own pause, pressed
+        // through the "pause" command check like the co-op menu does) until the partner's game
+        // reports the same cutscene playing in the same part (NEVT_COOP_PART), then both go on.
+        // At most 45 s; never while the co-op menu is open; off with "Join friend's cutscenes".
+        void SendPart(bool force)
+        {
+            static float s_next = 0.0f;
+            static StringId64 s_node = 0;
+            static uint64_t s_cin = 0;
+            if (!net::session::IsRunning() || !net::session::IsConnected()) { s_node = 0; s_cin = 0; return; }
+            TaskId id;
+            const StringId64 node = (ENTITY::DOES_EXIST(SID("player")) && CurrentTask(id)) ? id.node : 0;
+            const uint64_t cin = g_cutscenePlaying.load(std::memory_order_relaxed) ? CurrentCutsceneName() : 0;
+            if (!force && g_clock < s_next && node == s_node && cin == s_cin) return;
+            s_next = g_clock + 1.0f;
+            s_node = node; s_cin = cin;
+            CoopPartEvent e{ node, cin };
+            net::session::SendEvent(NEVT_COOP_PART, e);
+        }
+
+        void TickCutsceneHold()
+        {
+            enum class Hold { None, Requesting, Holding, Releasing };
+            static Hold      s_hold = Hold::None;
+            static ULONGLONG s_at = 0;                     // real time: the game clock stops while paused
+            static uint64_t  s_cin = 0;
+            static int       s_presses = 0;
+            static float     s_nextNote = 0.0f;
+            static bool      s_wasPlaying = false;
+            const bool playing = g_cutscenePlaying.load(std::memory_order_relaxed);
+            const bool connected = net::session::IsRunning() && net::session::IsConnected();
+            const bool paused = TIME::IS_GAME_PAUSED();
+            const ULONGLONG ms = GetTickCount64() - s_at;
+            const bool partnerFresh = g_partnerPart.known && g_clock - g_partnerPart.at < 5.0f;
+            auto release = [&](const char* why) {
+                TO1_LOG("[cutscene] hold: %s -> going on\n", why);
+                s_hold = Hold::Releasing;
+                s_at = GetTickCount64();
+                s_presses = 0;
+            };
+
+            // a cutscene just started here
+            if (playing && !s_wasPlaying && s_hold == Hold::None && connected && g_cfg.cutscenePull
+                && !g_menuOpen.load() && g_menuPause == MenuPause::None && !paused) {
+                TaskId id;
+                const uint64_t cin = CurrentCutsceneName();
+                const bool joining = !net::session::IsHost() && g_where.placedNode == 0;
+                const float frame = std::bit_cast<float>(static_cast<uint32_t>(DC::Call<"cinematic-get-current-frame">()));
+                if (cin && !joining && frame < 45.0f && CurrentTask(id) && partnerFresh
+                    && g_partnerPart.node != id.node && g_partnerPart.cin != cin) {
+                    s_hold = Hold::Requesting;
+                    s_at = GetTickCount64();
+                    s_cin = cin;
+                    g_injectPauseOnce.store(true);
+                    s_nextNote = 0.0f;
+                    TO1_LOG("[cutscene] hold: %016llX started here (frame %.0f) while the friend is %s -> pausing it until theirs starts\n",
+                        static_cast<unsigned long long>(cin), frame,
+                        g_partnerPart.node ? "in another chapter part" : "loading");
+                }
+            }
+            s_wasPlaying = playing;
+
+            switch (s_hold) {
+            case Hold::Requesting:
+                if (paused) { s_hold = Hold::Holding; s_at = GetTickCount64(); TO1_LOG("[cutscene] hold: paused\n"); }
+                else if (ms > 1500) { s_hold = Hold::None; g_injectPauseOnce.store(false); TO1_LOG("[cutscene] hold: the game did not pause (pause press not taken) -> plays on\n"); }
+                break;
+            case Hold::Holding:
+                if (!paused) { s_hold = Hold::None; TO1_LOG("[cutscene] hold: the game was unpaused (by you) -> plays on\n"); break; }
+                if (!connected) { release("the friend left"); break; }
+                if (partnerFresh && g_partnerPart.cin == s_cin) { release("the same cutscene started on the friend's screen"); break; }
+                if (ms > 45000) { release("45 s passed"); Flash("Your friend did not get here - the cutscene plays on"); break; }
+                if (g_clock >= s_nextNote) { s_nextNote = g_clock + 4.0f; Flash("Waiting for your friend to reach this cutscene..."); }
+                break;
+            case Hold::Releasing:
+                if (!paused) {
+                    TO1_LOG("[cutscene] hold: resumed (%llu ms)\n", static_cast<unsigned long long>(ms));
+                    s_hold = Hold::None;
+                }
+                else if ((s_presses == 0 && ms > 50) || (s_presses == 1 && ms > 1200)) {
+                    g_injectPause.store(2);
+                    ++s_presses;
+                }
+                else if (ms > 2500) {
+                    TO1_LOG("[cutscene] hold: the game is still paused -- its pause menu is open, Esc resumes\n");
+                    Flash("Press Esc to go on with the cutscene");
+                    s_hold = Hold::None;
+                }
+                break;
+            default: break;
+            }
+            g_cutHoldActive = s_hold != Hold::None;
+        }
+
         void TickMenu(bool focused)
         {
             // M3.88: a second after closing, check the game menu we hid really came back
@@ -3419,6 +3523,8 @@ namespace coop {
         TickJoinStealth();
         TickCutsceneCollision();
         TickIgcLog();
+        SendPart(false);        // M3.105: our chapter part + cutscene -> the partner
+        TickCutsceneHold();     // M3.105: a cutscene waits at its start for the partner
         TickGodMode();
         TickPendingHurts();
         TickPlacedItems();
@@ -3473,6 +3579,21 @@ namespace coop {
         memcpy(&g_cutPull.e, data, sizeof(CoopCutsceneEvent));
         g_cutPull.recvAt = g_clock;
         g_cutPull.pending = true;                          // handled on the next tick (TickCutscenePull)
+    }
+
+    void OnPart(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        (void)senderSlot;
+        if (size < sizeof(CoopPartEvent)) return;
+        CoopPartEvent e;
+        memcpy(&e, data, sizeof(e));
+        if (g_partnerPart.known && (e.cin != g_partnerPart.cin) && e.cin)
+            TO1_LOG("[cutscene] the friend's screen: cutscene %016llX playing (part %016llX)\n",
+                static_cast<unsigned long long>(e.cin), static_cast<unsigned long long>(e.node));
+        g_partnerPart.known = true;
+        g_partnerPart.at = g_clock;
+        g_partnerPart.node = static_cast<StringId64>(e.node);
+        g_partnerPart.cin = e.cin;
     }
 
     void OnWhere(uint8_t senderSlot, const uint8_t* data, uint8_t size)
