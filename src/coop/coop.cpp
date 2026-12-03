@@ -216,6 +216,13 @@ namespace coop {
             __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         }
 
+        bool SafeWrite64(uintptr_t addr, uint64_t v)
+        {
+            if (!Readable(addr, 8, true)) return false;
+            __try { *reinterpret_cast<volatile uint64_t*>(addr) = v; return true; }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
         bool UnitQuat(const float* q)
         {
             for (int i = 0; i < 4; ++i) if (!(q[i] == q[i]) || q[i] < -1.01f || q[i] > 1.01f) return false;
@@ -381,6 +388,64 @@ namespace coop {
         }
 
         StringId64 SpawnerSid(uintptr_t sp) { StringId64 v = 0; SafeRead(sp + kSpNameSid, &v, 8); return v; }
+
+        const char* SidName(StringId64 sid);   // below
+
+        // ---- M3.108: which level a spawner's NPC belongs to (read from the exe, build 4188655) ----
+        // FUN_141bc5290 (the spawner spawn behind spawn-entity-at-with-look) creates the process,
+        // then calls process->vtable[0x118](process, level) with level = [spawner+0x88] (unless
+        // the spawner has an "associate-with-level" tag). get-spawner-level reads the same
+        // pointer; the level's name hash is at level+0x50. Level state (u32 at level+0x40):
+        // 0xB / 0xC = loaded (is-level-fully-spawned? -> FUN_141e9dd90 also wants 0xC when
+        // level+0x2 bit 0 is set), 1..10 = still loading. A spawner's own NPC is alive when
+        // [[spawner+0x60]+0x8] is a process whose id (+0x94) matches [spawner+0x68] -- the same
+        // test FUN_140d606d0 does before it reuses that NPC.
+        constexpr uintptr_t kLvlFlags = 0x02, kLvlState = 0x40, kLvlNameSid = 0x50;
+        constexpr uintptr_t kSpLevel = 0x88, kSpProcHandle = 0x60, kSpProcId = 0x68, kProcId = 0x94;
+
+        uintptr_t  SpawnerLevel(uintptr_t sp) { return ReadPtr(sp + kSpLevel); }
+        uint32_t   LevelState(uintptr_t lvl) { uint32_t v = 0; SafeRead(lvl + kLvlState, &v, 4); return v; }
+        uint8_t    LevelFlags(uintptr_t lvl) { uint8_t v = 0; SafeRead(lvl + kLvlFlags, &v, 1); return v; }
+        StringId64 LevelNameSid(uintptr_t lvl) { StringId64 v = 0; SafeRead(lvl + kLvlNameSid, &v, 8); return v; }
+        bool       LevelLoaded(uintptr_t lvl) { const uint32_t s = LevelState(lvl); return s == 0xB || s == 0xC; }
+
+        bool SpawnerNpcAlive(uintptr_t sp)
+        {
+            uint32_t id = 0;
+            if (!SafeRead(sp + kSpProcId, &id, 4) || !id) return false;
+            const uintptr_t h = ReadPtr(sp + kSpProcHandle);
+            const uintptr_t proc = h ? ReadPtr(h + 0x8) : 0;
+            uint32_t pid = 0;
+            return proc && SafeRead(proc + kProcId, &pid, 4) && pid == id;
+        }
+
+        // How many of a level's spawners have their NPC alive right now. A level with living
+        // NPCs is one the game is running; the store levels whose copies vanished (M3.107
+        // test) are loaded ahead of their encounter and have none.
+        int LevelLiveNpcs(uintptr_t lvl)
+        {
+            std::vector<uintptr_t> sps;
+            LevelSpawners(lvl, sps);
+            int n = 0;
+            for (uintptr_t sp : sps) n += SpawnerNpcAlive(sp) ? 1 : 0;
+            return n;
+        }
+
+        bool IsLoadedLevel(uintptr_t lvl)
+        {
+            std::vector<uintptr_t> levels;
+            LoadedLevels(levels);
+            return std::find(levels.begin(), levels.end(), lvl) != levels.end();
+        }
+
+        std::string LevelLabel(uintptr_t lvl)
+        {
+            const StringId64 sid = LevelNameSid(lvl);
+            if (const char* n = SidName(sid)) return n;
+            char b[24];
+            snprintf(b, sizeof b, "%016llX", static_cast<unsigned long long>(sid));
+            return b;
+        }
 
         // The readable name, if the spawner keeps one (Twelve Weeks' layout puts a char* at +0x50).
         std::string SpawnerName(uintptr_t sp)
@@ -787,6 +852,10 @@ namespace coop {
         StringId64 g_lastSpawnSpawner = 0;
         std::string g_lastSpawnName;
         float      g_lastSpawnAt = -100.0f;
+        // M3.108: a copy spawned while its spawner was pointed at another level (SpawnPartnerNpc):
+        // the level its spawner really belongs to; the copy is dropped if that level unloads
+        struct LevelSwapWatch { StringId64 npc = 0; uintptr_t srcLevel = 0; std::string srcName; } g_swapWatch;
+        bool       g_lastSpawnSwapped = false;
         float      g_badSpawnersSince = -100.0f;          // (g_badSpawners / IsBadSpawner: above PuppetSpawnerCandidates)
 
         // A freshly spawned partner copy (co-op partner or the F10 test copy) flickers for its first
@@ -4283,8 +4352,9 @@ namespace coop {
             if (!IsBadSpawner(g_lastSpawnSpawner)) {
                 if (g_badSpawners.empty()) g_badSpawnersSince = g_clock;
                 g_badSpawners.push_back(g_lastSpawnSpawner);
-                TO1_LOG("[coop] the partner's character from \"%s\" vanished %.2f s after it appeared -> that spawner is not used again (%zu skipped)\n",
-                    g_lastSpawnName.c_str(), g_clock - g_lastSpawnAt, g_badSpawners.size());
+                TO1_LOG("[coop] the partner's character from \"%s\"%s vanished %.2f s after it appeared -> that spawner is not used again (%zu skipped)\n",
+                    g_lastSpawnName.c_str(), g_lastSpawnSwapped ? " (spawned into another level)" : "",
+                    g_clock - g_lastSpawnAt, g_badSpawners.size());
             }
             g_lastSpawnSpawner = 0;
             ++g_spawnFails;
@@ -4339,6 +4409,35 @@ namespace coop {
             return 0;
         }
         const StringId64 lookSid = (look && look[0]) ? ToStringId64(look) : 0;
+
+        // M3.108: a copy belongs to its spawner's level (see SpawnerLevel). In Hillcrest's store
+        // area every copy vanished within two frames: those spawners sit in levels loaded ahead
+        // of their encounter, with no living NPC. So: spawners whose level has living NPCs go
+        // first, and a spawner whose level has none is pointed at the loaded level with the
+        // most living NPCs for the spawn call only (put back right after). Such a copy is
+        // dropped if its spawner's own level starts to unload (TickLevelSwapWatch).
+        std::vector<uintptr_t> levels;
+        LoadedLevels(levels);
+        std::vector<std::pair<uintptr_t, int>> live;                 // level -> living NPCs
+        uintptr_t active = 0; int activeLive = 0;
+        for (uintptr_t lvl : levels) {
+            const int n = LevelLoaded(lvl) ? LevelLiveNpcs(lvl) : 0;
+            live.push_back({ lvl, n });
+            if (n > activeLive) { active = lvl; activeLive = n; }
+        }
+        auto liveIn = [&](uintptr_t lvl) {
+            for (const auto& l : live) if (l.first == lvl) return l.second;
+            return -1;                                                 // not in the loaded list
+        };
+        std::stable_sort(cands.begin(), cands.end(), [&](const SpawnerInfo& a, const SpawnerInfo& b) {
+            return (liveIn(SpawnerLevel(a.sp)) > 0) > (liveIn(SpawnerLevel(b.sp)) > 0);
+        });
+        if (active)
+            TO1_LOG("[coop] busiest loaded level: \"%s\" (%d living NPCs, state %X) of %zu levels\n",
+                LevelLabel(active).c_str(), activeLive, LevelState(active), levels.size());
+        else
+            TO1_LOG("[coop] no loaded level has a living NPC (%zu levels)\n", levels.size());
+
         int tried = 0;
         for (const SpawnerInfo& s : cands) {
             uint8_t f0 = 0, f1 = 0;
@@ -4347,12 +4446,27 @@ namespace coop {
             if (IsBadSpawner(s.sid)) continue;             // M3.103: its copies vanish at once
             if (tried++ >= 8) break;
 
+            const uintptr_t ownLevel = SpawnerLevel(s.sp);
+            const int ownLive = ownLevel ? liveIn(ownLevel) : -1;
+            TO1_LOG("[coop]   spawner \"%s\": level \"%s\" state %X flags %02X, %d living NPCs\n", s.name.c_str(),
+                ownLevel ? LevelLabel(ownLevel).c_str() : "?", ownLevel ? LevelState(ownLevel) : 0,
+                ownLevel ? LevelFlags(ownLevel) : 0, ownLive);
+            const bool swap = ownLevel && ownLive == 0 && active && active != ownLevel && LevelLoaded(ownLevel);
+            if (swap && !SafeWrite64(s.sp + kSpLevel, active)) continue;
+
             const bool setBit = !(f1 & kMultiSpawn);
-            if (setBit && !SafeWrite8(s.sp + kSpFlags1, static_cast<uint8_t>(f1 | kMultiSpawn))) continue;
+            if (setBit && !SafeWrite8(s.sp + kSpFlags1, static_cast<uint8_t>(f1 | kMultiSpawn))) {
+                if (swap) SafeWrite64(s.sp + kSpLevel, ownLevel);
+                continue;
+            }
             StringId64 npc = lookSid ? ENTITY::SPAWN_ENTITY(s.sid, pos, rot, lookSid) : 0;
             const bool withLook = npc != 0;
             if (!npc) npc = ENTITY::SPAWN_ENTITY(s.sid, pos, rot, 0);
             if (setBit) SafeWrite8(s.sp + kSpFlags1, f1);
+            if (swap) SafeWrite64(s.sp + kSpLevel, ownLevel);
+            if (swap)
+                TO1_LOG("[coop]   (spawned into level \"%s\" -- \"%s\" has no living NPC)\n",
+                    LevelLabel(active).c_str(), LevelLabel(ownLevel).c_str());
 
             const bool reused = npc != 0 && npc == s.sid;      // the level's own NPC came back, not a copy
             TO1_LOG("[coop] partner spawn try %d: \"%s\" art=\"%s\" look=\"%s\" flags=%02X/%02X -> %016llX%s%s\n", tried,
@@ -4362,10 +4476,25 @@ namespace coop {
             if (npc) {
                 if (kHideNewCopies) HideNewCopy(npc);
                 g_lastSpawnSpawner = s.sid; g_lastSpawnName = s.name; g_lastSpawnAt = g_clock;
+                g_lastSpawnSwapped = swap;
+                g_swapWatch = swap ? LevelSwapWatch{ npc, ownLevel, LevelLabel(ownLevel) } : LevelSwapWatch{};
                 return npc;
             }
         }
         TO1_LOG("[coop] partner spawn: all %d tries failed (at %.1f %.1f %.1f)\n", tried, pos.x, pos.y, pos.z);
         return 0;
+    }
+
+    bool PartnerCopyMustGo(StringId64 npc)
+    {
+        // M3.108: a copy spawned into another level (SpawnPartnerNpc) still uses its spawner,
+        // which lives in its own level's memory -- drop the copy as soon as that level is not
+        // loaded any more (gone from the level list, or its state left 0xB / 0xC)
+        if (!g_swapWatch.npc || g_swapWatch.npc != npc) return false;
+        const uintptr_t lvl = g_swapWatch.srcLevel;
+        if (IsLoadedLevel(lvl) && LevelLoaded(lvl)) return false;
+        TO1_LOG("[coop] level \"%s\" (where the partner's spawner is) is unloading -> dropping the copy\n", g_swapWatch.srcName.c_str());
+        g_swapWatch = {};
+        return true;
     }
 }

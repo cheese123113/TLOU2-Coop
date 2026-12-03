@@ -74,6 +74,8 @@ namespace coop {
     void OnPartnerSpawnAttempt(bool ok);
     // Our copy of the partner vanished with the level (a reload / restart unloads it).
     void OnPartnerPuppetLostWithLevel();
+    // M3.108: true when the partner's copy must be removed now (its spawner's level is unloading).
+    bool PartnerCopyMustGo(StringId64 npc);
     // Host, for a few seconds after its world went back to a checkpoint: true = drop this event
     // from the partner (it still comes from the old fight). `what` goes to the log.
     bool InRestartFence(const char* what);
