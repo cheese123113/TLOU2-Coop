@@ -122,7 +122,8 @@ A missing `enemies` line counts as `local`.
   button that plays no cutscene (the story moves to its next part), the other player is moved
   there and uses it too, if they are still in that part (since M3.112, untested). You can turn
   this off in the menu (Join friend's cutscenes). While a cutscene plays, your partner's
-  character and name tag are hidden on your screen (since M3.98). A cutscene that starts when
+  character and name tag are hidden on your screen (since M3.98), also in short scripted scenes
+  where the camera moves by itself, outside combat (since M3.113). A cutscene that starts when
   you reach a new area before your partner (or while they are still loading) is paused at its
   start until it starts on their screen too, so you watch it together (since M3.105, at most
   45 s; Esc plays it on right away).

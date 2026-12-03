@@ -814,6 +814,7 @@ namespace coop {
         float g_clock = 0.0f;
         bool  g_hooksOn = false;
         std::atomic<bool> g_cutscenePlaying{ false };     // M3.98: a cutscene plays on our screen (TickCutsceneCollision)
+        std::atomic<bool> g_sceneHide{ false };           // M3.113: a short scripted scene (animated camera) plays here
         // M3.105 cutscene hold (TickCutsceneHold): our cutscene is paused at its start until the
         // partner's starts too; and the partner's chapter part / cutscene (NEVT_COOP_PART)
         bool g_cutHoldActive = false;
@@ -1765,7 +1766,28 @@ namespace coop {
                 // the cutscene's first frame
                 const bool playing = DC::Call<"cinematic-playing?">(0ull) != 0;
                 g_cutscenePlaying.store(playing, std::memory_order_relaxed);
-                if (playing && coopOn) {
+                // M3.113: short scripted scenes (the drop-down into Hillcrest's first human fight)
+                // are not cinematics: the game moves the camera along an animation instead.
+                // is-camera-animated? (exe+D4B420, no arguments: the game camera's own check)
+                // hides the partner too -- but not while our player is in combat
+                // (player-in-combat?, exe+CA06F0), where takedowns may animate the camera.
+                bool scene = false;
+                if (coopOn && !playing) {
+                    static bool s_cam = false, s_scene = false;
+                    static float s_camAt = 0.0f;
+                    const bool cam = DC::Call<"is-camera-animated?">() != 0;
+                    const bool combat = cam && DC::Call<"player-in-combat?">() != 0;
+                    scene = cam && !combat;
+                    if (cam != s_cam || scene != s_scene) {
+                        if (cam && !s_cam) s_camAt = g_clock;
+                        TO1_LOG("[scene] animated camera %s%s -> the partner's character is %s\n", cam ? "on" : "off",
+                            cam ? (combat ? " (in combat)" : "") : "", scene ? "hidden" : "shown");
+                        if (!cam && s_cam) TO1_LOG("[scene]   (the animated camera lasted %.1f s)\n", g_clock - s_camAt);
+                        s_cam = cam; s_scene = scene;
+                    }
+                }
+                g_sceneHide.store(scene, std::memory_order_relaxed);
+                if ((playing || scene) && coopOn) {
                     static int s_hideLogs = 0;
                     for (NetPlayer& p : NetPlayers::Remotes()) {
                         if (!p.spawned || !p.npcSid || !ENTITY::DOES_EXIST(p.npcSid)) continue;
@@ -2673,7 +2695,7 @@ namespace coop {
         // (Flash) are drawn as a toast at the top of the screen (DrawToast, below).
         void DrawOverlay()
         {
-            if (!g_cutscenePlaying.load(std::memory_order_relaxed))   // M3.98: no name tag over a cutscene
+            if (!g_cutscenePlaying.load(std::memory_order_relaxed) && !g_sceneHide.load(std::memory_order_relaxed))   // M3.98 / M3.113: no name tag over a cutscene or scene
                 DrawNameTags();
         }
 
