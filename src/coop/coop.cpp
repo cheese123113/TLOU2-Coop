@@ -1467,12 +1467,16 @@ namespace coop {
         // moved to that spot so its own game starts the same cutscene the normal way (the story
         // scripts around it run as usual). Not when: cutscene_pull=0, no player / dead, a
         // cutscene already plays here, or we are in another chapter part. A cutscene that starts
-        // from an interaction (a door, a button) is not started by standing there -- that is
-        // logged, nothing else is done yet.
+        // from an interaction (a door, a button) is not started by standing there -- M3.109:
+        // the object the friend used comes with the message and is used here (request-interact).
         struct PosSample { float t = -100.0f; Vector3 p{}; Quaternion q{}; };
         PosSample g_posHist[8];
         int       g_posHistAt = 0;
         float     g_nextPosSample = 0.0f;
+        // M3.109: the object our player could use (the button prompt's target), sampled with
+        // the position -- sent with a cutscene start so the friend can use the same door
+        uint64_t  g_lastInteract = 0;
+        float     g_lastInteractAt = -100.0f;
         struct CutPull {
             bool pending = false;                          // an event arrived, not handled yet
             float recvAt = 0.0f;
@@ -1480,6 +1484,8 @@ namespace coop {
             uint64_t name = 0;                             // the cutscene we were moved for
             float at = -100.0f;                            // when we were moved
             bool watching = false;                         // waiting to see whether ours starts
+            uint64_t interact = 0;                         // M3.109: the object the friend used
+            int presses = 0;                               // M3.109: request-interact calls made
         } g_cutPull;
 
         void SamplePlayerPos()
@@ -1490,6 +1496,12 @@ namespace coop {
             if (!std::isfinite(t.Position.x) || !std::isfinite(t.Position.z)) return;
             g_posHist[g_posHistAt] = { g_clock, t.Position, t.Rotation };
             g_posHistAt = (g_posHistAt + 1) % 8;
+            // get-best-nearby-interactable (exe+ACAF60, no arguments): the name of the object the
+            // player's button prompt is for, 0 = none
+            if (const uint64_t it = DC::Call<"get-best-nearby-interactable">()) {
+                g_lastInteract = it;
+                g_lastInteractAt = g_clock;
+            }
         }
 
         // where our player stood ~0.4 s before now (the cutscene may already have moved it)
@@ -1530,9 +1542,11 @@ namespace coop {
             e.cin = name; e.node = id.node;
             e.pos[0] = p.x; e.pos[1] = p.y; e.pos[2] = p.z;
             e.rot[0] = q.x; e.rot[1] = q.y; e.rot[2] = q.z; e.rot[3] = q.w;
+            e.interact = (g_lastInteract && g_clock - g_lastInteractAt < 1.5f) ? g_lastInteract : 0;
             net::session::SendEvent(NEVT_COOP_CUTSCENE, e);
-            TO1_LOG("[cutscene] told the friend: %016llX started here, at %.1f %.1f %.1f\n",
-                static_cast<unsigned long long>(name), p.x, p.y, p.z);
+            TO1_LOG("[cutscene] told the friend: %016llX started here, at %.1f %.1f %.1f (object used: %016llX %s)\n",
+                static_cast<unsigned long long>(name), p.x, p.y, p.z, static_cast<unsigned long long>(e.interact),
+                e.interact ? (SidName(e.interact) ? SidName(e.interact) : "?") : "none");
         }
 
         void TickCutscenePull(bool playing)
@@ -1558,6 +1572,7 @@ namespace coop {
                     const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
                     if (d > 2.0f) TeleportPlayer(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] });
                     c.name = e.cin; c.at = g_clock; c.watching = true;
+                    c.interact = e.interact; c.presses = 0;
                     Flash("Your friend started a cutscene - joining it");
                     TO1_LOG("[cutscene] the friend started %016llX -> %s (%.1f m away)\n",
                         static_cast<unsigned long long>(e.cin), d > 2.0f ? "moved to where it started" : "already there", d);
@@ -1569,6 +1584,26 @@ namespace coop {
                     const uint64_t here = CurrentCutsceneName();
                     TO1_LOG("[cutscene] the cutscene started here too, %.1f s after we were moved (%s)\n", g_clock - c.at,
                         here == c.name ? "the same one" : "a DIFFERENT one");
+                }
+                // M3.109: a cutscene that starts from an interaction (a door) does not start by
+                // standing there -- use the same object the friend used, the way the button
+                // does: request-interact(player, object, #f, #f) (exe+1BB65D0: the player's
+                // interaction controller [process+0x4A8] -> vtable[0x30](object)). At 0.6 s
+                // after the move and once more at 1.8 s.
+                else if (c.interact && c.presses < 2 && g_clock - c.at > (c.presses ? 1.8f : 0.6f)) {
+                    ++c.presses;
+                    const uint64_t ours = DC::Call<"get-best-nearby-interactable">();
+                    if (!ENTITY::DOES_EXIST(c.interact)) {
+                        TO1_LOG("[cutscene] the object the friend used (%016llX) is not here -> not pressed\n",
+                            static_cast<unsigned long long>(c.interact));
+                        c.presses = 2;
+                    }
+                    else {
+                        DC::Call<"request-interact">(SID("player"), c.interact, 0ull, 0ull);
+                        TO1_LOG("[cutscene] the cutscene did not start by standing there -> using the object the friend used: %016llX \"%s\" (try %d; our button prompt is for %016llX)\n",
+                            static_cast<unsigned long long>(c.interact), SidName(c.interact) ? SidName(c.interact) : "?", c.presses,
+                            static_cast<unsigned long long>(ours));
+                    }
                 }
                 else if (g_clock - c.at > 6.0f) {
                     c.watching = false;

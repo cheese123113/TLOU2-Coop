@@ -116,8 +116,9 @@ A missing `enemies` line counts as `local`.
 - **Joining safely:** enemies can't see the player who joins until 3 seconds after they are
   placed next to the host, on both screens, so you get your bearings first.
 - **Cutscenes (testing):** when either player starts a cutscene, the other player is moved to
-  where it started, so their own game plays the same cutscene (since M3.99, untested). Cutscenes
-  that start from an interaction, like opening a door, don't start this way yet. You can turn
+  where it started, so their own game plays the same cutscene (since M3.99, untested). For a
+  cutscene that starts from an interaction, like opening a door, the other player's game uses
+  the same door for them (since M3.109, untested). You can turn
   this off in the menu (Join friend's cutscenes). While a cutscene plays, your partner's
   character and name tag are hidden on your screen (since M3.98). A cutscene that starts when
   you reach a new area before your partner (or while they are still loading) is paused at its
@@ -158,8 +159,7 @@ A missing `enemies` line counts as `local`.
   molotov or bomb can hurt you even with friendly fire off.
 - Turning friendly fire off (the default) only stops bullets. Your arrows, explosions and melee
   can still hurt your partner.
-- Cutscenes play on each game separately and aren't kept in step yet. A cutscene that starts
-  from an interaction (a door, a button) only plays for the player who did it.
+- Cutscenes play on each game separately and aren't kept in step yet.
 - Boss fights have not been tested in co-op yet.
 - Your partner's character can flicker for a few seconds after it appears, then it settles.
 - Two players only.
