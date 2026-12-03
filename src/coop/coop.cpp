@@ -568,9 +568,15 @@ namespace coop {
             // M3.104: the "dog" name rule keeps dog spawners out, but not "npc-...-human-with-dog-*"
             // (a person, art militia-...): Hillcrest's store has five of those and only two other
             // human spawners, whose copies the level removes at once (M3.102 / M3.103 tests)
+            // M3.106: IsInfectedArt(name) counts "dog" too, which still dropped them in M3.104 --
+            // with "human" in the name, the dog word is ignored
             auto isHumanSpawner = [&](const SpawnerInfo& s, StringId64 type) {
-                if (!s.sid || s.type != type || s.name.rfind("npc-", 0) != 0 || !isPersonArt(s.art) || IsInfectedArt(s.name)) return false;
-                return s.name.find("dog") == std::string::npos || s.name.find("human") != std::string::npos;
+                if (!s.sid || s.type != type || s.name.rfind("npc-", 0) != 0 || !isPersonArt(s.art)) return false;
+                const bool human = s.name.find("human") != std::string::npos;
+                std::string n = s.name;
+                if (human) for (size_t at; (at = n.find("dog")) != std::string::npos;) n.replace(at, 3, "---");
+                if (IsInfectedArt(n)) return false;
+                return human || s.name.find("dog") == std::string::npos;
             };
             std::vector<std::pair<StringId64, int>> votes;
             for (const SpawnerInfo& s : all) {
@@ -622,26 +628,11 @@ namespace coop {
                 TO1_LOG("[coop] no usable human NPC spawner -- fallback: %zu humanoid infected spawner candidates (type %016llX)\n",
                     inf, static_cast<unsigned long long>(infType));
             }
-            if (!usableCount()) {
-                // M3.104 last resort: the story companions' spawners (Dina, Jesse, ...). They belong
-                // to the running chapter part, so the level does not clear them away. Multi-spawn
-                // (SpawnPartnerNpc) makes a NEW character; the companion herself is not touched.
-                static const char* kBuddyArt[] = { "dina", "jesse", "lev", "yara", "manny", "mel", "owen", "tommy", "joel" };
-                static const char* kNotBuddyName[] = { "cp-", "cc-", "cap-", "coll-", "cin-" };
-                size_t buddies = 0;
-                for (const SpawnerInfo& s : all) {
-                    if (!s.sid || !s.type || s.name.empty() || s.name[0] != 'c') continue;
-                    bool skip = false;
-                    for (const char* k : kNotBuddyName) skip |= s.name.rfind(k, 0) == 0;
-                    if (skip) continue;
-                    bool art = false;
-                    for (const char* k : kBuddyArt) art |= s.art.rfind(k, 0) == 0;
-                    if (!art) continue;
-                    out.push_back(s);
-                    ++buddies;
-                }
-                TO1_LOG("[coop] no usable NPC spawner left -- last resort: %zu story companion spawner candidates\n", buddies);
-            }
+            // (M3.104 tried the story companions' spawners -- Dina, Jesse -- as a last resort:
+            // the M3.105 test crashed the host's game right after a copy from "cd-flo-theater-1"
+            // appeared. Removed in M3.106: never use companion spawners.)
+            if (!usableCount())
+                TO1_LOG("[coop] no usable NPC spawner here -- the partner's character can't be shown in this area\n");
         }
 
         // ---------------------------------------------------------------- guest save block
