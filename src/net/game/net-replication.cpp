@@ -910,8 +910,6 @@ namespace net::replication {
                 DropPuppet(p, "its entity is gone (level reload)");
                 coop::OnPartnerPuppetLostWithLevel();
             }
-            else if (p.spawned && p.npcSid && coop::PartnerCopyMustGo(p.npcSid))
-                DropPuppet(p, "its spawner's level is unloading");
 
             NetSetSlotStreamAlive(p.netSlot,
                 p.spawned && p.hasState && !p.animDetached &&
