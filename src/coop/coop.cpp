@@ -565,6 +565,13 @@ namespace coop {
                 for (const char* k : kPerson) if (a.find(k) != std::string::npos) return true;
                 return false;
             };
+            // M3.104: the "dog" name rule keeps dog spawners out, but not "npc-...-human-with-dog-*"
+            // (a person, art militia-...): Hillcrest's store has five of those and only two other
+            // human spawners, whose copies the level removes at once (M3.102 / M3.103 tests)
+            auto isHumanSpawner = [&](const SpawnerInfo& s, StringId64 type) {
+                if (!s.sid || s.type != type || s.name.rfind("npc-", 0) != 0 || !isPersonArt(s.art) || IsInfectedArt(s.name)) return false;
+                return s.name.find("dog") == std::string::npos || s.name.find("human") != std::string::npos;
+            };
             std::vector<std::pair<StringId64, int>> votes;
             for (const SpawnerInfo& s : all) {
                 if (!s.type || s.name.rfind("npc-", 0) != 0 || !isPersonArt(s.art)) continue;
@@ -574,25 +581,29 @@ namespace coop {
             }
             StringId64 humanType = 0; int best = 0;
             for (auto& v : votes) if (v.second > best) { best = v.second; humanType = v.first; }
-            // M3.103: human spawners whose copies vanish at once are skipped (IsBadSpawner); when
-            // none is left, the infected fallback below is used as if there were no human type
-            bool humanUsable = false;
+            // M3.103: spawners whose copies vanish at once are skipped (IsBadSpawner, in
+            // SpawnPartnerNpc); when no human one is left, the fallbacks below are added
+            auto usableCount = [&]() { size_t n = 0; for (const SpawnerInfo& s : out) if (!IsBadSpawner(s.sid)) ++n; return n; };
+            size_t humans = 0;
             if (humanType)
                 for (const SpawnerInfo& s : all)
-                    if (s.sid && s.type == humanType && s.name.rfind("npc-", 0) == 0 && isPersonArt(s.art) &&
-                        !IsInfectedArt(s.name) && s.name.find("dog") == std::string::npos && !IsBadSpawner(s.sid)) { humanUsable = true; break; }
-            if (humanType && !humanUsable)
-                TO1_LOG("[coop] every human NPC spawner here lost its copy at once -> trying humanoid infected spawners\n");
+                    if (isHumanSpawner(s, humanType)) { out.push_back(s); ++humans; }
+            const size_t humanUsable = usableCount();
+            TO1_LOG("[coop] %zu human NPC spawner candidates, %zu usable (type %016llX)\n", humans, humanUsable, static_cast<unsigned long long>(humanType));
             if (!humanUsable) {
                 // Fallback (Seattle's open-world hub loads only infected NPC spawners): borrow a
                 // humanoid INFECTED spawner. Infected are humans underneath, so a human look fits
                 // their skeleton; dogs and the big / deformed ones (clicker, bloater, shambler,
                 // rat king, stalker) have other skeletons and are never used. The puppet's AI is
                 // switched off right after the spawn either way.
+                // M3.104: "infected" / "-inf-" in the name, not just "inf" ("npc-res-store-reinf-1"
+                // is a human reinforcement)
+                auto infName = [](const std::string& n) { return n.find("infected") != std::string::npos || n.find("-inf-") != std::string::npos; };
                 std::vector<std::pair<StringId64, int>> infVotes;
                 for (const SpawnerInfo& s : all) {
                     if (!s.type || s.name.rfind("npc-", 0) != 0) continue;
-                    if (s.name.find("inf") == std::string::npos && !IsInfectedArt(s.art)) continue;
+                    if (!infName(s.name) && !IsInfectedArt(s.art)) continue;
+                    if (s.type == humanType) continue;
                     bool found = false;
                     for (auto& v : infVotes) if (v.first == s.type) { ++v.second; found = true; }
                     if (!found) infVotes.push_back({ s.type, 1 });
@@ -601,22 +612,36 @@ namespace coop {
                 for (auto& v : infVotes) if (v.second > infBest) { infBest = v.second; infType = v.first; }
                 // (not "horse": the Sea Horse Hotel names all of Seattle's hub infected "npc-sea-horse-hotel-...")
                 static const char* kNotHumanoid[] = { "dog", "clicker", "bloater", "shambler", "rat-king", "ratking", "stalker" };
+                size_t inf = 0;
                 for (const SpawnerInfo& s : all) {
                     if (!s.sid || !infType || s.type != infType || s.name.rfind("npc-", 0) != 0) continue;
                     bool bad = false;
                     for (const char* k : kNotHumanoid) bad |= (s.name.find(k) != std::string::npos || s.art.find(k) != std::string::npos);
-                    if (!bad) out.push_back(s);
+                    if (!bad) { out.push_back(s); ++inf; }
                 }
-                TO1_LOG("[coop] no human NPC spawner here -- fallback: %zu humanoid infected spawner candidates (type %016llX)\n",
-                    out.size(), static_cast<unsigned long long>(infType));
-                return;
+                TO1_LOG("[coop] no usable human NPC spawner -- fallback: %zu humanoid infected spawner candidates (type %016llX)\n",
+                    inf, static_cast<unsigned long long>(infType));
             }
-
-            for (const SpawnerInfo& s : all)
-                if (s.sid && s.type == humanType && s.name.rfind("npc-", 0) == 0 && isPersonArt(s.art) &&
-                    !IsInfectedArt(s.name) && s.name.find("dog") == std::string::npos)
+            if (!usableCount()) {
+                // M3.104 last resort: the story companions' spawners (Dina, Jesse, ...). They belong
+                // to the running chapter part, so the level does not clear them away. Multi-spawn
+                // (SpawnPartnerNpc) makes a NEW character; the companion herself is not touched.
+                static const char* kBuddyArt[] = { "dina", "jesse", "lev", "yara", "manny", "mel", "owen", "tommy", "joel" };
+                static const char* kNotBuddyName[] = { "cp-", "cc-", "cap-", "coll-", "cin-" };
+                size_t buddies = 0;
+                for (const SpawnerInfo& s : all) {
+                    if (!s.sid || !s.type || s.name.empty() || s.name[0] != 'c') continue;
+                    bool skip = false;
+                    for (const char* k : kNotBuddyName) skip |= s.name.rfind(k, 0) == 0;
+                    if (skip) continue;
+                    bool art = false;
+                    for (const char* k : kBuddyArt) art |= s.art.rfind(k, 0) == 0;
+                    if (!art) continue;
                     out.push_back(s);
-            TO1_LOG("[coop] %zu human NPC spawner candidates (type %016llX)\n", out.size(), static_cast<unsigned long long>(humanType));
+                    ++buddies;
+                }
+                TO1_LOG("[coop] no usable NPC spawner left -- last resort: %zu story companion spawner candidates\n", buddies);
+            }
         }
 
         // ---------------------------------------------------------------- guest save block
