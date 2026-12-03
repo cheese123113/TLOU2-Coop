@@ -980,9 +980,12 @@ namespace coop {
             int pops = 0;
             for (; pops < 10 && MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main); ++pops)
                 DC::Call<"menu2-pop-page">(static_cast<uint64_t>(MenuStack::main), 0ull);
-            // hide the stack only if popping did not empty it (a hidden stack might also hide
-            // menus the player opens later)
-            if (MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main))
+            // M3.101: hide the main stack whenever it is still shown, empty or not. Joining from
+            // the main menu through the co-op menu (it hides main, and shows it again on close --
+            // in the middle of the join's load) left it shown with no page, and the joined player's
+            // Esc no longer opened the pause menu. The pause menu is the separate "ingame" stack.
+            if (MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main)
+                || (DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(MenuStack::main)) & 0xFF))
                 DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(MenuStack::main), 1ull);
             const StringId64 left = MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main);
             const uint64_t shown = DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(MenuStack::main));
@@ -2961,11 +2964,53 @@ namespace coop {
             // also on the frame it closes, so the Esc that closes it does not pause the game
             if (g_menuOpen.load() && g_injectPause.load() == 0 && !g_injectPauseOnce.load())
                 DC::Call<"joypad-disable-all-commands-except">(SID("debug-cheat"), 0ull, 0ull);
+            // M3.101: Esc in game that did not pause the game (a joined player could not open the
+            // pause menu). Esc pressed while the game ran and our menu was shut -> 0.6 s later,
+            // still not paused: log the menu stacks; if the main (front-end) stack is still shown,
+            // hide it and press "pause" once for the player. Another 0.6 s later: did it work.
+            static int       s_escStep = 0;               // 0 idle, 1 waiting for the pause, 2 main hidden, 3 pause pressed
+            static ULONGLONG s_escAt = 0;
             if (focused) {
                 const bool ins = Pressed(VK_INSERT);
                 const bool esc = Pressed(VK_ESCAPE);
                 if (ins) { if (g_menuOpen.load()) CloseMenu(); else OpenMenu(); }
                 else if (esc && g_menuOpen.load()) CloseMenu();
+                else if (esc && s_escStep == 0 && g_menuPause == MenuPause::None && !TIME::IS_GAME_PAUSED()
+                         && ENTITY::DOES_EXIST(SID("player"))) {
+                    s_escStep = 1;
+                    s_escAt = GetTickCount64();
+                }
+            }
+            if (s_escStep && GetTickCount64() - s_escAt >= 600) {
+                const bool paused = TIME::IS_GAME_PAUSED();
+                if (paused || g_menuOpen.load()) {
+                    if (s_escStep >= 2) TO1_LOG("[menu] Esc rescue: the game paused now\n");
+                    s_escStep = 0;
+                }
+                else if (s_escStep == 1) {
+                    const bool mainShown = (DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(MenuStack::main)) & 0xFF) != 0;
+                    const bool igShown = (DC::Call<"menu2-is-page-stack-shown?">(static_cast<uint64_t>(MenuStack::ingame)) & 0xFF) != 0;
+                    TO1_LOG("[menu] Esc did not pause the game: main menu stack shown %d (top %016llX), pause menu stack shown %d (top %016llX)%s\n",
+                        mainShown ? 1 : 0, static_cast<unsigned long long>(MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main)),
+                        igShown ? 1 : 0, static_cast<unsigned long long>(MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::ingame)),
+                        mainShown ? " -> hiding the main menu stack and pressing pause" : "");
+                    if (mainShown) {
+                        DC::Call<"menu2-hide-page-stack">(static_cast<uint64_t>(MenuStack::main), 1ull);
+                        s_escStep = 2;                    // the press goes out 150 ms later (the hide may take a frame)
+                        s_escAt = GetTickCount64() - 450;
+                    }
+                    else s_escStep = 0;
+                }
+                else if (s_escStep == 2) {
+                    g_injectPauseOnce.store(true);
+                    s_escStep = 3;
+                    s_escAt = GetTickCount64();
+                }
+                else {
+                    TO1_LOG("[menu] Esc rescue: the game still did not pause\n");
+                    g_injectPauseOnce.store(false);
+                    s_escStep = 0;
+                }
             }
             if (!g_menuOpen.load()) return;
 
