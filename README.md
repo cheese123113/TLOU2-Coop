@@ -144,9 +144,11 @@ A missing `enemies` line counts as `local`.
 ## Known issues
 
 - Both players can grab the same item if they take it at the same moment.
-- With `enemies=local`, alerts aren't shared yet: if enemies spot your partner, the enemies on
-  your screen only come after you once they notice you themselves. Each player only takes hits
-  from the enemies on their own screen.
+- With `enemies=local`, detection starts in each player's own game (testing): the enemies on
+  your screen can't see your partner until enemies in your partner's own game have spotted
+  them, and lose them again a few seconds after those stop fighting them. Spotting someone's
+  copy never alerts that player's game. Each player only takes hits from the enemies on their
+  own screen.
 - Enemy voice lines (callouts, barks) are not copied to the other screen.
 - Infected and dog special moves are not copied yet.
 - Thrown items (bottles, bricks, molotovs, bombs) are shown since M3.40 (untested). A partner's

@@ -1156,6 +1156,9 @@ namespace coop {
         //  - BOTH: every partner copy, from when it appears until it has stood within 5 m of our
         //    player for 3 s (it may first appear at the checkpoint start, before the partner is
         //    placed next to the host), 15 s at most.
+        //  - M3.102, after that: a partner copy stays hidden from our enemies until enemies in
+        //    the partner's OWN game see the partner (its stealth status / alerts), and is hidden
+        //    again 6 s after they stop. Detection starts in the partner's game, then comes here.
         void TickJoinStealth()
         {
             {
@@ -1176,7 +1179,7 @@ namespace coop {
                     TO1_LOG("[coop] joining: enemies can see you now\n");
                 }
             }
-            struct Hide { StringId64 key = 0; float spawnAt = 0.0f, nearSince = -1.0f, next = 0.0f; bool on = false, done = false; };
+            struct Hide { StringId64 key = 0; float spawnAt = 0.0f, nearSince = -1.0f, next = 0.0f; bool on = false, done = false, stealth = false; };
             static Hide s_hide[kMaxNetPlayers];
             if (!net::session::IsRunning()) return;
             const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
@@ -1189,29 +1192,48 @@ namespace coop {
                 // objects for the same copy, and each flick restarted the hiding (20+ times a second)
                 const StringId64 key = obj ? npc : 0;
                 if (key != h.key) { h = Hide{}; h.key = key; h.spawnAt = g_clock; }
-                if (!obj || h.done) continue;
-                const Vector3 pp = LOCATOR::GET_TRANSFORM(npc).Position;
-                const float dx = pp.x - me.x, dy = pp.y - me.y, dz = pp.z - me.z;
-                if (dx * dx + dy * dy + dz * dz < 25.0f) { if (h.nearSince < 0.0f) h.nearSince = g_clock; }
-                else h.nearSince = -1.0f;
-                // M3.94: and at least 8 s after it appeared -- after a checkpoint load both players start
-                // on the same spot, so "next to us" began while the partner was still loading
-                const bool over = (h.nearSince >= 0.0f && g_clock - h.nearSince > 3.0f && g_clock - h.spawnAt > 8.0f) || g_clock - h.spawnAt > 15.0f;
-                if (over) {
-                    h.done = true;
+                if (!obj) continue;
+                // join grace (M3.81/M3.94)
+                bool grace = false;
+                if (!h.done) {
+                    const Vector3 pp = LOCATOR::GET_TRANSFORM(npc).Position;
+                    const float dx = pp.x - me.x, dy = pp.y - me.y, dz = pp.z - me.z;
+                    if (dx * dx + dy * dy + dz * dz < 25.0f) { if (h.nearSince < 0.0f) h.nearSince = g_clock; }
+                    else h.nearSince = -1.0f;
+                    // M3.94: and at least 8 s after it appeared -- after a checkpoint load both players start
+                    // on the same spot, so "next to us" began while the partner was still loading
+                    const bool over = (h.nearSince >= 0.0f && g_clock - h.nearSince > 3.0f && g_clock - h.spawnAt > 8.0f) || g_clock - h.spawnAt > 15.0f;
+                    if (over) {
+                        h.done = true;
+                        TO1_LOG("[coop] slot %d's character: join grace over (%.1f s after it appeared)\n", p.netSlot, g_clock - h.spawnAt);
+                    }
+                    else grace = true;
+                }
+                // M3.102: after that, hidden from our enemies until enemies in the partner's own game
+                // see the partner (their game reports it; coop::enemies::PartnerHiddenFromEnemies)
+                const bool stealth = !grace && coop::enemies::PartnerHiddenFromEnemies(p.netSlot);
+                const bool hide = grace || stealth;
+                static int s_logs = 0;
+                if (!hide) {
                     if (h.on) {
+                        h.on = false;
                         DC::Call<"set-object-invisible-to-ai">(npc, 0ull);
                         DC::Call<"set-unsmellable-to-npcs">(npc, 0ull);
-                        TO1_LOG("[coop] slot %d's character: enemies can see it now (%.1f s after it appeared)\n", p.netSlot, g_clock - h.spawnAt);
+                        if (++s_logs <= 40 || s_logs % 50 == 0)
+                            TO1_LOG("[coop] slot %d's character: enemies can see it now (%s, #%d)\n", p.netSlot,
+                                h.stealth ? "enemies in its own game see it" : "join grace over", s_logs);
                     }
                     continue;
                 }
-                if (!h.on || g_clock >= h.next) {
+                if (!h.on || g_clock >= h.next || h.stealth != stealth) {
                     h.next = g_clock + 0.5f;
                     DC::Call<"set-object-invisible-to-ai">(npc, 1ull);
                     DC::Call<"set-unsmellable-to-npcs">(npc, 1ull);
-                    if (!h.on) TO1_LOG("[coop] slot %d's character appeared -> enemies can't see it until it has been next to us for 3 s\n", p.netSlot);
+                    if ((!h.on || h.stealth != stealth) && (++s_logs <= 40 || s_logs % 50 == 0))
+                        TO1_LOG("[coop] slot %d's character: hidden from enemies (%s, #%d)\n", p.netSlot,
+                            stealth ? "enemies in its own game do not see it" : "just appeared: until it has been next to us for 3 s", s_logs);
                     h.on = true;
+                    h.stealth = stealth;
                 }
             }
         }

@@ -1975,6 +1975,9 @@ namespace net::replication {
         case NEVT_COOP_CUTSCENE:
             coop::OnCutscene(senderSlot, data, size);
             break;
+        case NEVT_COOP_STEALTH:
+            coop::enemies::OnStealth(senderSlot, data, size);
+            break;
 
         default:
             break;

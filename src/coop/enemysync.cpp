@@ -1050,6 +1050,27 @@ namespace coop::enemies {
         std::unordered_map<StringId64, float> g_alertApplied;
         float g_nextAlertScan = 0.0f;
 
+        // M3.102 stealth: when an enemy here last fought OUR player, and per partner slot what
+        // its status said (see CoopStealthEvent).
+        float g_localSeenAt = -100.0f;
+        struct PartnerStealth { bool known = false; bool ownAi = false; float seenAt = -100.0f; };
+        PartnerStealth g_stealth[kMaxNetPlayers];
+        constexpr float kSeenHold = 6.0f;                  // the copy stays visible this long after the partner was last seen
+        float g_nextStealthSend = 0.0f;
+        bool  g_sentSeen = false;
+
+        bool LocalSeenNow() { return g_clock - g_localSeenAt < 1.5f; }
+
+        void SendStealth()
+        {
+            CoopStealthEvent e{};
+            e.ownAi = (net::session::IsHost() || coop::LocalEnemyAi()) ? 1 : 0;
+            e.seen = LocalSeenNow() ? 1 : 0;
+            g_sentSeen = e.seen != 0;
+            g_nextStealthSend = g_clock + 1.0f;
+            net::session::SendEvent(NEVT_COOP_STEALTH, e);
+        }
+
         bool AlertsOn()
         {
             if (!net::session::IsRunning() || !net::session::IsConnected()) return false;
@@ -1062,7 +1083,6 @@ namespace coop::enemies {
             g_nextAlertScan = g_clock + 0.25f;
             StringId64 mate = 0;
             for (NetPlayer& p : NetPlayers::Remotes()) if (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) { mate = p.npcSid; break; }
-            if (!mate) return;
             static int s_rawLogs = 0;
             for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
@@ -1074,11 +1094,14 @@ namespace coop::enemies {
                         static_cast<unsigned long long>(npc), static_cast<unsigned long long>(tgt),
                         static_cast<unsigned long long>(SID("player")), static_cast<unsigned long long>(mate));
                 }
-                uint8_t who;
-                StringId64 whoSid;
-                if (tgt == SID("player")) { who = 0; whoSid = SID("player"); }
-                else if (tgt == mate)     { who = 1; whoSid = mate; }
-                else continue;                                     // a buddy, another NPC
+                // M3.102: only enemies fighting OUR player are reported. One that fights the
+                // partner's copy here saw the copy, not the partner: the partner's own game decides
+                // whether its enemies see it (the copy is hidden from ours until then).
+                if (tgt != SID("player")) continue;
+                g_localSeenAt = g_clock;
+                if (!mate) continue;
+                const uint8_t who = 0;
+                const StringId64 whoSid = SID("player");
                 const int32_t aw = static_cast<int32_t>(DC::Call<"npc-get-awareness">(npc, whoSid));
                 AlertSent& s = g_alertSent[npc];
                 if (s.who == who && s.aw == aw && g_clock - s.at < 2.5f) continue;
@@ -1089,6 +1112,47 @@ namespace coop::enemies {
         }
     }
 
+    namespace {
+        void TickStealth()
+        {
+            if (!net::session::IsRunning() || !net::session::IsConnected()) return;
+            // once a second, and at once when an enemy here starts fighting our player
+            if (g_clock >= g_nextStealthSend || (LocalSeenNow() && !g_sentSeen)) {
+                const bool was = g_sentSeen;
+                SendStealth();
+                if (g_sentSeen != was) {
+                    static int s_logs = 0;
+                    if (++s_logs <= 30 || s_logs % 50 == 0)
+                        TO1_LOG("[stealth] enemies here %s our player -> told the partner (#%d)\n",
+                            g_sentSeen ? "are fighting" : "no longer fight", s_logs);
+                }
+            }
+        }
+    }
+
+    void OnStealth(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        if (size < sizeof(CoopStealthEvent) || senderSlot >= kMaxNetPlayers) return;
+        CoopStealthEvent e;
+        memcpy(&e, data, sizeof(e));
+        PartnerStealth& p = g_stealth[senderSlot];
+        if (!p.known || p.ownAi != (e.ownAi != 0)) {
+            TO1_LOG("[stealth] slot %u: %s\n", senderSlot, e.ownAi
+                ? "its game detects it by itself -> our enemies only see its character after enemies in its game have"
+                : "its game copies our enemies -> our enemies see its character as before");
+        }
+        p.known = true;
+        p.ownAi = e.ownAi != 0;
+        if (e.seen) p.seenAt = g_clock;
+    }
+
+    bool PartnerHiddenFromEnemies(int slot)
+    {
+        if (slot < 0 || slot >= kMaxNetPlayers || !net::session::IsRunning() || !net::session::IsConnected()) return false;
+        const PartnerStealth& p = g_stealth[slot];
+        return p.known && p.ownAi && g_clock - p.seenAt > kSeenHold;
+    }
+
     void OnAlert(uint8_t senderSlot, const uint8_t* data, uint8_t size)
     {
         if (size < sizeof(CoopAlertEvent) || !AlertsOn()) return;
@@ -1096,12 +1160,23 @@ namespace coop::enemies {
         memcpy(&e, data, sizeof(e));
         const StringId64 npc = static_cast<StringId64>(e.npc);
         if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) return;
-        // who: 0 = the sender's player (its copy here), 1 = us
+        // who: 0 = the sender's player (its copy here). M3.102: 1 (us, seen as a copy in their
+        // game) is no longer sent -- our own game decides whether its enemies see us.
+        if (e.who != 0) return;
         StringId64 target = 0;
-        if (e.who == 1) target = SID("player");
-        else for (NetPlayer& p : NetPlayers::Remotes())
+        for (NetPlayer& p : NetPlayers::Remotes())
             if (p.netSlot == senderSlot && p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) target = p.npcSid;
         if (!target) return;
+        // an enemy there fights them: they are seen in their own game -> their copy here may be
+        // seen too (coop TickJoinStealth un-hides it; do it now so the awareness below lands)
+        if (senderSlot < kMaxNetPlayers) {
+            const bool wasHidden = PartnerHiddenFromEnemies(senderSlot);
+            g_stealth[senderSlot].seenAt = g_clock;
+            if (wasHidden) {
+                DC::Call<"set-object-invisible-to-ai">(target, 0ull);
+                DC::Call<"set-unsmellable-to-npcs">(target, 0ull);
+            }
+        }
         float& last = g_alertApplied[npc];
         if (g_clock - last < 1.0f && last > 0.0f) return;
         const bool fighting = (DC::Call<"npc-in-combat?">(npc) & 0xFF) != 0;
@@ -1557,6 +1632,10 @@ namespace coop::enemies {
         g_alive = AliveSnap{};
         g_alertSent.clear();
         g_alertApplied.clear();
+        g_localSeenAt = -100.0f;
+        for (auto& p : g_stealth) p = PartnerStealth{};
+        g_nextStealthSend = 0.0f;
+        g_sentSeen = false;
         g_spawnTries.clear();
         g_nextReconcile = 0.0f;
     }
@@ -1574,6 +1653,7 @@ namespace coop::enemies {
         TickDamage(dt);
         TickRxEnemyAnim();
         TickAlerts();           // M3.95: shared alerts
+        TickStealth();          // M3.102: tell the partner whether enemies here fight our player
         if (net::session::IsHost()) {
             TickHostPositions(dt);
             static float s_nextIds = 0.0f;
