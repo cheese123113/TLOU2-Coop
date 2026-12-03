@@ -33,6 +33,8 @@ namespace coop {
     void OnInteract(uint8_t senderSlot, const uint8_t* data, uint8_t size);
     // M3.116 NEVT_COOP_OBJMOVE: an object the partner pushes (a dumpster) is here now.
     void OnObjMove(uint8_t senderSlot, const uint8_t* data, uint8_t size);
+    // M3.117 NEVT_COOP_CUTSKIP: the partner skipped this cutscene -> skip ours too.
+    void OnCutSkip(uint8_t senderSlot, const uint8_t* data, uint8_t size);
 
     // The playable character of the current story day ("abby" on Abby's days, else "ellie").
     const char* LocalCharacterLook();

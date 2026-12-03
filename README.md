@@ -123,7 +123,8 @@ A missing `enemies` line counts as `local`.
   the same door for them (since M3.111). When a player goes on through a scripted door or
   button that plays no cutscene (the story moves to its next part), the other player is moved
   there and uses it too, if they are still in that part (since M3.112). The same goes for a door
-  that plays a scripted scene of 4 s or more, like Hillcrest's store exit (since M3.115). You can turn
+  that plays a scripted scene of 4 s or more, like Hillcrest's store exit (since M3.115). When
+  one player skips a cutscene, it is skipped for the other player too (since M3.117). You can turn
   this off in the menu (Join friend's cutscenes). While a cutscene plays, your partner's
   character and name tag are hidden on your screen (since M3.98), also in short scripted scenes
   where the camera moves by itself, if they start outside combat (since M3.113). A cutscene that starts when

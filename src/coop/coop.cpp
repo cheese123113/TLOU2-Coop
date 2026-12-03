@@ -1504,6 +1504,44 @@ namespace coop {
             bool lateMoved = false;                        // M3.116: moved on to the friend's last spot
         } g_cutPull;
 
+        // ---- M3.117: skipping a cutscene skips it for the friend too ------------------------
+        // (M3.116 test: the host skipped two cutscenes, the joined player had to watch them.)
+        // The pause menu's "Skip Cinematic" action (exe+FE75EB, right before it looks up the
+        // playing cinematic: exe+1B31910 -> manager, exe+1B32210(manager, &a, &b) -> cinematic)
+        // sends the message 'cinematic-skip to the cinematic process (exe+1B8B1D0(target
+        // exe+934C9C0, msg, a1..a4), a/b as boxed values of type 7); the cinematic handles it by
+        // jumping to its end (exe+1B2F982). A mid hook on that menu action tells us our player
+        // skipped; the friend's skip is done here the same way the menu does it.
+        constexpr uint64_t kMsgCinematicSkip = 0x05B2E3E8D836C5E6ull;   // "cinematic-skip"
+        std::atomic<bool> g_skipPressed{ false };
+        SafetyHookMid g_hkSkipMenu;
+        void hk_SkipMenu(safetyhook::Context& ctx) { (void)ctx; g_skipPressed.store(true, std::memory_order_relaxed); }
+        struct SkipIn { uint64_t cin = 0; float at = -100.0f; } g_skipIn;
+        // cutscenes that played here lately (a friend's cutscene we already saw is not joined again)
+        struct SeenCin { uint64_t cin = 0; float at = -100.0f; } g_cinSeen[8];
+        int g_cinSeenAt = 0;
+        bool SawCutsceneLately(uint64_t cin, float within)
+        {
+            for (const SeenCin& s : g_cinSeen) if (s.cin == cin && g_clock - s.at < within) return true;
+            return false;
+        }
+
+        bool SkipCutsceneHere()
+        {
+            struct Boxed { uint64_t v; uint32_t pad; uint32_t type; };
+            using MgrFn = uintptr_t(__fastcall*)();
+            using CurFn = uintptr_t(__fastcall*)(uintptr_t, uint64_t*, uint64_t*);
+            using SendFn = uintptr_t(__fastcall*)(uintptr_t, uint64_t, Boxed*, Boxed*, Boxed*, Boxed*);
+            const uintptr_t mgr = reinterpret_cast<MgrFn>(g_base + 0x1B31910)();
+            if (!mgr) return false;
+            uint64_t a = 0, b = 0;
+            const uintptr_t cin = reinterpret_cast<CurFn>(g_base + 0x1B32210)(mgr, &a, &b);
+            if (!cin) return false;
+            Boxed A{ a, 0, 7 }, B{ b, 0, 7 }, Z1{ 0, 0, 0 }, Z2{ 0, 0, 0 };
+            reinterpret_cast<SendFn>(g_base + 0x1B8B1D0)(g_base + 0x934C9C0, kMsgCinematicSkip, &A, &B, &Z1, &Z2);
+            return true;
+        }
+
         // ---- M3.112: story interactions without a cutscene ----------------------------------
         // A scripted door to the next part (Hillcrest's red "EXIT" doors) plays no cutscene and
         // is not a physical door, so neither the cutscene pull nor the door sync saw it: the
@@ -1632,6 +1670,39 @@ namespace coop {
 
         void TickCutscenePull(bool playing)
         {
+            // M3.117: which cutscene plays here (remembered), our skip, the friend's skip
+            static uint64_t s_cur = 0;
+            if (playing) {
+                const uint64_t now = CurrentCutsceneName();
+                if (now && now != s_cur) {
+                    s_cur = now;
+                    g_cinSeen[g_cinSeenAt] = { now, g_clock }; g_cinSeenAt = (g_cinSeenAt + 1) % 8;
+                }
+                for (SeenCin& s : g_cinSeen) if (s.cin == s_cur) s.at = g_clock;
+            }
+            if (g_skipPressed.exchange(false, std::memory_order_relaxed)) {
+                const uint64_t cin = playing ? CurrentCutsceneName() : s_cur;
+                if (cin && net::session::IsConnected()) {
+                    const NetSid64 e = cin;
+                    net::session::SendEvent(NEVT_COOP_CUTSKIP, e);
+                    TO1_LOG("[cutscene] we skipped %016llX -> told the friend\n", static_cast<unsigned long long>(cin));
+                }
+                else TO1_LOG("[cutscene] we skipped %016llX\n", static_cast<unsigned long long>(cin));
+            }
+            if (g_skipIn.cin) {
+                if (g_clock - g_skipIn.at > 60.0f) {
+                    TO1_LOG("[cutscene] the friend's skip of %016llX: that cutscene did not play here within 60 s\n", static_cast<unsigned long long>(g_skipIn.cin));
+                    g_skipIn = SkipIn{};
+                }
+                else if (!g_cfg.cutscenePull) g_skipIn = SkipIn{};
+                else if (playing && CurrentCutsceneName() == g_skipIn.cin) {
+                    const bool ok = SkipCutsceneHere();
+                    TO1_LOG("[cutscene] the friend skipped %016llX -> %s\n", static_cast<unsigned long long>(g_skipIn.cin), ok ? "skipped here too" : "could not skip here (no cinematic found)");
+                    if (ok) Flash("Your friend skipped the cutscene");
+                    g_skipIn = SkipIn{};
+                }
+            }
+
             CutPull& c = g_cutPull;
             if (c.pending) {
                 c.pending = false;
@@ -1643,6 +1714,14 @@ namespace coop {
                 else if (!ENTITY::DOES_EXIST(SID("player")) || ENTITY::GET_HEALTH(SID("player")) <= 0.0f) skip = "no player here (loading or dead)";
                 else if (playing) skip = "a cutscene already plays here";
                 else if (!CurrentTask(id) || id.node != e.node) skip = "we are in another chapter part";
+                // M3.117 (M3.116 test: the host had skipped ahead; the joined player's later start
+                // of the same cutscene pulled the host 615 m back into the old area)
+                else if (SawCutsceneLately(e.cin, 900.0f)) skip = "we saw that cutscene already (we are past it)";
+                else {
+                    const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                    const float fx = e.pos[0] - me.x, fy = e.pos[1] - me.y, fz = e.pos[2] - me.z;
+                    if (fx * fx + fy * fy + fz * fz > 150.0f * 150.0f) skip = "it is more than 150 m away (we are probably past it)";
+                }
                 if (skip) {
                     TO1_LOG("[cutscene] the friend started %016llX -> not moved there: %s\n", static_cast<unsigned long long>(e.cin), skip);
                 }
@@ -3123,6 +3202,8 @@ namespace coop {
             TO1_LOG("[menu] pause hook (command check exe+158F370): %s\n", g_hkCmdActive ? "ok" : "FAILED");
             g_hkSendEvent = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x15734D0), reinterpret_cast<void*>(hk_SendEvent));
             TO1_LOG("[interact] send-event hook (exe+15734D0): %s\n", g_hkSendEvent ? "ok" : "FAILED");
+            g_hkSkipMenu = safetyhook::create_mid(reinterpret_cast<void*>(g_base + 0xFE75EB), hk_SkipMenu);
+            TO1_LOG("[cutscene] skip hook (pause menu exe+FE75EB): %s\n", g_hkSkipMenu ? "ok" : "FAILED");
         }
 
         void SaveSetting(const char* key, const char* value)
@@ -4164,6 +4245,17 @@ namespace coop {
         memcpy(&g_cutPull.e, data, sizeof(CoopCutsceneEvent));
         g_cutPull.recvAt = g_clock;
         g_cutPull.pending = true;                          // handled on the next tick (TickCutscenePull)
+    }
+
+    void OnCutSkip(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        (void)senderSlot;
+        if (size < sizeof(NetSid64)) return;
+        NetSid64 cin;
+        memcpy(&cin, data, sizeof(cin));
+        g_skipIn.cin = static_cast<uint64_t>(cin);
+        g_skipIn.at = g_clock;                             // applied in TickCutscenePull while that cutscene plays here
+        TO1_LOG("[cutscene] the friend skipped %016llX\n", static_cast<unsigned long long>(g_skipIn.cin));
     }
 
     void OnObjMove(uint8_t senderSlot, const uint8_t* data, uint8_t size)

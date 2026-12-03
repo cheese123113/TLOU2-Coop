@@ -1984,6 +1984,9 @@ namespace net::replication {
         case NEVT_COOP_OBJMOVE:
             coop::OnObjMove(senderSlot, data, size);
             break;
+        case NEVT_COOP_CUTSKIP:
+            coop::OnCutSkip(senderSlot, data, size);
+            break;
         case NEVT_COOP_STEALTH:
             coop::enemies::OnStealth(senderSlot, data, size);
             break;
