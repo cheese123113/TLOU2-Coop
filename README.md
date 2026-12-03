@@ -43,6 +43,8 @@ To uninstall, delete `winmm.dll` and `tlou2-coop.ini` (and `winmm.dll.old` if th
   friends who are hosting (or press **F8** to join the first one found). This works from the main
   menu too: the game loads the host's chapter and puts you next to the host.
 - **Leave** in the menu (or **F6**) ends the session.
+- **Go to (friend)** in the menu puts you right behind your friend, if you are in the same part of
+  the story (since M3.116). The menu now also lines up on ultrawide screens (since M3.116).
 
 ### The CO-OP menu (Insert)
 
@@ -136,7 +138,8 @@ A missing `enemies` line counts as `local`.
   when a fight starts (testing).
 - **Doors and pickups:** a door one player opens opens for both. An item one player picks up
   disappears for the other. If the host dies or reloads, items picked up since the checkpoint
-  come back for both.
+  come back for both. A dumpster or cart one player pushes moves on the other's screen too (since
+  M3.116, untested).
 - **Joining late:** a player who joins mid-chapter gets the host's enemies (killed ones removed,
   new ones added), opened doors and taken items.
 - **Chapters:** when the host moves to a new part of the story, the joined player follows. A joined

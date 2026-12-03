@@ -31,6 +31,8 @@ namespace coop {
     void OnPart(uint8_t senderSlot, const uint8_t* data, uint8_t size);
     // M3.112 NEVT_COOP_INTERACT: the partner used an object and its story went on.
     void OnInteract(uint8_t senderSlot, const uint8_t* data, uint8_t size);
+    // M3.116 NEVT_COOP_OBJMOVE: an object the partner pushes (a dumpster) is here now.
+    void OnObjMove(uint8_t senderSlot, const uint8_t* data, uint8_t size);
 
     // The playable character of the current story day ("abby" on Abby's days, else "ellie").
     const char* LocalCharacterLook();

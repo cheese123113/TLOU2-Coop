@@ -819,6 +819,7 @@ namespace coop {
 
         float g_lastSpawnTry = -100.0f;
         int   g_spawnFails = 0;
+        bool  g_spawnWaitingForLevel = false;              // M3.116: the last try found only inactive spawners
         float g_clock = 0.0f;
         bool  g_hooksOn = false;
         std::atomic<bool> g_cutscenePlaying{ false };     // M3.98: a cutscene plays on our screen (TickCutsceneCollision)
@@ -1483,7 +1484,7 @@ namespace coop {
         // cutscene already plays here, or we are in another chapter part. A cutscene that starts
         // from an interaction (a door, a button) is not started by standing there -- M3.109:
         // the object the friend used comes with the message and is used here (request-interact).
-        struct PosSample { float t = -100.0f; Vector3 p{}; Quaternion q{}; };
+        struct PosSample { float t = -100.0f; Vector3 p{}; Quaternion q{}; bool cin = false; };
         PosSample g_posHist[8];
         int       g_posHistAt = 0;
         float     g_nextPosSample = 0.0f;
@@ -1500,6 +1501,7 @@ namespace coop {
             bool watching = false;                         // waiting to see whether ours starts
             uint64_t interact = 0;                         // M3.109: the object the friend used
             int presses = 0;                               // M3.111: 1 = interact-with was used
+            bool lateMoved = false;                        // M3.116: moved on to the friend's last spot
         } g_cutPull;
 
         // ---- M3.112: story interactions without a cutscene ----------------------------------
@@ -1553,7 +1555,7 @@ namespace coop {
             g_nextPosSample = g_clock + 0.1f;
             const Transform t = LOCATOR::GET_TRANSFORM(SID("player"));
             if (!std::isfinite(t.Position.x) || !std::isfinite(t.Position.z)) return;
-            g_posHist[g_posHistAt] = { g_clock, t.Position, t.Rotation };
+            g_posHist[g_posHistAt] = { g_clock, t.Position, t.Rotation, g_cutscenePlaying.load(std::memory_order_relaxed) };
             g_posHistAt = (g_posHistAt + 1) % 8;
             // get-best-nearby-interactable (exe+ACAF60, no arguments): the name of the object the
             // player's button prompt is for, 0 = none
@@ -1580,6 +1582,17 @@ namespace coop {
             return true;
         }
 
+        // M3.116: the last sample taken before the cutscene began (no cutscene on yet), within 1 s
+        bool PosLastBeforeCutscene(Vector3& p)
+        {
+            const PosSample* best = nullptr;
+            for (const PosSample& s : g_posHist)
+                if (!s.cin && s.t >= g_clock - 1.0f && (!best || s.t > best->t)) best = &s;
+            if (!best) return false;
+            p = best->p;
+            return true;
+        }
+
         void SendCutsceneStart(uint64_t name)
         {
             if (g_cutPull.name && name == g_cutPull.name && g_clock - g_cutPull.at < 20.0f) {
@@ -1603,14 +1616,17 @@ namespace coop {
             e.pos[0] = p.x; e.pos[1] = p.y; e.pos[2] = p.z;
             e.rot[0] = q.x; e.rot[1] = q.y; e.rot[2] = q.z; e.rot[3] = q.w;
             e.interact = (g_lastInteract && g_clock - g_lastInteractAt < 1.5f) ? g_lastInteract : 0;
+            Vector3 late = p;
+            PosLastBeforeCutscene(late);
+            e.late[0] = late.x; e.late[1] = late.y; e.late[2] = late.z;
             if (g_used.obj && (g_used.obj == e.interact || g_clock - g_used.at < 15.0f)) {
                 TO1_LOG("[interact] a cutscene started after we used %016llX -> the cutscene pull takes it\n",
                     static_cast<unsigned long long>(g_used.obj));
                 g_used = UsedObj{};
             }
             net::session::SendEvent(NEVT_COOP_CUTSCENE, e);
-            TO1_LOG("[cutscene] told the friend: %016llX started here, at %.1f %.1f %.1f (object used: %016llX %s)\n",
-                static_cast<unsigned long long>(name), p.x, p.y, p.z, static_cast<unsigned long long>(e.interact),
+            TO1_LOG("[cutscene] told the friend: %016llX started here, at %.1f %.1f %.1f, last at %.1f %.1f %.1f (object used: %016llX %s)\n",
+                static_cast<unsigned long long>(name), p.x, p.y, p.z, late.x, late.y, late.z, static_cast<unsigned long long>(e.interact),
                 e.interact ? (SidName(e.interact) ? SidName(e.interact) : "?") : "none");
         }
 
@@ -1637,7 +1653,7 @@ namespace coop {
                     const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
                     if (d > 2.0f) TeleportPlayer(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] });
                     c.name = e.cin; c.at = g_clock; c.watching = true;
-                    c.interact = e.interact; c.presses = 0;
+                    c.interact = e.interact; c.presses = 0; c.lateMoved = false;
                     Flash("Your friend started a cutscene - joining it");
                     TO1_LOG("[cutscene] the friend started %016llX -> %s (%.1f m away)\n",
                         static_cast<unsigned long long>(e.cin), d > 2.0f ? "moved to where it started" : "already there", d);
@@ -1673,6 +1689,22 @@ namespace coop {
                             static_cast<unsigned long long>(c.interact), SidName(c.interact) ? SidName(c.interact) : "?",
                             g_clock - c.at, static_cast<unsigned long long>(ours));
                     }
+                }
+                // M3.116 (M3.115 test: the friend vaulted down into the Jesse cutscene; the spot ~0.4 s
+                // before was still up on the ledge, 1.3 m from the host, whose cutscene never
+                // started until it jumped down too): not started 1.2 s after the move -> move on to
+                // where the friend stood in its last sample before the cutscene
+                else if (!c.interact && !c.lateMoved && g_clock - c.at > 1.2f) {
+                    c.lateMoved = true;
+                    const Vector3 late{ c.e.late[0], c.e.late[1], c.e.late[2] };
+                    const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                    const float dx = late.x - me.x, dy = late.y - me.y, dz = late.z - me.z;
+                    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (std::isfinite(d) && (late.x != 0.0f || late.y != 0.0f || late.z != 0.0f) && d > 0.5f) {
+                        TeleportPlayer(late, Quaternion{ c.e.rot[0], c.e.rot[1], c.e.rot[2], c.e.rot[3] });
+                        TO1_LOG("[cutscene] not started 1.2 s after the move -> moved on to where the friend was last (%.1f m away)\n", d);
+                    }
+                    else TO1_LOG("[cutscene] not started 1.2 s after the move; already at the friend's last spot (%.1f m away)\n", d);
                 }
                 else if (g_clock - c.at > 6.0f) {
                     c.watching = false;
@@ -1796,6 +1828,119 @@ namespace coop {
             }
         }
 
+        // ---- M3.116: pushed objects (M3.115 test screenshot: a dumpster the host pushed stayed
+        // put on the joined player's screen) ------------------------------------------------
+        // Push objects (dumpsters, carts) are interactables: the button prompt is for them while
+        // the player grabs one. Every object the prompt was for in the last 30 s is watched; one
+        // that moved more than 0.3 m from where it was first seen, within 5 m of our player, is
+        // being moved by us -> its position goes to the partner ~7 times a second, and once more
+        // when it stood still for 1 s. Doors (rotated, synced on their own) and objects that went
+        // away (pickups) are left out. The receiver puts its copy there (set-object-locator).
+        struct Movable { uint64_t obj = 0; Vector3 home{}; float seenAt = -100.0f, sentAt = -100.0f, stillSince = -1.0f, rxAt = -100.0f; Vector3 sent{}; bool moving = false; };
+        Movable g_movables[8];
+        struct ObjMoveIn { bool pending = false; CoopObjMoveEvent e{}; };
+        ObjMoveIn g_objIn[8];
+
+        float Dist3(const Vector3& a, const Vector3& b)
+        {
+            const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
+            return std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        Movable* FindMovable(uint64_t obj, bool add)
+        {
+            for (Movable& m : g_movables) if (m.obj == obj) return &m;
+            if (!add) return nullptr;
+            Movable* slot = nullptr;
+            for (Movable& m : g_movables) if (!m.obj) { slot = &m; break; }
+            if (!slot)                                         // the oldest one that is not moving
+                for (Movable& m : g_movables) if (!m.moving && (!slot || m.seenAt < slot->seenAt)) slot = &m;
+            if (!slot) return nullptr;
+            *slot = Movable{};
+            slot->obj = obj;
+            return slot;
+        }
+
+        void TickObjSync()
+        {
+            // ---- receiver: apply the partner's latest positions
+            for (ObjMoveIn& in : g_objIn) {
+                if (!in.pending) continue;
+                in.pending = false;
+                const CoopObjMoveEvent& e = in.e;
+                if (!ENTITY::DOES_EXIST(e.obj)) {
+                    static uint64_t s_missLogged = 0;
+                    if (s_missLogged != e.obj) { s_missLogged = e.obj; TO1_LOG("[objsync] the friend moves %016llX, which is not here\n", static_cast<unsigned long long>(e.obj)); }
+                    continue;
+                }
+                const Vector3 p{ e.pos[0], e.pos[1], e.pos[2] };
+                LOCATOR::SET_OBJECT_LOCATOR(e.obj, MEMORY::ALLOC_BOUND_FRAME(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] }));
+                Movable* m = FindMovable(e.obj, true);
+                if (m) {
+                    if (g_clock - m->rxAt > 5.0f)
+                        TO1_LOG("[objsync] the friend moves %016llX \"%s\" -> moved here too (%.1f %.1f %.1f)\n", static_cast<unsigned long long>(e.obj),
+                            SidName(e.obj) ? SidName(e.obj) : "?", p.x, p.y, p.z);
+                    m->rxAt = g_clock; m->home = p; m->sent = p; m->moving = false; m->stillSince = -1.0f; m->seenAt = g_clock;
+                }
+                if (e.final) TO1_LOG("[objsync] %016llX stopped at %.1f %.1f %.1f (the friend's push)\n", static_cast<unsigned long long>(e.obj), p.x, p.y, p.z);
+            }
+
+            // ---- sender: watch what our button prompt is for
+            static float s_next = 0.0f;
+            if (g_clock < s_next) return;
+            s_next = g_clock + 0.1f;
+            if (!ENTITY::DOES_EXIST(SID("player"))) return;
+            if (g_lastInteract && g_clock - g_lastInteractAt < 0.5f) {
+                const char* n = SidName(g_lastInteract);
+                const bool door = n && std::strncmp(n, "door-", 5) == 0;
+                if (!door && ENTITY::DOES_EXIST(g_lastInteract)) {
+                    Movable* m = FindMovable(g_lastInteract, false);
+                    if (!m && (m = FindMovable(g_lastInteract, true)) != nullptr) {
+                        m->home = m->sent = LOCATOR::GET_TRANSFORM(g_lastInteract).Position;
+                    }
+                    if (m) m->seenAt = g_clock;
+                }
+            }
+            const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+            for (Movable& m : g_movables) {
+                if (!m.obj) continue;
+                if (!ENTITY::DOES_EXIST(m.obj) || (!m.moving && g_clock - m.seenAt > 30.0f)) { m = Movable{}; continue; }
+                if (g_clock - m.rxAt < 2.0f) continue;         // the partner moves it right now
+                const Transform t = LOCATOR::GET_TRANSFORM(m.obj);
+                if (!std::isfinite(t.Position.x)) continue;
+                const bool isNear = Dist3(t.Position, me) < 5.0f;
+                const float step = Dist3(t.Position, m.sent);
+                auto send = [&](uint8_t fin) {
+                    CoopObjMoveEvent e{};
+                    e.obj = m.obj;
+                    e.pos[0] = t.Position.x; e.pos[1] = t.Position.y; e.pos[2] = t.Position.z;
+                    e.rot[0] = t.Rotation.x; e.rot[1] = t.Rotation.y; e.rot[2] = t.Rotation.z; e.rot[3] = t.Rotation.w;
+                    e.final = fin;
+                    net::session::SendEvent(NEVT_COOP_OBJMOVE, e);
+                    m.sent = t.Position; m.sentAt = g_clock; m.seenAt = g_clock;
+                };
+                if (!m.moving) {
+                    if (isNear && Dist3(t.Position, m.home) > 0.3f) {
+                        m.moving = true; m.stillSince = -1.0f;
+                        TO1_LOG("[objsync] we move %016llX \"%s\" (%.1f m from where it was) -> sending it to the friend\n",
+                            static_cast<unsigned long long>(m.obj), SidName(m.obj) ? SidName(m.obj) : "?", Dist3(t.Position, m.home));
+                        send(0);
+                    }
+                    continue;
+                }
+                if (step > 0.05f) {
+                    m.stillSince = -1.0f;
+                    if (g_clock - m.sentAt >= 0.15f) send(0);
+                }
+                else if (m.stillSince < 0.0f) m.stillSince = g_clock;
+                else if (g_clock - m.stillSince > 1.0f) {
+                    send(1);
+                    m.moving = false; m.home = t.Position;
+                    TO1_LOG("[objsync] %016llX stopped at %.1f %.1f %.1f -> told the friend\n", static_cast<unsigned long long>(m.obj), t.Position.x, t.Position.y, t.Position.z);
+                }
+            }
+        }
+
         // M3.112: "couldn't use listen mode" (M3.111 test, the joined player). Logged when the
         // listen button is pressed: the game's own option check is-listen-mode-player-enabled?
         // (exe+417D30, no arguments: [component 0 + 0x47E8] != 0; 2 = toggle mode, see
@@ -1889,7 +2034,7 @@ namespace coop {
                     s_lastFrameLog = g_clock;
                     LogCutsceneInfo("playing");
                 }
-                if (coopOn) { TickCutscenePull(playing); TickInteractPull(playing); TickListenLog(); }
+                if (coopOn) { TickCutscenePull(playing); TickInteractPull(playing); TickListenLog(); TickObjSync(); }
                 else { g_cutPull = CutPull{}; g_used = UsedObj{}; g_intPull.stage = 0; g_intPull.pending = false; }
                 if (playing && !s_playing) s_lastFrameLog = g_clock;
                 if (!playing && s_playing && !coopOn) {
@@ -2871,7 +3016,33 @@ namespace coop {
         StringId64 g_menuShownCheck = 0;                   // M3.88: game menu stack we asked to come back ...
         float      g_menuShownCheckAt = 0.0f;              // ... and when to check it did (log; show again if not)
         StringId64 g_menuHidden[2] = {};                   // game menu stacks we hid while open
-        float      g_mx = 640.0f, g_my = 360.0f;           // pointer, 1280x720
+        float      g_mx = 640.0f, g_my = 360.0f;           // pointer, in the text space (g_uiW x 720)
+        // M3.116 (ultrawide, M3.103 screenshot from a 21:9 screen: text and buttons started left of
+        // the panel, both labels sat on the teal "Host" button, the panel's right part was empty):
+        // the engine stretches debug-draw RECTANGLES over the whole width as 1280 x 720, but draws
+        // TEXT at the height's scale from the left edge, so its space is 720 * aspect wide. The
+        // menu is laid out in the text space (g_uiW wide) and ui::Rect squeezes x by 1280 / g_uiW.
+        // Narrower than 16:9: left as it was (1280).
+        float      g_uiW = 1280.0f;
+        void UpdateUiWidth()
+        {
+            static float s_next = 0.0f;
+            if (g_clock < s_next) return;
+            s_next = g_clock + 1.0f;
+            HWND w = GetForegroundWindow();
+            if (!w) return;
+            DWORD pid = 0;
+            GetWindowThreadProcessId(w, &pid);
+            if (pid != GetCurrentProcessId()) return;
+            RECT rc{};
+            if (!GetClientRect(w, &rc) || rc.right <= 0 || rc.bottom <= 0) return;
+            float nw = 720.0f * static_cast<float>(rc.right) / static_cast<float>(rc.bottom);
+            if (nw < 1280.0f) nw = 1280.0f;
+            if (std::fabs(nw - g_uiW) > 1.0f) {
+                TO1_LOG("[menu] game window %ldx%ld -> menu text space %.0f x 720 (boxes squeezed by %.3f)\n", rc.right, rc.bottom, nw, 1280.0f / nw);
+                g_uiW = nw;
+            }
+        }
         bool       g_mDown = false, g_mClick = false;
         std::function<void()> g_menuPending;               // run after drawing (never mid-frame)
 
@@ -3000,7 +3171,11 @@ namespace coop {
                 auto ch = [](uint32_t v) { return static_cast<uint32_t>(std::pow(v / 255.0f, 2.2f) * 255.0f + 0.5f); };
                 return (c & 0xFF000000u) | (ch((c >> 16) & 0xFF) << 16) | (ch((c >> 8) & 0xFF) << 8) | ch(c & 0xFF);
             }
-            void Rect(float x, float y, float w, float h, uint32_t c) { DebugDrawCommon::DrawRectangle(x, y, x + w, y + h, Lin(c)); }
+            void Rect(float x, float y, float w, float h, uint32_t c)
+            {
+                const float k = 1280.0f / g_uiW;               // M3.116: text space -> the rectangles' 1280 space
+                DebugDrawCommon::DrawRectangle(x * k, y, (x + w) * k, y + h, Lin(c));
+            }
             void Frame(float x, float y, float w, float h, uint32_t c)
             {
                 Rect(x, y, w, 1.0f, c); Rect(x, y + h - 1.0f, w, 1.0f, c);
@@ -3061,7 +3236,8 @@ namespace coop {
             const float left = g_flashUntil - g_clock;
             const float a = left < 0.6f ? left / 0.6f : 1.0f;              // fade over the last 0.6 s
             const vec2 t = ui::Size(g_flash, 0.62f);
-            const float w = t.x + 48.0f, h = 34.0f, x = (1280.0f - w) * 0.5f, y = 26.0f;
+            UpdateUiWidth();
+            const float w = t.x + 48.0f, h = 34.0f, x = (g_uiW - w) * 0.5f, y = 26.0f;
             ui::Rect(x, y, w, h, _rgba(24, 27, 32, static_cast<uint32_t>(235 * a)));
             ui::Rect(x, y, 3.0f, h, _rgba(40, 150, 118, static_cast<uint32_t>(255 * a)));
             ui::Text(x + 26.0f, y + (h - t.y) * 0.5f, 0.62f, _rgba(240, 242, 245, static_cast<uint32_t>(255 * a)), g_flash);
@@ -3097,7 +3273,8 @@ namespace coop {
             const vec2 sp = ui::Size(pre, sz), sk = ui::Size(key, 0.58f), so = ui::Size(post, sz);
             const float kw = sk.x + 20.0f, gap = 10.0f;
             const float w = 22.0f + sp.x + gap + kw + gap + so.x + 22.0f, h = 46.0f;
-            const float x = 1280.0f - 24.0f - w + slide, y = 720.0f - 24.0f - h;
+            UpdateUiWidth();
+            const float x = g_uiW - 24.0f - w + slide, y = 720.0f - 24.0f - h;
             ui::Rect(x + 3.0f, y + 4.0f, w, h, A(_rgba(0, 0, 0, 90)));                 // shadow
             ui::Rect(x, y, w, h, A(_rgba(24, 27, 32, 240)));
             ui::Rect(x, y, 3.0f, h, A(_rgba(40, 150, 118, 255)));                       // accent edge
@@ -3276,8 +3453,40 @@ namespace coop {
                 const char* label = (g_searching && !net::session::IsRunning()) ? "Stop looking"
                                   : net::session::IsHost() ? "Stop hosting" : "Leave the game";
                 if (Button(x, by, bw, bh, label, 2)) g_menuPending = [] { CloseMenu(); StopSession(); };
-                Text(x + bw + 16.0f, by + 8.0f, 0.6f, kFaint, "You keep playing on your own");
-                Text(x + bw + 16.0f, by + 24.0f, 0.6f, kFaint, "after the session ends.");
+                // M3.116: "Go to <friend>" -- right behind them. Only in the same story part (another
+                // part's map is not loaded here), not during a cutscene, and with a fresh position.
+                if (net::session::IsConnected()) {
+                    NetPlayer* fr = nullptr;
+                    for (NetPlayer& p : NetPlayers::Remotes()) { fr = &p; break; }
+                    TaskId id;
+                    const char* why = nullptr;
+                    if (!fr || fr->SecondsSinceLastPacket(g_clock) > 3.0f) why = "No position from your friend yet";
+                    else if (!ENTITY::DOES_EXIST(SID("player")) || ENTITY::GET_HEALTH(SID("player")) <= 0.0f) why = "Not while loading or dead";
+                    else if (g_cutscenePlaying.load(std::memory_order_relaxed)) why = "Not during a cutscene";
+                    else if (!CurrentTask(id) || (g_partnerPart.known && g_partnerPart.node && g_partnerPart.node != id.node))
+                        why = "Your friend is in another part of the story";
+                    char go[64];
+                    snprintf(go, sizeof(go), "Go to %s", fr ? fr->DisplayName() : "friend");
+                    if (Button(x + bw + 16.0f, by, bw, bh, go, 1, why == nullptr) && !why && fr) {
+                        const PlayerNetState st = fr->State();
+                        g_menuPending = [st] {
+                            CloseMenu();
+                            const Quaternion q{ st.rotX, st.rotY, st.rotZ, st.rotW };
+                            const float fx = 2.0f * (q.x * q.z + q.w * q.y), fz = 1.0f - 2.0f * (q.x * q.x + q.y * q.y);
+                            const float fl = std::sqrt(fx * fx + fz * fz);
+                            Vector3 p{ st.posX, st.posY, st.posZ };
+                            if (fl > 0.01f) { p.x -= fx / fl * 1.0f; p.z -= fz / fl * 1.0f; }   // 1 m behind them
+                            TeleportPlayer(p, q);
+                            TO1_LOG("[menu] teleported to the friend: %.1f %.1f %.1f\n", p.x, p.y, p.z);
+                            Flash("Moved to your friend");
+                        };
+                    }
+                    Text(x + bw + 16.0f, by + bh + 8.0f, 0.58f, kFaint, why ? why : "Puts you right behind your friend.");
+                }
+                else {
+                    Text(x + bw + 16.0f, by + 8.0f, 0.6f, kFaint, "You keep playing on your own");
+                    Text(x + bw + 16.0f, by + 24.0f, 0.6f, kFaint, "after the session ends.");
+                }
             }
 
             // update strip
@@ -3608,13 +3817,14 @@ namespace coop {
                 else if (inGame && coopOn) TO1_LOG("[menu] in a co-op session: the game keeps running while the menu is open\n");
             }
 
-            // the pointer: the Windows cursor in the game window, mapped to 1280x720
+            // the pointer: the Windows cursor in the game window, mapped to g_uiW x 720
+            UpdateUiWidth();
             if (focused) {
                 if (HWND wnd = GetForegroundWindow()) {
                     POINT p{}; RECT rc{};
                     RealCursorPos(&p); ScreenToClient(wnd, &p); GetClientRect(wnd, &rc);
                     if (rc.right > 0 && rc.bottom > 0) {
-                        g_mx = std::clamp(p.x * 1280.0f / rc.right, 0.0f, 1279.0f);
+                        g_mx = std::clamp(p.x * g_uiW / rc.right, 0.0f, g_uiW - 1.0f);
                         g_my = std::clamp(p.y * 720.0f / rc.bottom, 0.0f, 719.0f);
                     }
                 }
@@ -3625,8 +3835,8 @@ namespace coop {
             else g_mClick = false;
 
             using namespace ui;
-            const float W = 620.0f, H = 500.0f, X = (1280.0f - W) * 0.5f, Y = (720.0f - H) * 0.5f;
-            Rect(0.0f, 0.0f, 1280.0f, 720.0f, TIME::IS_GAME_PAUSED() ? _rgba(0, 0, 0, 225) : kDim);   // M3.93: darker over the game's pause menu
+            const float W = 620.0f, H = 500.0f, X = (g_uiW - W) * 0.5f, Y = (720.0f - H) * 0.5f;
+            Rect(0.0f, 0.0f, g_uiW, 720.0f, TIME::IS_GAME_PAUSED() ? _rgba(0, 0, 0, 225) : kDim);   // M3.93: darker over the game's pause menu
             Rect(X + 4.0f, Y + 6.0f, W, H, _rgba(0, 0, 0, 90));          // soft shadow
             Rect(X, Y, W, H, kPanel);
             Rect(X, Y, W, 64.0f, kHeader);
@@ -3954,6 +4164,21 @@ namespace coop {
         memcpy(&g_cutPull.e, data, sizeof(CoopCutsceneEvent));
         g_cutPull.recvAt = g_clock;
         g_cutPull.pending = true;                          // handled on the next tick (TickCutscenePull)
+    }
+
+    void OnObjMove(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        (void)senderSlot;
+        if (size < sizeof(CoopObjMoveEvent)) return;
+        CoopObjMoveEvent e;
+        memcpy(&e, data, sizeof(e));
+        ObjMoveIn* slot = nullptr;                         // the newest position per object wins
+        for (ObjMoveIn& in : g_objIn) if (in.pending && in.e.obj == e.obj) { slot = &in; break; }
+        if (!slot) for (ObjMoveIn& in : g_objIn) if (!in.pending) { slot = &in; break; }
+        if (!slot) slot = &g_objIn[0];
+        if (slot->pending && slot->e.final && slot->e.obj == e.obj && !e.final) e.final = 0;
+        slot->e = e;
+        slot->pending = true;                              // applied on the next tick (TickObjSync)
     }
 
     void OnInteract(uint8_t senderSlot, const uint8_t* data, uint8_t size)
@@ -4671,6 +4896,7 @@ namespace coop {
     void OnPartnerSpawnAttempt(bool ok)
     {
         g_lastSpawnTry = g_clock;
+        if (!ok && g_spawnWaitingForLevel) { g_spawnWaitingForLevel = false; return; }   // M3.116
         if (ok) g_spawnFails = 0;
         else    ++g_spawnFails;
     }
@@ -4696,12 +4922,16 @@ namespace coop {
         std::stable_partition(cands.begin(), cands.end(), [](const SpawnerInfo& s) { return SpawnerActive(s.sp); });
         const StringId64 lookSid = (look && look[0]) ? ToStringId64(look) : 0;
 
-        int tried = 0;
+        int tried = 0, inactive = 0;
         for (const SpawnerInfo& s : cands) {
             uint8_t f0 = 0, f1 = 0;
             if (!SafeRead(s.sp + kSpFlags0, &f0, 1) || !SafeRead(s.sp + kSpFlags1, &f1, 1)) continue;
             if (f0 & kDisabled) continue;
             if (IsBadSpawner(s.sid)) continue;             // M3.103: its copies vanish at once
+            // M3.116 (M3.115 test: with only state B spawners loaded, 15 copies in a row were
+            // removed at once and each spawner was then skipped for 2 minutes, also once its level
+            // was active): state B spawners are not tried at all -- wait for the level instead
+            if (!SpawnerActive(s.sp)) { ++inactive; continue; }
             if (tried++ >= 8) break;
 
             const uintptr_t ownLevel = SpawnerLevel(s.sp);
@@ -4727,6 +4957,15 @@ namespace coop {
                 TO1_LOG("[coop]   (spawn took %llu ms)\n", static_cast<unsigned long long>(GetTickCount64() - startMs));
                 return npc;
             }
+        }
+        if (tried == 0 && inactive > 0) {
+            static float s_waitLogAt = -100.0f;
+            if (g_clock - s_waitLogAt > 10.0f) {
+                s_waitLogAt = g_clock;
+                TO1_LOG("[coop] partner spawn: %d spawner(s) here, but their part of the level is not active yet (state B) -> waiting for it\n", inactive);
+            }
+            g_spawnWaitingForLevel = true;                 // OnPartnerSpawnAttempt: not a failure, try again in 3 s
+            return 0;
         }
         TO1_LOG("[coop] partner spawn: all %d tries failed (at %.1f %.1f %.1f, took %llu ms)\n", tried, pos.x, pos.y, pos.z,
             static_cast<unsigned long long>(GetTickCount64() - startMs));

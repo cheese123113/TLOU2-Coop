@@ -10,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 71;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT
+constexpr uint16_t kProtocolVersion = 72;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT, 72 CoopCutsceneEvent.late + NEVT_COOP_OBJMOVE
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -187,6 +187,7 @@ enum NetEventType : uint8_t {
     NEVT_COOP_STEALTH,       // CoopStealthEvent      -- co-op: both ways, once a second: are enemies here fighting our player
     NEVT_COOP_PART,          // CoopPartEvent         -- co-op: both ways, once a second + on change: our chapter part and cutscene
     NEVT_COOP_INTERACT,      // CoopInteractEvent     -- co-op: both ways, our player used an object and the story went on
+    NEVT_COOP_OBJMOVE,       // CoopObjMoveEvent      -- co-op: both ways, an object our player pushes (a dumpster) is here now
 };
 
 // M3.99 (cutscene step 3): a cutscene started in the sender's game. `cin` = the cinematic's
@@ -196,8 +197,10 @@ enum NetEventType : uint8_t {
 // interact (protocol 70): the object the sender's player could use just before the cutscene
 // (get-best-nearby-interactable, within 1.5 s), 0 = none -- the receiver uses it if standing
 // at the start does not start the cutscene (a door, a button)
-struct CoopCutsceneEvent { NetSid64 cin; NetSid64 node; float pos[3]; float rot[4]; NetSid64 interact; };
-static_assert(sizeof(CoopCutsceneEvent) == 52, "CoopCutsceneEvent layout");
+// M3.116 (protocol 72): late = where the sender stood in its last sample before the cutscene
+// (pos is ~0.4 s before; a vault or drop into the trigger is still on the ledge there)
+struct CoopCutsceneEvent { NetSid64 cin; NetSid64 node; float pos[3]; float rot[4]; NetSid64 interact; float late[3]; };
+static_assert(sizeof(CoopCutsceneEvent) == 64, "CoopCutsceneEvent layout");
 
 struct CoopMusicEvent { NetSid64 playlist; };
 struct CoopVoxEvent   { NetSid64 npc; NetSid64 line; };
@@ -229,6 +232,11 @@ static_assert(sizeof(CoopPartEvent) == 16, "CoopPartEvent layout");
 // same object (interact-with).
 struct CoopInteractEvent { NetSid64 obj; NetSid64 node; NetSid64 oldTask; NetSid64 newTask; float pos[3]; float rot[4]; };
 static_assert(sizeof(CoopInteractEvent) == 60, "CoopInteractEvent layout");
+
+// M3.116 (protocol 72): an object the sender's player pushes or drags (a dumpster, a cart) is at
+// pos/rot now; sent ~7 times a second while it moves, final = 1 once it stopped
+struct CoopObjMoveEvent { NetSid64 obj; float pos[3]; float rot[4]; uint8_t final; };
+static_assert(sizeof(CoopObjMoveEvent) == 37, "CoopObjMoveEvent layout");
 
 // Late-join world state, sent by the host every 10 s in chunks that fit the 200 B event cap.
 constexpr int kCoopSidsPerEvent = 24;       // 1 + 24 * 8 = 193 B
