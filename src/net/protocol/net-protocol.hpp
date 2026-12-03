@@ -10,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 70;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact
+constexpr uint16_t kProtocolVersion = 71;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -186,6 +186,7 @@ enum NetEventType : uint8_t {
     NEVT_COOP_CUTSCENE,      // CoopCutsceneEvent     -- co-op: both ways, a cutscene just started here
     NEVT_COOP_STEALTH,       // CoopStealthEvent      -- co-op: both ways, once a second: are enemies here fighting our player
     NEVT_COOP_PART,          // CoopPartEvent         -- co-op: both ways, once a second + on change: our chapter part and cutscene
+    NEVT_COOP_INTERACT,      // CoopInteractEvent     -- co-op: both ways, our player used an object and the story went on
 };
 
 // M3.99 (cutscene step 3): a cutscene started in the sender's game. `cin` = the cinematic's
@@ -221,6 +222,13 @@ struct CoopStealthEvent { uint8_t ownAi; uint8_t seen; };
 // starts on the other screen.
 struct CoopPartEvent { NetSid64 node; NetSid64 cin; };
 static_assert(sizeof(CoopPartEvent) == 16, "CoopPartEvent layout");
+
+// M3.112 (protocol 71): the sender's player used `obj` (a scripted door, a button: no cutscene)
+// and its story part went from (node, oldTask) to newTask within 15 s. pos / rot = where the
+// player stood just before. A receiver still in (node, oldTask) is moved there and uses the
+// same object (interact-with).
+struct CoopInteractEvent { NetSid64 obj; NetSid64 node; NetSid64 oldTask; NetSid64 newTask; float pos[3]; float rot[4]; };
+static_assert(sizeof(CoopInteractEvent) == 60, "CoopInteractEvent layout");
 
 // Late-join world state, sent by the host every 10 s in chunks that fit the 200 B event cap.
 constexpr int kCoopSidsPerEvent = 24;       // 1 + 24 * 8 = 193 B

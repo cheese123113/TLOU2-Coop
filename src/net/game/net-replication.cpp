@@ -1978,6 +1978,9 @@ namespace net::replication {
         case NEVT_COOP_PART:
             coop::OnPart(senderSlot, data, size);
             break;
+        case NEVT_COOP_INTERACT:
+            coop::OnInteract(senderSlot, data, size);
+            break;
         case NEVT_COOP_STEALTH:
             coop::enemies::OnStealth(senderSlot, data, size);
             break;

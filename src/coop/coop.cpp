@@ -1465,6 +1465,43 @@ namespace coop {
             int presses = 0;                               // M3.111: 1 = interact-with was used
         } g_cutPull;
 
+        // ---- M3.112: story interactions without a cutscene ----------------------------------
+        // A scripted door to the next part (Hillcrest's red "EXIT" doors) plays no cutscene and
+        // is not a physical door, so neither the cutscene pull nor the door sync saw it: the
+        // partner stayed behind. The game's send-event routine (exe+15734D0: out, from handle*,
+        // message sid, target handle*, 4 argument pointers) carries every 'interact -- the
+        // button's path (exe+1BB947E) and interact-with (exe+1BB454C) both go through it. When
+        // the target is the object our own button prompt is for, our player used it. If our
+        // story part then changes within 15 s (and no cutscene took the job), the partner is
+        // told; a partner still in the old part is moved there and uses the same object.
+        constexpr uint64_t kMsgInteract = 0xE86873F0FA4FE5EFull;   // "interact"
+        std::atomic<uint64_t> g_promptObjA{ 0 };            // g_lastInteract while fresh (read by the hook)
+        std::atomic<uint64_t> g_usedSeen{ 0 };              // set by the hook: our player used this object
+        struct UsedObj { uint64_t obj = 0; float at = -100.0f; TaskId task{}; Vector3 p{}; Quaternion q{}; } g_used;
+        struct IntPull {
+            bool pending = false;                          // a message arrived, not handled yet
+            float recvAt = 0.0f;
+            CoopInteractEvent e{};
+            int stage = 0;                                 // 1 = moved, waiting to use; 2 = used, watching
+            float at = -100.0f;
+            uint64_t echoObj = 0;                          // an object the sync itself used here
+            float echoAt = -100.0f;
+        } g_intPull;
+
+        SafetyHookInline g_hkSendEvent;
+        uintptr_t __fastcall hk_SendEvent(uintptr_t out, uintptr_t from, uint64_t msg, uintptr_t to,
+            uintptr_t a5, uintptr_t a6, uintptr_t a7, uintptr_t a8)
+        {
+            if (msg == kMsgInteract && to) {
+                const uint64_t want = g_promptObjA.load(std::memory_order_relaxed);
+                uintptr_t h = 0, proc = 0; uint32_t id = 0, pid = 0; uint64_t name = 0;
+                if (want && SafeRead(to, &h, 8) && SafeRead(to + 8, &id, 4) && h && SafeRead(h + 8, &proc, 8) && proc &&
+                    SafeRead(proc + 0x94, &pid, 4) && pid == id && SafeRead(proc + 0xC0, &name, 8) && name == want)
+                    g_usedSeen.store(name, std::memory_order_relaxed);
+            }
+            return g_hkSendEvent.call<uintptr_t>(out, from, msg, to, a5, a6, a7, a8);
+        }
+
         void SamplePlayerPos()
         {
             if (g_clock < g_nextPosSample) return;
@@ -1479,6 +1516,7 @@ namespace coop {
                 g_lastInteract = it;
                 g_lastInteractAt = g_clock;
             }
+            g_promptObjA.store(g_clock - g_lastInteractAt < 1.5f ? g_lastInteract : 0, std::memory_order_relaxed);
         }
 
         // where our player stood ~0.4 s before now (the cutscene may already have moved it)
@@ -1520,6 +1558,11 @@ namespace coop {
             e.pos[0] = p.x; e.pos[1] = p.y; e.pos[2] = p.z;
             e.rot[0] = q.x; e.rot[1] = q.y; e.rot[2] = q.z; e.rot[3] = q.w;
             e.interact = (g_lastInteract && g_clock - g_lastInteractAt < 1.5f) ? g_lastInteract : 0;
+            if (g_used.obj && (g_used.obj == e.interact || g_clock - g_used.at < 15.0f)) {
+                TO1_LOG("[interact] a cutscene started after we used %016llX -> the cutscene pull takes it\n",
+                    static_cast<unsigned long long>(g_used.obj));
+                g_used = UsedObj{};
+            }
             net::session::SendEvent(NEVT_COOP_CUTSCENE, e);
             TO1_LOG("[cutscene] told the friend: %016llX started here, at %.1f %.1f %.1f (object used: %016llX %s)\n",
                 static_cast<unsigned long long>(name), p.x, p.y, p.z, static_cast<unsigned long long>(e.interact),
@@ -1579,6 +1622,7 @@ namespace coop {
                     }
                     else if (ours == c.interact || g_clock - c.at > 3.0f) {
                         c.presses = 1;
+                        g_intPull.echoObj = c.interact; g_intPull.echoAt = g_clock;
                         DC::Call<"interact-with">(SID("player"), c.interact, 0ull);
                         TO1_LOG("[cutscene] the cutscene did not start by standing there -> using the object the friend used: %016llX \"%s\" (%.1f s after the move; our button prompt is for %016llX)\n",
                             static_cast<unsigned long long>(c.interact), SidName(c.interact) ? SidName(c.interact) : "?",
@@ -1592,6 +1636,113 @@ namespace coop {
                     Flash("The cutscene did not start here - catch up with your friend");
                 }
             }
+        }
+
+        void TickInteractPull(bool playing)
+        {
+            // ---- sender: our player used an object; did the story go on?
+            if (const uint64_t u = g_usedSeen.exchange(0, std::memory_order_relaxed)) {
+                TaskId id; Vector3 p; Quaternion q;
+                if (u == g_intPull.echoObj && g_clock - g_intPull.echoAt < 20.0f) {}   // the sync used it here
+                else if (CurrentTask(id) && PosBeforeCutscene(p, q)) {
+                    g_used = UsedObj{ u, g_clock, id, p, q };
+                    TO1_LOG("[interact] we used %016llX \"%s\" (part %016llX task %016llX)\n", static_cast<unsigned long long>(u),
+                        SidName(u) ? SidName(u) : "?", static_cast<unsigned long long>(id.node), static_cast<unsigned long long>(id.task));
+                }
+            }
+            if (g_used.obj) {
+                TaskId id;
+                if (g_clock - g_used.at > 15.0f) {
+                    g_used = UsedObj{};                    // an ordinary use (a drawer, a pickup): nothing to share
+                }
+                else if (!playing && CurrentTask(id) && id.task && id.task != g_used.task.task) {
+                    CoopInteractEvent e{};
+                    e.obj = g_used.obj; e.node = g_used.task.node; e.oldTask = g_used.task.task; e.newTask = id.task;
+                    e.pos[0] = g_used.p.x; e.pos[1] = g_used.p.y; e.pos[2] = g_used.p.z;
+                    e.rot[0] = g_used.q.x; e.rot[1] = g_used.q.y; e.rot[2] = g_used.q.z; e.rot[3] = g_used.q.w;
+                    net::session::SendEvent(NEVT_COOP_INTERACT, e);
+                    TO1_LOG("[interact] the story went on %.1f s after we used %016llX (task %016llX -> %016llX) -> told the friend\n",
+                        g_clock - g_used.at, static_cast<unsigned long long>(e.obj),
+                        static_cast<unsigned long long>(e.oldTask), static_cast<unsigned long long>(e.newTask));
+                    g_used = UsedObj{};
+                }
+            }
+
+            // ---- receiver: follow the friend through the same object
+            IntPull& r = g_intPull;
+            if (r.pending) {
+                r.pending = false;
+                const CoopInteractEvent& e = r.e;
+                const char* skip = nullptr;
+                TaskId id;
+                if (g_clock - r.recvAt > 3.0f) skip = "the message is too old (we were loading)";
+                else if (!g_cfg.cutscenePull) skip = "Join friend's cutscenes is off";
+                else if (!ENTITY::DOES_EXIST(SID("player")) || ENTITY::GET_HEALTH(SID("player")) <= 0.0f) skip = "no player here (loading or dead)";
+                else if (playing) skip = "a cutscene plays here";
+                else if (!CurrentTask(id)) skip = "no story part here";
+                else if (id.node != e.node || id.task != e.oldTask) skip = "we are not in that story part (past it already, or elsewhere)";
+                else if (!ENTITY::DOES_EXIST(e.obj)) skip = "that object is not here";
+                if (skip) {
+                    TO1_LOG("[interact] the friend used %016llX and went on -> not followed: %s\n", static_cast<unsigned long long>(e.obj), skip);
+                }
+                else {
+                    const Vector3 p{ e.pos[0], e.pos[1], e.pos[2] };
+                    const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                    const float dx = p.x - me.x, dy = p.y - me.y, dz = p.z - me.z;
+                    const float d = std::sqrt(dx * dx + dy * dy + dz * dz);
+                    if (d > 2.0f) TeleportPlayer(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] });
+                    r.stage = 1; r.at = g_clock;
+                    Flash("Your friend went on - following them");
+                    TO1_LOG("[interact] the friend used %016llX \"%s\" and went on -> %s (%.1f m away)\n", static_cast<unsigned long long>(e.obj),
+                        SidName(e.obj) ? SidName(e.obj) : "?", d > 2.0f ? "moved there" : "already there", d);
+                }
+            }
+            if (r.stage == 1) {
+                if (playing) { r.stage = 0; TO1_LOG("[interact] a cutscene started here -> following done\n"); }
+                else if (g_clock - r.at > 0.6f) {
+                    const uint64_t ours = DC::Call<"get-best-nearby-interactable">();
+                    if (ours == r.e.obj || g_clock - r.at > 3.0f) {
+                        r.echoObj = r.e.obj; r.echoAt = g_clock;
+                        DC::Call<"interact-with">(SID("player"), r.e.obj, 0ull);
+                        TO1_LOG("[interact] used %016llX here (%.1f s after the move; our button prompt is for %016llX)\n",
+                            static_cast<unsigned long long>(r.e.obj), g_clock - r.at, static_cast<unsigned long long>(ours));
+                        r.stage = 2; r.at = g_clock;
+                    }
+                }
+            }
+            else if (r.stage == 2) {
+                TaskId id;
+                if (playing || (CurrentTask(id) && id.task && id.task != r.e.oldTask)) {
+                    TO1_LOG("[interact] followed the friend: %s %.1f s after using the object\n", playing ? "a cutscene started" : "new story part", g_clock - r.at);
+                    r.stage = 0;
+                }
+                else if (g_clock - r.at > 15.0f) {
+                    TO1_LOG("[interact] the story did not go on here within 15 s of using the object\n");
+                    Flash("Could not follow your friend - go through where they went");
+                    r.stage = 0;
+                }
+            }
+        }
+
+        // M3.112: "couldn't use listen mode" (M3.111 test, the joined player). Logged when the
+        // listen button is pressed: the game's own option check is-listen-mode-player-enabled?
+        // (exe+417D30, no arguments: [component 0 + 0x47E8] != 0; 2 = toggle mode, see
+        // is-toggle-listen-mode-enabled? exe+418E80). At most once every 3 s.
+        void TickListenLog()
+        {
+            static bool s_was = false;
+            static float s_lastLog = -100.0f;
+            const bool down = DC::JOYPAD_COMMAND_ACTIVE(SID("listen-hold")) || DC::JOYPAD_COMMAND_ACTIVE(SID("listen"));
+            if (down && !s_was && g_clock - s_lastLog > 3.0f) {
+                s_lastLog = g_clock;
+                TaskId id;
+                const bool haveTask = CurrentTask(id);
+                TO1_LOG("[listen] listen button pressed: listen mode enabled in the game's options=%llu, toggle mode=%llu | task %016llX%s\n",
+                    static_cast<unsigned long long>(DC::Call<"is-listen-mode-player-enabled?">()),
+                    static_cast<unsigned long long>(DC::Call<"is-toggle-listen-mode-enabled?">()),
+                    static_cast<unsigned long long>(haveTask ? id.task : 0), net::session::IsHost() ? " (host)" : " (joined)");
+            }
+            s_was = down;
         }
 
         // M3.98 (cutscene step 2): while a cutscene plays on our screen the partner's character
@@ -1633,8 +1784,8 @@ namespace coop {
                     s_lastFrameLog = g_clock;
                     LogCutsceneInfo("playing");
                 }
-                if (coopOn) TickCutscenePull(playing);
-                else g_cutPull = CutPull{};
+                if (coopOn) { TickCutscenePull(playing); TickInteractPull(playing); TickListenLog(); }
+                else { g_cutPull = CutPull{}; g_used = UsedObj{}; g_intPull.stage = 0; g_intPull.pending = false; }
                 if (playing && !s_playing) s_lastFrameLog = g_clock;
                 if (!playing && s_playing && !coopOn) {
                     TO1_LOG("[cutscene] the cutscene ended (%.1f s)\n", g_clock - s_startedAt);
@@ -2694,6 +2845,8 @@ namespace coop {
             TO1_LOG("[menu] GetCursorPos hook: %s\n", g_hkGetCursorPos ? "ok" : "FAILED");
             g_hkCmdActive = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x158F370), reinterpret_cast<void*>(hk_CmdActive));
             TO1_LOG("[menu] pause hook (command check exe+158F370): %s\n", g_hkCmdActive ? "ok" : "FAILED");
+            g_hkSendEvent = safetyhook::create_inline(reinterpret_cast<void*>(g_base + 0x15734D0), reinterpret_cast<void*>(hk_SendEvent));
+            TO1_LOG("[interact] send-event hook (exe+15734D0): %s\n", g_hkSendEvent ? "ok" : "FAILED");
         }
 
         void SaveSetting(const char* key, const char* value)
@@ -3696,6 +3849,15 @@ namespace coop {
         memcpy(&g_cutPull.e, data, sizeof(CoopCutsceneEvent));
         g_cutPull.recvAt = g_clock;
         g_cutPull.pending = true;                          // handled on the next tick (TickCutscenePull)
+    }
+
+    void OnInteract(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        (void)senderSlot;
+        if (size < sizeof(CoopInteractEvent)) return;
+        memcpy(&g_intPull.e, data, sizeof(CoopInteractEvent));
+        g_intPull.recvAt = g_clock;
+        g_intPull.pending = true;                          // handled on the next tick (TickInteractPull)
     }
 
     void OnPart(uint8_t senderSlot, const uint8_t* data, uint8_t size)
