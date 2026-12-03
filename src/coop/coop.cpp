@@ -815,6 +815,10 @@ namespace coop {
         bool  g_hooksOn = false;
         std::atomic<bool> g_cutscenePlaying{ false };     // M3.98: a cutscene plays on our screen (TickCutsceneCollision)
         std::atomic<bool> g_sceneHide{ false };           // M3.113: a short scripted scene (animated camera) plays here
+        // M3.114: a cutscene or an animated camera (in combat too) is on now / last ended / last
+        // started -- a loading screen right after one is the story moving on, not a restart
+        bool  g_sceneNow = false;
+        float g_lastSceneEndAt = -100.0f, g_lastSceneStartAt = -100.0f;
         // M3.105 cutscene hold (TickCutsceneHold): our cutscene is paused at its start until the
         // partner's starts too; and the partner's chapter part / cutscene (NEVT_COOP_PART)
         bool g_cutHoldActive = false;
@@ -1059,6 +1063,30 @@ namespace coop {
             g_hostProc = proc;
             g_hostLastPos = pos;
 
+            // M3.114 (M3.113 test: life 1 -> 4 in five minutes, each time the partner reloaded
+            // our task -- its cutscenes were cut short and once it was sent back a part): the
+            // game also runs a loading screen / swaps the player when the story moves on -- right
+            // after a cutscene or a scripted scene (animated camera), or just before the next
+            // cutscene. Such a gap is not a restart. Dying still counts at once; any other gap
+            // waits 2.5 s and is dropped if a cutscene or scene starts meanwhile.
+            static const char* s_pendingWhy = nullptr;
+            static float s_pendingAt = 0.0f;
+            const bool died = why && std::strcmp(why, "died and respawned") == 0;
+            if (why && !died) {
+                if (g_sceneNow || g_clock - g_lastSceneEndAt < 8.0f) {
+                    TO1_LOG("[coop] host player %s -- but %s -> the story moving on, not a restart\n", why,
+                        g_sceneNow ? "a cutscene / scripted scene is on" : "right after a cutscene / scripted scene");
+                }
+                else { s_pendingWhy = why; s_pendingAt = g_clock; }
+                why = nullptr;
+            }
+            if (s_pendingWhy && g_clock - s_pendingAt >= 2.5f) {
+                if (g_sceneNow || g_lastSceneStartAt >= s_pendingAt)
+                    TO1_LOG("[coop] host player %s -- a cutscene / scripted scene started right after -> the story moving on, not a restart\n", s_pendingWhy);
+                else
+                    BumpHostLife(s_pendingWhy);
+                s_pendingWhy = nullptr;
+            }
             if (why) BumpHostLife(why);
         }
 
@@ -1771,11 +1799,12 @@ namespace coop {
                 // is-camera-animated? (exe+D4B420, no arguments: the game camera's own check)
                 // hides the partner too -- but not while our player is in combat
                 // (player-in-combat?, exe+CA06F0), where takedowns may animate the camera.
-                bool scene = false;
+                bool scene = false, camOn = false;
                 if (coopOn && !playing) {
                     static bool s_cam = false, s_scene = false;
                     static float s_camAt = 0.0f;
                     const bool cam = DC::Call<"is-camera-animated?">() != 0;
+                    camOn = cam;
                     const bool combat = cam && DC::Call<"player-in-combat?">() != 0;
                     scene = cam && !combat;
                     if (cam != s_cam || scene != s_scene) {
@@ -1787,15 +1816,23 @@ namespace coop {
                     }
                 }
                 g_sceneHide.store(scene, std::memory_order_relaxed);
+                {
+                    const bool now = playing || camOn;             // M3.114 (see TrackHostLife)
+                    if (now && !g_sceneNow) g_lastSceneStartAt = g_clock;
+                    if (!now && g_sceneNow) g_lastSceneEndAt = g_clock;
+                    g_sceneNow = now;
+                }
+                static bool s_hidPrev = false;                     // M3.114: logged once per hide, not every frame
                 if ((playing || scene) && coopOn) {
                     static int s_hideLogs = 0;
                     for (NetPlayer& p : NetPlayers::Remotes()) {
                         if (!p.spawned || !p.npcSid || !ENTITY::DOES_EXIST(p.npcSid)) continue;
                         DC::Call<"hide-object-for-one-frame">(p.npcSid);
-                        if (!s_playing && s_hideLogs++ < 50)
-                            TO1_LOG("[cutscene] slot %d's character is hidden on this screen during the cutscene\n", p.netSlot);
+                        if (!s_hidPrev && s_hideLogs++ < 50)
+                            TO1_LOG("[cutscene] slot %d's character is hidden on this screen during the %s\n", p.netSlot, playing ? "cutscene" : "scripted scene");
                     }
                 }
+                s_hidPrev = (playing || scene) && coopOn;
                 if (!playing && ENTITY::DOES_EXIST(SID("player"))) SamplePlayerPos();
                 if (playing && !s_playing) {
                     s_startedAt = g_clock;
