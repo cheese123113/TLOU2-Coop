@@ -1516,7 +1516,8 @@ namespace coop {
         std::atomic<bool> g_skipPressed{ false };
         SafetyHookMid g_hkSkipMenu;
         void hk_SkipMenu(safetyhook::Context& ctx) { (void)ctx; g_skipPressed.store(true, std::memory_order_relaxed); }
-        struct SkipIn { uint64_t cin = 0; float at = -100.0f; } g_skipIn;
+        struct SkipIn { uint64_t cin = 0; float at = -100.0f; bool waitLogged = false; } g_skipIn;
+        struct SkipCheck { uint64_t cin = 0; float at = -100.0f; int tries = 0; } g_skipCheck;   // M3.118: did the seek end it?
         // cutscenes that played here lately (a friend's cutscene we already saw is not joined again)
         struct SeenCin { uint64_t cin = 0; float at = -100.0f; } g_cinSeen[8];
         int g_cinSeenAt = 0;
@@ -1526,20 +1527,38 @@ namespace coop {
             return false;
         }
 
-        bool SkipCutsceneHere()
+        // M3.118 (M3.117 test: "skipped here too" 4 times, the cutscene played on every time). The
+        // 'cinematic-skip message has no handler in the game's code: the only other user of that
+        // id (exe+1B2F982) is the debug cinematic controller, reading it as a pad button. That
+        // controller's skip is what is done here: the playing cinematic's process (cinematic
+        // manager exe+92B7320, handle at +0xA8) is sought to its last frame with the game's seek,
+        // exe+1DEB740(process, seconds) (stores the time at process+0x4AC, applied on its next
+        // update), seconds = (frames - 1) / 30, frames = exe+1859040(animation, 1, -1) of
+        // exe+1DE5DD0(process). The cinematic then ends the normal way.
+        // 0 = sought to its end, 1 = not ready yet (try again next frame), 2 = no cinematic here
+        int SkipCutsceneHere(int& framesOut)
         {
-            struct Boxed { uint64_t v; uint32_t pad; uint32_t type; };
-            using MgrFn = uintptr_t(__fastcall*)();
-            using CurFn = uintptr_t(__fastcall*)(uintptr_t, uint64_t*, uint64_t*);
-            using SendFn = uintptr_t(__fastcall*)(uintptr_t, uint64_t, Boxed*, Boxed*, Boxed*, Boxed*);
-            const uintptr_t mgr = reinterpret_cast<MgrFn>(g_base + 0x1B31910)();
-            if (!mgr) return false;
-            uint64_t a = 0, b = 0;
-            const uintptr_t cin = reinterpret_cast<CurFn>(g_base + 0x1B32210)(mgr, &a, &b);
-            if (!cin) return false;
-            Boxed A{ a, 0, 7 }, B{ b, 0, 7 }, Z1{ 0, 0, 0 }, Z2{ 0, 0, 0 };
-            reinterpret_cast<SendFn>(g_base + 0x1B8B1D0)(g_base + 0x934C9C0, kMsgCinematicSkip, &A, &B, &Z1, &Z2);
-            return true;
+            framesOut = 0;
+            const uintptr_t mgr = ReadPtr(g_base + 0x92B7320);
+            if (!mgr) return 2;
+            uint64_t hObj = 0;
+            uint32_t hPid = 0, pid = 0;
+            SafeRead(mgr + 0xA8, &hObj, 8);
+            SafeRead(mgr + 0xB0, &hPid, 4);
+            const uintptr_t proc = PlausiblePtr(hObj) ? ReadPtr(hObj + 8) : 0;
+            if (!proc || !SafeRead(proc + 0x94, &pid, 4) || pid != hPid) return 2;
+            using PlayingFn = bool(__fastcall*)(uintptr_t);
+            using AnimFn = uintptr_t(__fastcall*)(uintptr_t);
+            using FramesFn = int64_t(__fastcall*)(uintptr_t, int, int);
+            using SeekFn = void(__fastcall*)(uintptr_t, float);
+            if (!reinterpret_cast<PlayingFn>(g_base + 0x1DE7EE0)(proc)) return 1;
+            const uintptr_t anim = reinterpret_cast<AnimFn>(g_base + 0x1DE5DD0)(proc);
+            if (!anim) return 1;
+            const int64_t frames = reinterpret_cast<FramesFn>(g_base + 0x1859040)(anim, 1, -1);
+            framesOut = static_cast<int>(frames);
+            if (frames < 2 || frames > 1000000) return 1;
+            reinterpret_cast<SeekFn>(g_base + 0x1DEB740)(proc, (static_cast<float>(frames) - 1.0f) / 30.0f);
+            return 0;
         }
 
         // ---- M3.112: story interactions without a cutscene ----------------------------------
@@ -1696,10 +1715,46 @@ namespace coop {
                 }
                 else if (!g_cfg.cutscenePull) g_skipIn = SkipIn{};
                 else if (playing && CurrentCutsceneName() == g_skipIn.cin) {
-                    const bool ok = SkipCutsceneHere();
-                    TO1_LOG("[cutscene] the friend skipped %016llX -> %s\n", static_cast<unsigned long long>(g_skipIn.cin), ok ? "skipped here too" : "could not skip here (no cinematic found)");
-                    if (ok) Flash("Your friend skipped the cutscene");
-                    g_skipIn = SkipIn{};
+                    int frames = 0;
+                    const int r = SkipCutsceneHere(frames);
+                    if (r == 0) {
+                        TO1_LOG("[cutscene] the friend skipped %016llX -> jumped to its end here too (frame %d of %d)\n",
+                            static_cast<unsigned long long>(g_skipIn.cin), frames - 1, frames);
+                        Flash("Your friend skipped the cutscene");
+                        g_skipCheck = SkipCheck{ g_skipIn.cin, g_clock, 1 };
+                        g_skipIn = SkipIn{};
+                    }
+                    else if (r == 2) {
+                        TO1_LOG("[cutscene] the friend skipped %016llX -> could not skip here (no cinematic process found)\n", static_cast<unsigned long long>(g_skipIn.cin));
+                        g_skipIn = SkipIn{};
+                    }
+                    else if (!g_skipIn.waitLogged) {
+                        g_skipIn.waitLogged = true;           // tried again every frame until it is ready
+                        TO1_LOG("[cutscene] the friend skipped %016llX -> not ready to skip yet here (frames %d), trying again\n",
+                            static_cast<unsigned long long>(g_skipIn.cin), frames);
+                    }
+                }
+            }
+            // M3.118: still the same cutscene 2 s after the jump -> once more, then report it
+            if (g_skipCheck.cin && g_clock - g_skipCheck.at > 2.0f) {
+                if (playing && CurrentCutsceneName() == g_skipCheck.cin) {
+                    const float frame = std::bit_cast<float>(static_cast<uint32_t>(DC::Call<"cinematic-get-current-frame">()));
+                    if (g_skipCheck.tries < 2) {
+                        int frames = 0;
+                        const int r = SkipCutsceneHere(frames);
+                        TO1_LOG("[cutscene] %016llX still plays 2 s after the jump (frame %.0f) -> jumping again (%d)\n",
+                            static_cast<unsigned long long>(g_skipCheck.cin), frame, r);
+                        g_skipCheck.at = g_clock; ++g_skipCheck.tries;
+                    }
+                    else {
+                        TO1_LOG("[cutscene] %016llX still plays after 2 jumps to its end (frame %.0f) -> the skip did not work here\n",
+                            static_cast<unsigned long long>(g_skipCheck.cin), frame);
+                        g_skipCheck = SkipCheck{};
+                    }
+                }
+                else {
+                    TO1_LOG("[cutscene] the friend's skip worked here: %016llX is over\n", static_cast<unsigned long long>(g_skipCheck.cin));
+                    g_skipCheck = SkipCheck{};
                 }
             }
 
@@ -1748,9 +1803,13 @@ namespace coop {
                 // M3.109: a cutscene that starts from an interaction (a door) does not start by
                 // standing there -- use the same object the friend used. M3.111: request-interact
                 // (M3.109) only marks the object as wanted, the player still had to press the
-                // button. interact-with(character, object, #f) (exe+1BB4320) does what the button
-                // does: points the player's interaction controller ([process+0x4A8] -> vtable[0x10])
-                // at the object and sends the object the 'interact event. Once only (a second one
+                // button. interact-with(object, character, #f) (exe+1BB4320) does what the button
+                // does: the object's interaction controller ([object process+0x4A8] -> vtable[0x10])
+                // is given the character (no character -> the player) and the object gets the
+                // 'interact event. M3.118: the mod passed (player, object) until M3.117, so the
+                // game looked for an interaction controller on the player and nothing happened
+                // (M3.117 test: the store's exit door). Doors that seemed to work started their
+                // cutscene from the spot alone. Once only (a second one
                 // during the door animation could break it), as soon as our own button prompt is
                 // for that object, or after 3 s anyway.
                 else if (c.interact && c.presses == 0 && g_clock - c.at > 0.6f) {
@@ -1763,7 +1822,7 @@ namespace coop {
                     else if (ours == c.interact || g_clock - c.at > 3.0f) {
                         c.presses = 1;
                         g_intPull.echoObj = c.interact; g_intPull.echoAt = g_clock;
-                        DC::Call<"interact-with">(SID("player"), c.interact, 0ull);
+                        DC::Call<"interact-with">(c.interact, SID("player"), 0ull);
                         TO1_LOG("[cutscene] the cutscene did not start by standing there -> using the object the friend used: %016llX \"%s\" (%.1f s after the move; our button prompt is for %016llX)\n",
                             static_cast<unsigned long long>(c.interact), SidName(c.interact) ? SidName(c.interact) : "?",
                             g_clock - c.at, static_cast<unsigned long long>(ours));
@@ -1799,7 +1858,9 @@ namespace coop {
             // ---- sender: our player used an object; did the story go on?
             if (const uint64_t u = g_usedSeen.exchange(0, std::memory_order_relaxed)) {
                 TaskId id; Vector3 p; Quaternion q;
-                if (u == g_intPull.echoObj && g_clock - g_intPull.echoAt < 20.0f) {}   // the sync used it here
+                if (u == g_intPull.echoObj && g_clock - g_intPull.echoAt < 20.0f) {   // the sync used it here
+                    TO1_LOG("[interact] the game took our use of %016llX (the follow)\n", static_cast<unsigned long long>(u));
+                }
                 else if (CurrentTask(id) && PosBeforeCutscene(p, q)) {
                     g_used = UsedObj{ u, g_clock, id, p, q };
                     g_usedRecent[g_usedRecentAt] = { u, g_clock }; g_usedRecentAt = (g_usedRecentAt + 1) % 8;
@@ -1884,7 +1945,7 @@ namespace coop {
                     const uint64_t ours = DC::Call<"get-best-nearby-interactable">();
                     if (ours == r.e.obj || g_clock - r.at > 3.0f) {
                         r.echoObj = r.e.obj; r.echoAt = g_clock;
-                        DC::Call<"interact-with">(SID("player"), r.e.obj, 0ull);
+                        DC::Call<"interact-with">(r.e.obj, SID("player"), 0ull);
                         TO1_LOG("[interact] used %016llX here (%.1f s after the move; our button prompt is for %016llX)\n",
                             static_cast<unsigned long long>(r.e.obj), g_clock - r.at, static_cast<unsigned long long>(ours));
                         r.stage = 2; r.at = g_clock;
@@ -1917,13 +1978,56 @@ namespace coop {
         // away (pickups) are left out. The receiver puts its copy there (set-object-locator).
         struct Movable { uint64_t obj = 0; Vector3 home{}; float seenAt = -100.0f, sentAt = -100.0f, stillSince = -1.0f, rxAt = -100.0f; Vector3 sent{}; bool moving = false; };
         Movable g_movables[8];
-        struct ObjMoveIn { bool pending = false; CoopObjMoveEvent e{}; };
+        struct ObjMoveIn { bool pending = false; float at = 0.0f; CoopObjMoveEvent e{}; };
         ObjMoveIn g_objIn[8];
+        // M3.118 (M3.117 test: only the first dumpster synced; every later one came in as "not
+        // here"): pushed objects spawned at run time get a different id in each game. The friend's
+        // id -> our own object, found by the spot it stood at before the push (CoopObjMoveEvent.home)
+        struct ObjMap { uint64_t remote = 0, local = 0; float at = -100.0f; } g_objMap[16];
+        int g_objMapAt = 0;
 
         float Dist3(const Vector3& a, const Vector3& b)
         {
             const float dx = a.x - b.x, dy = a.y - b.y, dz = a.z - b.z;
             return std::sqrt(dx * dx + dy * dy + dz * dz);
+        }
+
+        // a pickup (a bottle) moves because it is carried, not pushed
+        bool PickupName(uint64_t obj)
+        {
+            const char* n = SidName(obj);
+            return n && (std::strstr(n, "pickup") || std::strncmp(n, "item-", 5) == 0);
+        }
+
+        // M3.118: the game's list of interactable objects (what get-closest-enabled-interactable,
+        // exe+ACAFA0, walks): count at exe+40E9CE8, entries of 0x18 bytes at exe+40E9CF0 = {handle
+        // object (+8 = process), process id}, current while [system 1 (exe+1270A80(1, 0)) + 0x40]
+        // == [exe+40EAEF0]. The nearest one (not a door or a pickup) within maxDist of pos.
+        // -1 = the list is not current right now (try again), else the number of entries looked at.
+        int NearestInteractable(const Vector3& pos, float maxDist, uint64_t& found, float& foundDist)
+        {
+            found = 0; foundDist = maxDist;
+            using SysFn = uintptr_t(__fastcall*)(int, int);
+            const uintptr_t sys1 = reinterpret_cast<SysFn>(g_base + 0x1270A80)(1, 0);
+            uint64_t gen = 0, listGen = 0;
+            if (!sys1 || !SafeRead(sys1 + 0x40, &gen, 8) || !SafeRead(g_base + 0x40EAEF0, &listGen, 8) || gen != listGen) return -1;
+            int32_t n = 0;
+            if (!SafeRead(g_base + 0x40E9CE8, &n, 4) || n <= 0) return 0;
+            if (n > 2048) n = 2048;
+            for (int i = 0; i < n; ++i) {
+                const uintptr_t entry = g_base + 0x40E9CF0 + static_cast<uintptr_t>(i) * 0x18;
+                uint64_t h = 0; uint32_t pid = 0, procPid = 0; uint64_t name = 0;
+                if (!SafeRead(entry, &h, 8) || !SafeRead(entry + 8, &pid, 4) || !h || !pid || !PlausiblePtr(h)) continue;
+                const uintptr_t proc = ReadPtr(h + 8);
+                if (!proc || !SafeRead(proc + 0x94, &procPid, 4) || procPid != pid || !SafeRead(proc + 0xC0, &name, 8) || !name) continue;
+                if (PickupName(name)) continue;
+                if (const char* nm = SidName(name); nm && std::strncmp(nm, "door-", 5) == 0) continue;
+                const Vector3 at = LOCATOR::GET_TRANSFORM(name).Position;
+                if (!std::isfinite(at.x)) continue;
+                const float d = Dist3(at, pos);
+                if (d < foundDist) { foundDist = d; found = name; }
+            }
+            return n;
         }
 
         Movable* FindMovable(uint64_t obj, bool add)
@@ -1947,21 +2051,55 @@ namespace coop {
                 if (!in.pending) continue;
                 in.pending = false;
                 const CoopObjMoveEvent& e = in.e;
-                if (!ENTITY::DOES_EXIST(e.obj)) {
-                    static uint64_t s_missLogged = 0;
-                    if (s_missLogged != e.obj) { s_missLogged = e.obj; TO1_LOG("[objsync] the friend moves %016llX, which is not here\n", static_cast<unsigned long long>(e.obj)); }
+                // which object here: the same id (named objects), one found before, or the nearest
+                // interactable at the spot it stood at in the friend's game before this push
+                uint64_t obj = 0;
+                const char* how = "same id";
+                if (ENTITY::DOES_EXIST(e.obj)) obj = e.obj;
+                else {
+                    for (ObjMap& mp : g_objMap)
+                        if (mp.remote == e.obj && mp.local && ENTITY::DOES_EXIST(mp.local)) { obj = mp.local; mp.at = g_clock; how = "found before"; break; }
+                    if (!obj) {
+                        const Vector3 home{ e.home[0], e.home[1], e.home[2] };
+                        uint64_t found = 0; float dist = 0.0f;
+                        const int looked = NearestInteractable(home, 1.5f, found, dist);
+                        if (looked < 0 && g_clock - in.at < 1.0f) { in.pending = true; continue; }   // the list is not current this frame
+                        if (!found) {
+                            static uint64_t s_missLogged = 0;
+                            if (s_missLogged != e.obj) {
+                                s_missLogged = e.obj;
+                                TO1_LOG("[objsync] the friend moves %016llX (from %.1f %.1f %.1f): nothing here at that spot (%d interactables looked at)\n",
+                                    static_cast<unsigned long long>(e.obj), home.x, home.y, home.z, looked);
+                            }
+                            continue;
+                        }
+                        ObjMap& mp = g_objMap[g_objMapAt]; g_objMapAt = (g_objMapAt + 1) % 16;
+                        mp = ObjMap{ e.obj, found, g_clock };
+                        obj = found;
+                        TO1_LOG("[objsync] the friend's %016llX is our %016llX \"%s\" (%.2f m from where it stood in their game)\n",
+                            static_cast<unsigned long long>(e.obj), static_cast<unsigned long long>(found), SidName(found) ? SidName(found) : "?", dist);
+                        how = "found by its spot";
+                    }
+                }
+                Movable* m = FindMovable(obj, true);
+                // both push it at once: the host's push wins (M3.117 test: it went back and forth)
+                if (m && m->moving && g_clock - m->sentAt < 0.5f && net::session::IsHost()) {
+                    static float s_conflictLogged = -100.0f;
+                    if (g_clock - s_conflictLogged > 5.0f) {
+                        s_conflictLogged = g_clock;
+                        TO1_LOG("[objsync] we both move %016llX -> ours wins (host)\n", static_cast<unsigned long long>(obj));
+                    }
                     continue;
                 }
                 const Vector3 p{ e.pos[0], e.pos[1], e.pos[2] };
-                LOCATOR::SET_OBJECT_LOCATOR(e.obj, MEMORY::ALLOC_BOUND_FRAME(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] }));
-                Movable* m = FindMovable(e.obj, true);
+                LOCATOR::SET_OBJECT_LOCATOR(obj, MEMORY::ALLOC_BOUND_FRAME(p, Quaternion{ e.rot[0], e.rot[1], e.rot[2], e.rot[3] }));
                 if (m) {
                     if (g_clock - m->rxAt > 5.0f)
-                        TO1_LOG("[objsync] the friend moves %016llX \"%s\" -> moved here too (%.1f %.1f %.1f)\n", static_cast<unsigned long long>(e.obj),
-                            SidName(e.obj) ? SidName(e.obj) : "?", p.x, p.y, p.z);
+                        TO1_LOG("[objsync] the friend moves %016llX \"%s\" (%s) -> moved here too (%.1f %.1f %.1f)\n", static_cast<unsigned long long>(obj),
+                            SidName(obj) ? SidName(obj) : "?", how, p.x, p.y, p.z);
                     m->rxAt = g_clock; m->home = p; m->sent = p; m->moving = false; m->stillSince = -1.0f; m->seenAt = g_clock;
                 }
-                if (e.final) TO1_LOG("[objsync] %016llX stopped at %.1f %.1f %.1f (the friend's push)\n", static_cast<unsigned long long>(e.obj), p.x, p.y, p.z);
+                if (e.final) TO1_LOG("[objsync] %016llX stopped at %.1f %.1f %.1f (the friend's push)\n", static_cast<unsigned long long>(obj), p.x, p.y, p.z);
             }
 
             // ---- sender: watch what our button prompt is for
@@ -1972,7 +2110,7 @@ namespace coop {
             if (g_lastInteract && g_clock - g_lastInteractAt < 0.5f) {
                 const char* n = SidName(g_lastInteract);
                 const bool door = n && std::strncmp(n, "door-", 5) == 0;
-                if (!door && ENTITY::DOES_EXIST(g_lastInteract)) {
+                if (!door && !PickupName(g_lastInteract) && ENTITY::DOES_EXIST(g_lastInteract)) {   // M3.118: no pickups
                     Movable* m = FindMovable(g_lastInteract, false);
                     if (!m && (m = FindMovable(g_lastInteract, true)) != nullptr) {
                         m->home = m->sent = LOCATOR::GET_TRANSFORM(g_lastInteract).Position;
@@ -1995,9 +2133,19 @@ namespace coop {
                     e.pos[0] = t.Position.x; e.pos[1] = t.Position.y; e.pos[2] = t.Position.z;
                     e.rot[0] = t.Rotation.x; e.rot[1] = t.Rotation.y; e.rot[2] = t.Rotation.z; e.rot[3] = t.Rotation.w;
                     e.final = fin;
+                    e.home[0] = m.home.x; e.home[1] = m.home.y; e.home[2] = m.home.z;   // M3.118: where this push began
                     net::session::SendEvent(NEVT_COOP_OBJMOVE, e);
                     m.sent = t.Position; m.sentAt = g_clock; m.seenAt = g_clock;
                 };
+                // M3.118 (M3.117 test: a bottle the friend picked up was "pushed"): lifted more than
+                // 0.6 m -> carried, not pushed; forgotten
+                if (std::fabs(t.Position.y - m.home.y) > 0.6f) {
+                    TO1_LOG("[objsync] %016llX was lifted %.1f m -> carried, not pushed: not synced\n",
+                        static_cast<unsigned long long>(m.obj), t.Position.y - m.home.y);
+                    if (m.moving) send(1);
+                    m = Movable{};
+                    continue;
+                }
                 if (!m.moving) {
                     if (isNear && Dist3(t.Position, m.home) > 0.3f) {
                         m.moving = true; m.stillSince = -1.0f;
@@ -4255,6 +4403,7 @@ namespace coop {
         memcpy(&cin, data, sizeof(cin));
         g_skipIn.cin = static_cast<uint64_t>(cin);
         g_skipIn.at = g_clock;                             // applied in TickCutscenePull while that cutscene plays here
+        g_skipIn.waitLogged = false;
         TO1_LOG("[cutscene] the friend skipped %016llX\n", static_cast<unsigned long long>(g_skipIn.cin));
     }
 
@@ -4268,7 +4417,7 @@ namespace coop {
         for (ObjMoveIn& in : g_objIn) if (in.pending && in.e.obj == e.obj) { slot = &in; break; }
         if (!slot) for (ObjMoveIn& in : g_objIn) if (!in.pending) { slot = &in; break; }
         if (!slot) slot = &g_objIn[0];
-        if (slot->pending && slot->e.final && slot->e.obj == e.obj && !e.final) e.final = 0;
+        if (!slot->pending) slot->at = g_clock;            // M3.118: when it first waited (the interactable list may not be current)
         slot->e = e;
         slot->pending = true;                              // applied on the next tick (TickObjSync)
     }

@@ -120,11 +120,12 @@ A missing `enemies` line counts as `local`.
 - **Cutscenes (testing):** when either player starts a cutscene, the other player is moved to
   where it started, so their own game plays the same cutscene (since M3.99, untested). For a
   cutscene that starts from an interaction, like opening a door, the other player's game uses
-  the same door for them (since M3.111). When a player goes on through a scripted door or
+  the same door for them (since M3.111; fixed in M3.118, the door was not really used before). When a player goes on through a scripted door or
   button that plays no cutscene (the story moves to its next part), the other player is moved
   there and uses it too, if they are still in that part (since M3.112). The same goes for a door
   that plays a scripted scene of 4 s or more, like Hillcrest's store exit (since M3.115). When
-  one player skips a cutscene, it is skipped for the other player too (since M3.117). You can turn
+  one player skips a cutscene, it is skipped for the other player too (since M3.117; M3.118 makes the
+  skip actually end it). You can turn
   this off in the menu (Join friend's cutscenes). While a cutscene plays, your partner's
   character and name tag are hidden on your screen (since M3.98), also in short scripted scenes
   where the camera moves by itself, if they start outside combat (since M3.113). A cutscene that starts when
@@ -140,7 +141,8 @@ A missing `enemies` line counts as `local`.
 - **Doors and pickups:** a door one player opens opens for both. An item one player picks up
   disappears for the other. If the host dies or reloads, items picked up since the checkpoint
   come back for both. A dumpster or cart one player pushes moves on the other's screen too (since
-  M3.116, untested).
+  M3.116; since M3.118 also the dumpsters after the first one, carried items are left out, and if
+  you both push the same one, the host's push wins).
 - **Joining late:** a player who joins mid-chapter gets the host's enemies (killed ones removed,
   new ones added), opened doors and taken items.
 - **Chapters:** when the host moves to a new part of the story, the joined player follows. A joined
