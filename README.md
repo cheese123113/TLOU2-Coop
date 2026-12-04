@@ -179,7 +179,7 @@ A missing `enemies` line counts as `local`.
 | Milestone | What | State |
 |---|---|---|
 | M1 | See each other: same chapter, partner character with movement, animation, weapon, name tag | done |
-| M2 | Shared combat: shared enemies (own AI per game, or copied from the host), shared damage and kills, finishers and grabs, death / reload / restart sync, difficulty sync | done (testing) |
+| M2 | Shared combat: shared enemies (own AI per game, or copied from the host), shared damage and kills, finishers and grabs, death / reload / restart sync, difficulty sync | done |
 | M3 | **Ellie's part of the campaign** playable in co-op from start to end: doors, pickups, chapter changes, cutscenes and story moments shared, nothing that blocks the story | in progress |
 | M4 | **Abby's part of the campaign** playable in co-op from start to end, the same way | planned |
 | Polish | Downed / revive, thrown items, shared enemy alerts and voice lines, infected / dog specials, boss fights, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
