@@ -183,7 +183,6 @@ A missing `enemies` line counts as `local`.
 | M3 | **Ellie's part of the campaign** playable in co-op from start to end: doors, pickups, chapter changes, cutscenes and story moments shared, nothing that blocks the story | in progress |
 | M4 | **Abby's part of the campaign** playable in co-op from start to end, the same way | planned |
 | Polish | Downed / revive, thrown items, shared enemy alerts and voice lines, infected / dog specials, boss fights, "ghost" companions in co-op (hidden and out of fights during play, shown for cutscenes / story moments) | planned |
-| M5 | **No Return** co-op: play roguelike runs together (same encounters, shared waves, run rewards) | planned |
 | Maybe | Theater versus mode: the Abby vs Ellie fight played by the two players against each other (host as Abby, partner as Ellie, the AI Ellie removed, player-vs-player damage on) | idea |
 
 Test keys still in the builds (will be removed): **F10** spawns a test copy of yourself that copies your animation (what your partner sees)
