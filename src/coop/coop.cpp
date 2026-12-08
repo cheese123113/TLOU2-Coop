@@ -2241,16 +2241,37 @@ namespace coop {
                     g_sceneNow = now;
                 }
                 static bool s_hidPrev = false;                     // M3.114: logged once per hide, not every frame
-                if ((playing || scene) && coopOn) {
+                // M3.119 (user: "in the mini cutscenes the model is not there but all the clothing
+                // and hair are"): hide-object-for-one-frame (exe+D4B040 -> object vtable[0x980])
+                // hides the body only; clothing and hair are separate attached parts. set-visible
+                // (exe+D5E910 -> exe+D6EAC0) sends the character 'HideObject / 'ShowObject, the way
+                // the story scripts hide a whole character: once when the hide starts, shown again
+                // when it ends. The per-frame hide stays for the very first frame.
+                static StringId64 s_visHidden[kMaxNetPlayers] = {};
+                const bool hideNow = (playing || scene) && coopOn;
+                if (hideNow) {
                     static int s_hideLogs = 0;
                     for (NetPlayer& p : NetPlayers::Remotes()) {
                         if (!p.spawned || !p.npcSid || !ENTITY::DOES_EXIST(p.npcSid)) continue;
                         DC::Call<"hide-object-for-one-frame">(p.npcSid);
+                        if (p.netSlot >= 0 && p.netSlot < kMaxNetPlayers && s_visHidden[p.netSlot] != p.npcSid) {
+                            const StringId64 old = s_visHidden[p.netSlot];
+                            if (old && ENTITY::DOES_EXIST(old)) ENTITY::SET_VISIBLE(old, true);   // the copy was replaced
+                            ENTITY::SET_VISIBLE(p.npcSid, false);
+                            s_visHidden[p.netSlot] = p.npcSid;
+                        }
                         if (!s_hidPrev && s_hideLogs++ < 50)
-                            TO1_LOG("[cutscene] slot %d's character is hidden on this screen during the %s\n", p.netSlot, playing ? "cutscene" : "scripted scene");
+                            TO1_LOG("[cutscene] slot %d's character is hidden on this screen during the %s (body, clothing and hair)\n", p.netSlot, playing ? "cutscene" : "scripted scene");
                     }
                 }
-                s_hidPrev = (playing || scene) && coopOn;
+                else {
+                    for (int k = 0; k < kMaxNetPlayers; ++k) {
+                        if (!s_visHidden[k]) continue;
+                        if (ENTITY::DOES_EXIST(s_visHidden[k])) ENTITY::SET_VISIBLE(s_visHidden[k], true);
+                        s_visHidden[k] = 0;
+                    }
+                }
+                s_hidPrev = hideNow;
                 if (!playing && ENTITY::DOES_EXIST(SID("player"))) SamplePlayerPos();
                 if (playing && !s_playing) {
                     s_startedAt = g_clock;
