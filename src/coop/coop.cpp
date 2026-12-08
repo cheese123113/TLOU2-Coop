@@ -1589,6 +1589,11 @@ namespace coop {
             float at = -100.0f;
             uint64_t echoObj = 0;                          // an object the sync itself used here
             float echoAt = -100.0f;
+            // M3.121: the follow failed (the store exit door in Hillcrest, M3.117 test): until then
+            // a joined player still in task stuckTask loads the host's task once the host is past it
+            float stuckUntil = -100.0f;
+            uint64_t stuckObj = 0;
+            StringId64 stuckNode = 0, stuckTask = 0;
         } g_intPull;
         // M3.115: objects our player used lately (a friend's door we already went through is not used again)
         struct RecentUse { uint64_t obj = 0; float at = -100.0f; } g_usedRecent[8];
@@ -1969,8 +1974,49 @@ namespace coop {
                 }
                 else if (g_clock - r.at > 15.0f) {
                     TO1_LOG("[interact] the story did not go on here within 15 s of using the object\n");
-                    Flash("Could not follow your friend - go through where they went");
                     r.stage = 0;
+                    if (!net::session::IsHost() && g_where.have) {
+                        r.stuckUntil = g_clock + 90.0f; r.stuckObj = r.e.obj;
+                        r.stuckNode = r.e.node; r.stuckTask = r.e.oldTask;
+                        TO1_LOG("[interact] backup: if the host's story goes past task %016llX in the next 90 s while we are still in it, we load the host's checkpoint\n",
+                            static_cast<unsigned long long>(r.stuckTask));
+                        Flash("Could not follow your friend - you will be loaded to them once they are through");
+                    }
+                    else Flash("Could not follow your friend - go through where they went");
+                }
+            }
+
+            // ---- M3.121 backup: the follow failed and we are stuck before the door. Once the host's
+            // story is past that task (same chapter part), load the host's checkpoint -- the same
+            // load as when the host reloads. The chapter-part follow does not do it: within one part
+            // a different task is never loaded (M3.117 test: stuck until the host reloaded).
+            if (r.stuckUntil > 0.0f) {
+                TaskId id;
+                const bool haveTask = ENTITY::DOES_EXIST(SID("player")) && CurrentTask(id);
+                const char* done = nullptr;
+                // a cutscene on the host's screen right after the door does not use up the 90 s
+                if (g_where.w.flags & kCoopWhereHostInCutscene) r.stuckUntil = (std::max)(r.stuckUntil, g_clock + 15.0f);
+                if (g_clock > r.stuckUntil) done = "the host's story did not go on within 90 s -> backup off";
+                else if (haveTask && id.task != r.stuckTask) done = "our story went on by itself -> backup not needed";
+                else if (!net::session::IsConnected() || !g_where.have) done = "no longer connected";
+                else if (haveTask && !playing && g_where.w.node == r.stuckNode && g_where.w.task && g_where.w.task != r.stuckTask
+                    && !(g_where.w.flags & kCoopWhereHostInCutscene) && !g_where.forceReload && !g_where.loadIssued) {
+                    TO1_LOG("[interact] backup: the host is past %016llX \"%s\" (host task %016llX, ours still %016llX) -> loading the host's checkpoint\n",
+                        static_cast<unsigned long long>(r.stuckObj), SidName(r.stuckObj) ? SidName(r.stuckObj) : "?",
+                        static_cast<unsigned long long>(g_where.w.task), static_cast<unsigned long long>(id.task));
+                    Flash("Your friend is through - loading you to them...");
+                    g_where.loadIssued = true;
+                    g_where.loadAt = g_clock;
+                    g_where.placed = false;
+                    g_where.playerSince = g_clock;
+                    coop::enemies::Reset(); coop::logshare::Reset();
+                    coop::world::Reset();
+                    PlayTaskFromMod(g_where.w.node, g_where.w.task);
+                    r.stuckUntil = -100.0f;
+                }
+                if (done) {
+                    TO1_LOG("[interact] backup: %s\n", done);
+                    r.stuckUntil = -100.0f;
                 }
             }
         }
