@@ -219,6 +219,13 @@ namespace coop {
             __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
         }
 
+        bool SafeWriteF32(uintptr_t addr, float v)
+        {
+            if (!Readable(addr, 4, true)) return false;
+            __try { *reinterpret_cast<volatile float*>(addr) = v; return true; }
+            __except (EXCEPTION_EXECUTE_HANDLER) { return false; }
+        }
+
         bool SafeWrite64(uintptr_t addr, uint64_t v)
         {
             if (!Readable(addr, 8, true)) return false;
@@ -2168,6 +2175,124 @@ namespace coop {
             }
         }
 
+        // ---- M3.120: riding a vehicle (user: the car scene at the end of Hillcrest "isnt synced
+        // at all") ---------------------------------------------------------------------------
+        // Jesse's truck chase (story tasks res-downhill-*) runs in each game on its own, so the
+        // partner's world position was nowhere near our truck. The player rides the truck
+        // (parented to it: get-object-parent, exe+D46360, gives the parent's name), and the chase
+        // vehicles move along the game's two rail movers (exe+4182068, 0x48 bytes each; the
+        // distance along the path is a float at +0x20 -- rail-mover-offset-arc-length,
+        // exe+113C6D0, only adds to it; a mover number above 1 asserts). Each game sends, 15 times
+        // a second while riding or while a mover moves, its player's place in the vehicle's space
+        // and both distances (NEVT_COOP_RIDE). The receiver puts the partner's copy at that spot
+        // of its own vehicle (RidePlacement, collision off meanwhile); the joined player's movers
+        // follow the host's (same story task, ours moving too), so both trucks are at one place.
+        constexpr uintptr_t kRailMovers = 0x4182068;
+        float RailArc(int i) { float f = 0.0f; SafeRead(g_base + kRailMovers + static_cast<uintptr_t>(i) * 0x48 + 0x20, &f, 4); return f; }
+        bool SetRailArc(int i, float v) { return std::isfinite(v) && SafeWriteF32(g_base + kRailMovers + static_cast<uintptr_t>(i) * 0x48 + 0x20, v); }
+        struct RideIn { bool have = false, fresh = false; float at = -100.0f, prevAt = -100.0f; float prevArc[2]{}; float vel[2]{}; CoopRideEvent e{}; };
+        RideIn g_rideIn[kMaxNetPlayers];
+        bool g_rideColliderOff[kMaxNetPlayers] = {};
+        StringId64 g_rideCopy[kMaxNetPlayers] = {};
+        uint64_t g_myParent = 0;
+        Vector3 g_myLpos{};
+
+        void TickRide()
+        {
+            static float s_next = 0.0f, s_log = 0.0f, s_railLog = 0.0f;
+            static float s_last[2] = { 0.0f, 0.0f }, s_moveAt[2] = { -100.0f, -100.0f };
+            static uint64_t s_parentLogged = 0;
+            static bool s_wasSending = false;
+            float arc[2];
+            for (int i = 0; i < 2; ++i) {
+                arc[i] = RailArc(i);
+                if (std::fabs(arc[i] - s_last[i]) > 0.001f) s_moveAt[i] = g_clock;
+                s_last[i] = arc[i];
+            }
+            const bool moving[2] = { g_clock - s_moveAt[0] < 0.5f, g_clock - s_moveAt[1] < 0.5f };
+
+            uint64_t parent = 0;
+            if (ENTITY::DOES_EXIST(SID("player"))) {
+                parent = DC::Call<"get-object-parent">(SID("player"));
+                if (parent && !ENTITY::DOES_EXIST(parent)) parent = 0;
+            }
+            if (parent != s_parentLogged) {
+                if (parent) {
+                    const Vector3 pp = LOCATOR::GET_TRANSFORM(parent).Position;
+                    TO1_LOG("[ride] our player rides on %016llX \"%s\" (at %.1f %.1f %.1f) | rail 0: %.1f, rail 1: %.1f\n", static_cast<unsigned long long>(parent),
+                        SidName(parent) ? SidName(parent) : "?", pp.x, pp.y, pp.z, arc[0], arc[1]);
+                }
+                else TO1_LOG("[ride] our player got off %016llX \"%s\"\n", static_cast<unsigned long long>(s_parentLogged),
+                    SidName(s_parentLogged) ? SidName(s_parentLogged) : "?");
+                s_parentLogged = parent;
+            }
+            g_myParent = parent;
+            Vector3 lpos{}; Quaternion lrot{};
+            if (parent) {
+                const Transform me = LOCATOR::GET_TRANSFORM(SID("player"));
+                const Transform pt = LOCATOR::GET_TRANSFORM(parent);
+                const Quaternion inv{ -pt.Rotation.x, -pt.Rotation.y, -pt.Rotation.z, pt.Rotation.w };
+                lpos = inv.rotate(me.Position - pt.Position);
+                lrot = inv * me.Rotation;
+                g_myLpos = lpos;
+            }
+
+            // ---- send
+            const bool want = parent || moving[0] || moving[1];
+            if ((want || s_wasSending) && g_clock >= s_next && net::session::IsConnected()) {
+                s_next = g_clock + 1.0f / 15.0f;
+                CoopRideEvent e{};
+                TaskId id;
+                e.parent = parent;
+                e.task = CurrentTask(id) ? id.task : 0;
+                e.lpos[0] = lpos.x; e.lpos[1] = lpos.y; e.lpos[2] = lpos.z;
+                e.lrot[0] = lrot.x; e.lrot[1] = lrot.y; e.lrot[2] = lrot.z; e.lrot[3] = lrot.w;
+                e.arc[0] = arc[0]; e.arc[1] = arc[1];
+                e.flags = (parent ? 1 : 0) | (moving[0] ? 2 : 0) | (moving[1] ? 4 : 0);
+                net::session::SendEvent(NEVT_COOP_RIDE, e);
+                s_wasSending = want;
+            }
+            if (want && g_clock - s_log > 2.0f) {
+                s_log = g_clock;
+                TO1_LOG("[ride] %s%s%s | rail 0: %.1f%s | rail 1: %.1f%s | in the vehicle at %.2f %.2f %.2f\n", parent ? "riding " : "not riding",
+                    parent ? (SidName(parent) ? SidName(parent) : "?") : "", "", arc[0], moving[0] ? " (moving)" : "", arc[1], moving[1] ? " (moving)" : "",
+                    lpos.x, lpos.y, lpos.z);
+            }
+
+            // ---- joined player: our rail movers follow the host's (same story task, ours moving too)
+            if (!net::session::IsHost()) {
+                RideIn& h = g_rideIn[0];                       // the host is slot 0
+                if (h.have && h.fresh && g_clock - h.at < 0.5f) {
+                    h.fresh = false;
+                    TaskId id;
+                    if (CurrentTask(id) && id.task && id.task == h.e.task) {
+                        for (int i = 0; i < 2; ++i) {
+                            if (!(h.e.flags & (2 << i)) || !moving[i]) continue;
+                            const float target = h.e.arc[i] + h.vel[i] * 0.07f;   // ~half the ping ahead
+                            const float diff = target - arc[i];
+                            const char* how = nullptr;
+                            if (std::fabs(diff) > 20.0f) { SetRailArc(i, target); how = "jumped"; }
+                            else if (std::fabs(diff) > 0.25f) { SetRailArc(i, arc[i] + diff * 0.3f); how = "pulled"; }
+                            if (how && g_clock - s_railLog > 2.0f) {
+                                s_railLog = g_clock;
+                                TO1_LOG("[ride] rail %d: host %.1f (speed %.1f), ours %.1f -> %s toward the host's\n", i, h.e.arc[i], h.vel[i], arc[i], how);
+                            }
+                        }
+                    }
+                }
+            }
+
+            // ---- copies no longer placed in a vehicle: collision back on
+            for (int k = 0; k < kMaxNetPlayers; ++k) {
+                if (!g_rideColliderOff[k]) continue;
+                const RideIn& r = g_rideIn[k];
+                if (r.have && g_clock - r.at < 0.5f && (r.e.flags & 1) && r.e.parent && ENTITY::DOES_EXIST(r.e.parent)) continue;
+                if (g_rideCopy[k] && ENTITY::DOES_EXIST(g_rideCopy[k])) DC::Call<"npc-enable-character-collider">(g_rideCopy[k]);
+                TO1_LOG("[ride] slot %d no longer rides -> placed by its own position again, collision on\n", k);
+                g_rideColliderOff[k] = false; g_rideCopy[k] = 0;
+            }
+        }
+
         // M3.112: "couldn't use listen mode" (M3.111 test, the joined player). Logged when the
         // listen button is pressed: the game's own option check is-listen-mode-player-enabled?
         // (exe+417D30, no arguments: [component 0 + 0x47E8] != 0; 2 = toggle mode, see
@@ -2282,7 +2407,7 @@ namespace coop {
                     s_lastFrameLog = g_clock;
                     LogCutsceneInfo("playing");
                 }
-                if (coopOn) { TickCutscenePull(playing); TickInteractPull(playing); TickListenLog(); TickObjSync(); }
+                if (coopOn) { TickCutscenePull(playing); TickInteractPull(playing); TickListenLog(); TickObjSync(); TickRide(); }
                 else { g_cutPull = CutPull{}; g_used = UsedObj{}; g_intPull.stage = 0; g_intPull.pending = false; }
                 if (playing && !s_playing) s_lastFrameLog = g_clock;
                 if (!playing && s_playing && !coopOn) {
@@ -4426,6 +4551,40 @@ namespace coop {
         g_skipIn.at = g_clock;                             // applied in TickCutscenePull while that cutscene plays here
         g_skipIn.waitLogged = false;
         TO1_LOG("[cutscene] the friend skipped %016llX\n", static_cast<unsigned long long>(g_skipIn.cin));
+    }
+
+    void OnRide(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        if (size < sizeof(CoopRideEvent) || senderSlot >= kMaxNetPlayers) return;
+        RideIn& r = g_rideIn[senderSlot];
+        CoopRideEvent e;
+        memcpy(&e, data, sizeof(e));
+        if (r.have && g_clock - r.at > 0.02f && g_clock - r.at < 1.0f)
+            for (int i = 0; i < 2; ++i) r.vel[i] = (e.arc[i] - r.e.arc[i]) / (g_clock - r.at);
+        else { r.vel[0] = r.vel[1] = 0.0f; }
+        r.e = e; r.prevAt = r.at; r.at = g_clock; r.have = true; r.fresh = true;
+    }
+
+    bool RidePlacement(int slot, StringId64 npc, Vector3& pos, Quaternion& rot)
+    {
+        if (slot < 0 || slot >= kMaxNetPlayers || !npc) return false;
+        const RideIn& r = g_rideIn[slot];
+        if (!r.have || g_clock - r.at > 0.5f || !(r.e.flags & 1) || !r.e.parent || !ENTITY::DOES_EXIST(r.e.parent)) return false;
+        const Transform t = LOCATOR::GET_TRANSFORM(r.e.parent);
+        if (!std::isfinite(t.Position.x) || !std::isfinite(t.Rotation.w)) return false;
+        const Vector3 lp{ r.e.lpos[0], r.e.lpos[1], r.e.lpos[2] };
+        const Quaternion lq{ r.e.lrot[0], r.e.lrot[1], r.e.lrot[2], r.e.lrot[3] };
+        pos = t.Position + t.Rotation.rotate(lp);
+        rot = t.Rotation * lq;
+        if (!g_rideColliderOff[slot] || g_rideCopy[slot] != npc) {
+            DC::Call<"npc-disable-character-collider">(npc);
+            g_rideColliderOff[slot] = true; g_rideCopy[slot] = npc;
+            const float seat = g_myParent == r.e.parent ? (lp - g_myLpos).distance(Vector3{}) : -1.0f;
+            TO1_LOG("[ride] slot %d rides on %016llX \"%s\" -> its copy sits in ours at %.2f %.2f %.2f (collision off)%s\n", slot,
+                static_cast<unsigned long long>(r.e.parent), SidName(r.e.parent) ? SidName(r.e.parent) : "?", lp.x, lp.y, lp.z,
+                seat >= 0.0f && seat < 0.5f ? " -- the same seat as our player" : "");
+        }
+        return true;
     }
 
     void OnObjMove(uint8_t senderSlot, const uint8_t* data, uint8_t size)

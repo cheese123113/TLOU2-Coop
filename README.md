@@ -143,6 +143,9 @@ A missing `enemies` line counts as `local`.
   come back for both. A dumpster or cart one player pushes moves on the other's screen too (since
   M3.116; since M3.118 also the dumpsters after the first one, carried items are left out, and if
   you both push the same one, the host's push wins).
+- **Vehicle rides:** when one player rides a vehicle, like the truck at the end of Hillcrest, the
+  other sees them sitting in their own copy of it, and the joined player's chase follows the
+  host's, so both trucks are at the same point (since M3.120, testing).
 - **Joining late:** a player who joins mid-chapter gets the host's enemies (killed ones removed,
   new ones added), opened doors and taken items.
 - **Chapters:** when the host moves to a new part of the story, the joined player follows. A joined

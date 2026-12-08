@@ -35,6 +35,11 @@ namespace coop {
     void OnObjMove(uint8_t senderSlot, const uint8_t* data, uint8_t size);
     // M3.117 NEVT_COOP_CUTSKIP: the partner skipped this cutscene -> skip ours too.
     void OnCutSkip(uint8_t senderSlot, const uint8_t* data, uint8_t size);
+    // M3.120 NEVT_COOP_RIDE: the partner rides a vehicle / its rail movers' distances.
+    void OnRide(uint8_t senderSlot, const uint8_t* data, uint8_t size);
+    // M3.120: called where the partner's copy is placed each frame. While the partner rides a
+    // vehicle that exists here too, pos / rot become its spot in our vehicle (returns true).
+    bool RidePlacement(int slot, StringId64 npc, Vector3& pos, Quaternion& rot);
 
     // The playable character of the current story day ("abby" on Abby's days, else "ellie").
     const char* LocalCharacterLook();

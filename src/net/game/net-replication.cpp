@@ -835,9 +835,11 @@ namespace net::replication {
             };
             const float q[4] = { st.rotX, st.rotY, st.rotZ, st.rotW };
 
-            LOCATOR::SET_OBJECT_LOCATOR(p.npcSid,
-                MEMORY::ALLOC_BOUND_FRAME(Vector3{ pos[0], pos[1], pos[2] },
-                    Quaternion{ q[0], q[1], q[2], q[3] }));
+            // M3.120: a partner riding a vehicle (the truck chase) sits at its spot in OUR vehicle
+            Vector3 wp{ pos[0], pos[1], pos[2] };
+            Quaternion wq{ q[0], q[1], q[2], q[3] };
+            coop::RidePlacement(p.netSlot, p.npcSid, wp, wq);
+            LOCATOR::SET_OBJECT_LOCATOR(p.npcSid, MEMORY::ALLOC_BOUND_FRAME(wp, wq));
         }
 
         NetApplyRemoteAnim(p.netSlot, p.npcSid, st.animSpine);
@@ -1986,6 +1988,9 @@ namespace net::replication {
             break;
         case NEVT_COOP_CUTSKIP:
             coop::OnCutSkip(senderSlot, data, size);
+            break;
+        case NEVT_COOP_RIDE:
+            coop::OnRide(senderSlot, data, size);
             break;
         case NEVT_COOP_STEALTH:
             coop::enemies::OnStealth(senderSlot, data, size);
