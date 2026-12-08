@@ -1667,6 +1667,21 @@ namespace net::replication {
             if (!ReadPod(data, size, evt)) break;
             coop::enemies::NotePartnerShot(static_cast<uint8_t>(senderSlot));
 
+            // M3.122 (M3.121 test: the game froze for good ~0.5 s after the partner's molotov was
+            // thrown here -- the first one ever replayed; bricks and bottles were fine). Throwables
+            // that burn / explode are thrown here by nobody (no owner), so they are not replayed:
+            // the damage they do already arrives with the enemy health sync.
+            switch (evt.throwableSID) {
+            case SID("molotov"): case SID("pipe-bomb"): case SID("trap-mine"): case SID("stun-bomb"):
+            case SID("smoke-bomb"): case SID("smoke"): case SID("stun"): case SID("explosive-arrow"): case SID("arrow-explosive"): {
+                static long s_skipLogged = 0;
+                if (++s_skipLogged <= 30)
+                    TO1_LOG("[throw] partner threw an explosive / fire throwable (%016llX) -> not thrown here (a replayed molotov froze the game); its damage comes with the enemy sync\n",
+                        static_cast<unsigned long long>(evt.throwableSID));
+                break;
+            }
+            default: {
+
             uint64_t fromVec = MEMORY::ALLOC_VECTOR({ evt.fromPos[0], evt.fromPos[1], evt.fromPos[2] });
             uint64_t toVec = MEMORY::ALLOC_VECTOR({ evt.toPos[0],  evt.toPos[1],  evt.toPos[2] });
 
@@ -1689,6 +1704,9 @@ namespace net::replication {
                     alignas(16) float vel[4] = { evt.vel[0], evt.vel[1], evt.vel[2], 0.0f };
                     applyVel(phys, vel);
                 }
+            }
+            break;
+            }
             }
             break;
         }

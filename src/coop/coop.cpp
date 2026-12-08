@@ -2049,7 +2049,10 @@ namespace coop {
         bool PickupName(uint64_t obj)
         {
             const char* n = SidName(obj);
-            return n && (std::strstr(n, "pickup") || std::strncmp(n, "item-", 5) == 0);
+            // M3.122 (M3.121 test, the bow stalker): the bow on the corpse ("holster-long-gun-19")
+            // and the corpse's grab prompt ("int-res-yard-bow-grab-1") were "pushed" to the friend
+            return n && (std::strstr(n, "pickup") || std::strncmp(n, "item-", 5) == 0
+                || std::strncmp(n, "holster-", 8) == 0 || std::strncmp(n, "int-", 4) == 0);
         }
 
         // M3.118: the game's list of interactable objects (what get-closest-enabled-interactable,
@@ -2172,12 +2175,18 @@ namespace coop {
                 }
             }
             const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+            // M3.122 (M3.121 test: the host's bow pickup moved by its pick-up scene was sent as a
+            // push -- the friend's PC has no names, so the name filter above does nothing there):
+            // what moves during a cutscene / scripted scene, or within 2 s after, is the scene's
+            // doing. A push not under way yet starts again from where the object is now.
+            const bool sceneNow = SceneWithin(2.0f);
             for (Movable& m : g_movables) {
                 if (!m.obj) continue;
                 if (!ENTITY::DOES_EXIST(m.obj) || (!m.moving && g_clock - m.seenAt > 30.0f)) { m = Movable{}; continue; }
                 if (g_clock - m.rxAt < 2.0f) continue;         // the partner moves it right now
                 const Transform t = LOCATOR::GET_TRANSFORM(m.obj);
                 if (!std::isfinite(t.Position.x)) continue;
+                if (sceneNow && !m.moving) { m.home = m.sent = t.Position; continue; }
                 const bool isNear = Dist3(t.Position, me) < 5.0f;
                 const float step = Dist3(t.Position, m.sent);
                 auto send = [&](uint8_t fin) {
@@ -2272,6 +2281,12 @@ namespace coop {
                     SidName(s_parentLogged) ? SidName(s_parentLogged) : "?");
                 s_parentLogged = parent;
             }
+            // M3.122 (M3.121 test: the bow stalker's struggle parented the player to the planks for
+            // 0.4 s and the friend's copy jumped there): a parent counts as a ride after 1 s
+            static uint64_t s_heldParent = 0;
+            static float s_heldSince = 0.0f;
+            if (parent != s_heldParent) { s_heldParent = parent; s_heldSince = g_clock; }
+            if (parent && g_clock - s_heldSince < 1.0f) parent = 0;
             g_myParent = parent;
             Vector3 lpos{}; Quaternion lrot{};
             if (parent) {
@@ -4716,6 +4731,8 @@ namespace coop {
     }
 
     bool IsPlacedWithHost() { return g_where.placed; }
+
+    bool SceneWithin(float secs) { return g_sceneNow || g_clock - g_lastSceneEndAt < secs; }
 
     bool ShareLog() { return g_cfg.shareLog; }
 

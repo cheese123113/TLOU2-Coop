@@ -46,6 +46,8 @@ namespace coop {
 
     // Partner: loaded into the host's chapter part and placed next to the host.
     bool IsPlacedWithHost();
+    // M3.122: a cutscene / scripted scene plays on our screen now, or ended less than `secs` ago.
+    bool SceneWithin(float secs);
 
     // Players' bullets hurt each other: the host's friendlyfire setting (sent to the partner
     // with NEVT_COOP_WHERE), off by default. Read by the bullet hook.

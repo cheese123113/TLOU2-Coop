@@ -918,7 +918,13 @@ namespace coop::enemies {
             //    A full snapshot (the cap was hit) may be missing enemies the host does have, so
             //    nothing is removed then.
             const bool complete = g_alive.enemies.size() < static_cast<size_t>(kMaxCoopAlive);
-            for (StringId64 npc : complete ? FEDRA::GET_ALL_ENEMIES() : std::vector<StringId64>{}) {
+            // M3.122 (M3.121 test: the bow stalker -- our scene woke it up, the host's list lacked it
+            // for a moment, it was removed mid-ambush and spawned back 10 s later as a plain enemy):
+            // a story scene on our screen brings its own enemies; none is removed during it or for
+            // 15 s after.
+            const bool sceneHold = coop::SceneWithin(15.0f);
+            if (sceneHold) g_missingSince.clear();
+            for (StringId64 npc : (complete && !sceneHold) ? FEDRA::GET_ALL_ENEMIES() : std::vector<StringId64>{}) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
                 if (g_alive.enemies.count(npc)) { g_missingSince.erase(npc); continue; }
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) continue;   // mid-execution: the host's kill report follows its stream

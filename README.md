@@ -146,6 +146,8 @@ A missing `enemies` line counts as `local`.
 - **Doors the joined player can't follow through:** if the mod can't take the joined player through
   a door the host opened (like the store exit in Hillcrest), they are loaded to the host's
   checkpoint once the host is through (since M3.121, testing).
+- **Thrown molotovs and bombs:** not thrown again on the other player's screen (a replayed molotov
+  froze the game in M3.121); the damage they do still syncs. Bricks and bottles are still shown.
 - **Vehicle rides:** when one player rides a vehicle, like the truck at the end of Hillcrest, the
   other sees them sitting in their own copy of it, and the joined player's chase follows the
   host's, so both trucks are at the same point (since M3.120, testing).
