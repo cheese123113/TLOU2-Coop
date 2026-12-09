@@ -4676,11 +4676,27 @@ namespace coop {
         coop::logshare::Tick(g_clock);
 
         // Guest save block: on while joined to someone else's game (or forced for testing).
+        // M3.124 (user: "fix this" -- the joined player's No Return run was not saved): in No
+        // Return the joined player plays its OWN run (with the host's seed), and those saves go to
+        // the No Return run, never to the campaign -- so saving stays on there. The world is
+        // remembered across loading screens (no task for a moment) so a save written during the
+        // load into / out of an encounter is not blocked by a blink of "not No Return".
         const bool guest = net::session::IsRunning() && !net::session::IsHost();
-        const bool block = guest || g_testBlockSaves;
+        static StringId64 s_saveWorld = 0;
+        static float s_saveWorldAt = -100.0f;
+        if (g_clock - s_saveWorldAt > 1.0f) {
+            s_saveWorldAt = g_clock;
+            if (ENTITY::DOES_EXIST(SID("player")))
+                if (const StringId64 w = CurrentWorld()) s_saveWorld = w;
+        }
+        // (the host must be in No Return too: a guest loading the host's campaign chapter never saves)
+        const bool ownNoReturnRun = guest && s_saveWorld == SID("world-rogue")
+            && g_where.have && (g_where.w.flags & kCoopWhereNoReturn) != 0;
+        const bool block = (guest && !ownNoReturnRun) || g_testBlockSaves;
         if (block != g_blockSaves.load(std::memory_order_relaxed)) {
             g_blockSaves.store(block, std::memory_order_relaxed);
-            TO1_LOG("[coop] saving %s\n", !block ? "back ON" : guest ? "OFF (guest in the host's game)" : "OFF (test session)");
+            TO1_LOG("[coop] saving %s\n", !block ? (ownNoReturnRun ? "ON (our own No Return run)" : "back ON")
+                : guest ? "OFF (guest in the host's game)" : "OFF (test session)");
         }
         static int s_shownBlocked = 0;
         const int blocked = g_savesBlocked.load(std::memory_order_relaxed);
