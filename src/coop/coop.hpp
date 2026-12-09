@@ -58,6 +58,8 @@ namespace coop {
     // enemies=local (M3.78), and we are the joined player: our enemies keep their own AI (only
     // deaths / health shared, a hidden pull toward the host enemy's spot), no hits from the host's game.
     bool LocalEnemyAi();
+    // M3.125: we are the joined player and the host plays No Return (enemy pairing by position).
+    bool NoReturnCoop();
 
     // World sync helpers: every pickup item of the loaded levels (spawners of the same process
     // type as "item-pickup-*" / "coll-*" / "collectible-*"), and how many levels are loaded.

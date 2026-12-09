@@ -49,8 +49,32 @@ namespace coop::enemies {
         float g_dmgAccum = 0.0f;
         constexpr float kDamageInterval = 1.0f / 30.0f;    // 30 Hz: a kill reaches the partner at most ~33 ms after it happens here
 
+        // ---- M3.125: No Return enemy pairing (user, on "I don't know yet if the enemy waves match
+        // closely enough for the enemy sync"). Every enemy message names the enemy; in the
+        // campaign both games give an enemy the same name (its spawner's). No Return's waves are
+        // spawned by the wave manager, which may name them differently on each PC. So the joined
+        // player pairs each host enemy whose name does not exist here with our nearest unpaired
+        // enemy (same seed -> same spawn points), within 5 m, from the host's alive list (every
+        // 2 s). Messages from the host are translated to our enemy (MapIn), ours to the host's
+        // name (MapOut). Empty outside No Return and on the host: names pass through unchanged.
+        std::unordered_map<StringId64, StringId64> g_nrIn;     // the host's name -> our enemy
+        std::unordered_map<StringId64, StringId64> g_nrOut;    // our enemy -> the host's name
+        StringId64 MapIn(StringId64 hostNpc)
+        {
+            if (g_nrIn.empty()) return hostNpc;
+            const auto it = g_nrIn.find(hostNpc);
+            return it != g_nrIn.end() ? it->second : hostNpc;
+        }
+        StringId64 MapOut(StringId64 ours)
+        {
+            if (g_nrOut.empty()) return ours;
+            const auto it = g_nrOut.find(ours);
+            return it != g_nrOut.end() ? it->second : ours;
+        }
+
         void FlushDamage(std::vector<CoopEnemyEntry>& out)
         {
+            for (CoopEnemyEntry& e : out) e.npc = MapOut(e.npc);   // M3.125
             size_t i = 0;
             while (i < out.size()) {
                 const size_t n = (std::min)(out.size() - i, static_cast<size_t>(kCoopEnemyPerEvent));
@@ -273,7 +297,7 @@ namespace coop::enemies {
             const uint16_t bits = NetGetEnemyAnimCmdsRaw(pkt.data, static_cast<uint16_t>(room), &skelId);
             if (!bits || !skelId) return;
             g_txAnimLastList = g_clock;
-            pkt.npc = g_txAnimNpc;
+            pkt.npc = MapOut(g_txAnimNpc);
             {
                 const Transform t = LOCATOR::GET_TRANSFORM(g_txAnimNpc);
                 pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
@@ -909,10 +933,61 @@ namespace coop::enemies {
         constexpr int kMaxSpawnsPerRound = 4;
         constexpr int kMaxSpawnTries = 3;
 
+        // M3.125: No Return -- a host enemy missing here waits this long before it is spawned from
+        // its name (our wave manager usually spawns its own counterpart first, to be paired)
+        std::unordered_map<StringId64, float> g_hostOnlySince;
+
+        void PairNoReturnEnemies()
+        {
+            for (auto it = g_nrIn.begin(); it != g_nrIn.end();) {     // pairs whose enemy died / went here
+                if (!ENTITY::DOES_EXIST(it->second) || IsDead(it->second)) { g_nrOut.erase(it->second); it = g_nrIn.erase(it); }
+                else ++it;
+            }
+            std::vector<StringId64> locals;                // ours: not named like a host enemy, not paired
+            for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
+                if (g_alive.enemies.count(npc) || g_nrOut.count(npc)) continue;
+                locals.push_back(npc);
+            }
+            int byName = 0, paired = 0, open = 0;
+            for (auto& [hn, pos] : g_alive.enemies) {
+                if (ENTITY::DOES_EXIST(hn)) { ++byName; continue; }
+                if (g_nrIn.count(hn)) { ++paired; continue; }
+                float best = 5.0f * 5.0f, bestD = 0.0f;
+                size_t bi = SIZE_MAX;
+                for (size_t i = 0; i < locals.size(); ++i) {
+                    if (!locals[i]) continue;
+                    const Vector3 p = LOCATOR::GET_TRANSFORM(locals[i]).Position;
+                    const float dx = p.x - pos[0], dy = p.y - pos[1], dz = p.z - pos[2];
+                    const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (d2 < best) { best = d2; bi = i; bestD = std::sqrt(d2); }
+                }
+                if (bi == SIZE_MAX) { ++open; continue; }
+                const StringId64 ours = locals[bi];
+                locals[bi] = 0;
+                g_nrIn[hn] = ours; g_nrOut[ours] = hn;
+                g_followers.erase(ours);
+                ++paired;
+                const char* n = NdGameSdk::Sidbase::g_bSidbaseAvailable ? NdGameSdk::Sidbase::StringIdToStringInternal(ours) : nullptr;
+                TO1_LOG("[nr-enemies] the host's %016llX is our %016llX \"%s\" (%.1f m apart) -> paired\n", static_cast<unsigned long long>(hn),
+                    static_cast<unsigned long long>(ours), n ? n : "?", bestD);
+            }
+            size_t oursOpen = 0;
+            for (StringId64 l : locals) if (l) ++oursOpen;
+            static int s_last[4] = { -1, -1, -1, -1 };
+            if (byName != s_last[0] || paired != s_last[1] || open != s_last[2] || static_cast<int>(oursOpen) != s_last[3]) {
+                s_last[0] = byName; s_last[1] = paired; s_last[2] = open; s_last[3] = static_cast<int>(oursOpen);
+                TO1_LOG("[nr-enemies] host's %zu enemies: %d same name here, %d paired by position, %d with no partner here yet | ours unpaired: %zu\n",
+                    g_alive.enemies.size(), byName, paired, open, oursOpen);
+            }
+        }
+
         void Reconcile()
         {
             if (!g_alive.have || g_clock - g_alive.at > 5.0f) return;   // stale snapshot
             int removed = 0, spawned = 0;
+            const bool noReturn = coop::NoReturnCoop();                // M3.125
+            const float removeAfter = noReturn ? 10.0f : kRemoveAfter;
 
             // 1) alive here, not on the host -> remove (quietly: the host killed it or never had it).
             //    A full snapshot (the cap was hit) may be missing enemies the host does have, so
@@ -926,10 +1001,10 @@ namespace coop::enemies {
             if (sceneHold) g_missingSince.clear();
             for (StringId64 npc : (complete && !sceneHold) ? FEDRA::GET_ALL_ENEMIES() : std::vector<StringId64>{}) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
-                if (g_alive.enemies.count(npc)) { g_missingSince.erase(npc); continue; }
+                if (g_alive.enemies.count(npc) || g_alive.enemies.count(MapOut(npc))) { g_missingSince.erase(npc); continue; }
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) continue;   // mid-execution: the host's kill report follows its stream
                 auto ms = g_missingSince.try_emplace(npc, g_alive.at).first;
-                if (g_alive.at - ms->second < kRemoveAfter) continue; // not missing long enough yet
+                if (g_alive.at - ms->second < removeAfter) continue;  // not missing long enough yet
                 g_missingSince.erase(ms);
                 ENTITY::KILL_ENTITY(npc);
                 g_known[npc] = { 0.0f, true };            // not reported back as our own kill
@@ -941,7 +1016,11 @@ namespace coop::enemies {
             // 2) alive on the host, missing here -> spawn from the same-named spawner
             for (auto& [npc, pos] : g_alive.enemies) {
                 if (spawned >= kMaxSpawnsPerRound) break;
-                if (ENTITY::DOES_EXIST(npc)) continue;
+                if (ENTITY::DOES_EXIST(npc) || g_nrIn.count(npc)) { g_hostOnlySince.erase(npc); continue; }
+                if (noReturn) {                                            // M3.125: give our wave time to spawn its own
+                    const float since = g_hostOnlySince.try_emplace(npc, g_clock).first->second;
+                    if (g_clock - since < 10.0f) continue;
+                }
                 int& tries = g_spawnTries[npc];
                 if (tries >= kMaxSpawnTries) continue;
                 ++tries;
@@ -986,6 +1065,11 @@ namespace coop::enemies {
         }
         g_alive.have = true;
         g_alive.at = g_clock;
+        if (coop::NoReturnCoop() && coop::IsPlacedWithHost()) PairNoReturnEnemies();   // M3.125
+        else if (!g_nrIn.empty() && !coop::NoReturnCoop()) {
+            TO1_LOG("[nr-enemies] not in No Return co-op any more -> %zu pairs dropped\n", g_nrIn.size());
+            g_nrIn.clear(); g_nrOut.clear(); g_hostOnlySince.clear();
+        }
     }
 
     void NoteShot(uint32_t shooterId)
@@ -1038,6 +1122,7 @@ namespace coop::enemies {
         if (coop::LocalEnemyAi()) return;                  // M3.78: our enemies fire by themselves
         NetSid64 npc = 0;
         memcpy(&npc, data, sizeof(npc));
+        npc = MapIn(npc);                                  // M3.125
         if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) return;
         DC::Call<"npc-fire-weapon">(npc);                  // visual: its bullets do no damage here
     }
@@ -1112,7 +1197,7 @@ namespace coop::enemies {
                 AlertSent& s = g_alertSent[npc];
                 if (s.who == who && s.aw == aw && g_clock - s.at < 2.5f) continue;
                 s.who = who; s.aw = aw; s.at = g_clock;
-                CoopAlertEvent e{ npc, who, aw };
+                CoopAlertEvent e{ MapOut(npc), who, aw };
                 net::session::SendEvent(NEVT_COOP_ALERT, e);
             }
         }
@@ -1164,7 +1249,7 @@ namespace coop::enemies {
         if (size < sizeof(CoopAlertEvent) || !AlertsOn()) return;
         CoopAlertEvent e;
         memcpy(&e, data, sizeof(e));
-        const StringId64 npc = static_cast<StringId64>(e.npc);
+        const StringId64 npc = MapIn(static_cast<StringId64>(e.npc));   // M3.125
         if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) return;
         // who: 0 = the sender's player (its copy here). M3.102: 1 (us, seen as a copy in their
         // game) is no longer sent -- our own game decides whether its enemies see us.
@@ -1300,7 +1385,7 @@ namespace coop::enemies {
             int n = 0;
             if (!NetGetVictimPose(&n, t0, q)) return;
             static CoopVictimPosePayload pkt;
-            pkt.npc = npc;
+            pkt.npc = MapOut(npc);
             pkt.seq = ++g_vpSeq;
             const Transform t = LOCATOR::GET_TRANSFORM(npc);
             pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
@@ -1343,6 +1428,7 @@ namespace coop::enemies {
         if (size < offsetof(CoopVictimPosePayload, q)) return;
         static CoopVictimPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
+        pkt.npc = MapIn(pkt.npc);                          // M3.125
         const int n = pkt.count;
         if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n) return;
         for (float f : pkt.pos) if (!std::isfinite(f)) return;
@@ -1524,7 +1610,7 @@ namespace coop::enemies {
                 int n = 0;
                 if (!NetGetCombatPose(k, &n, t0, q)) continue;
                 static CoopVictimPosePayload pkt;
-                pkt.npc = g_csNpc[k];
+                pkt.npc = MapOut(g_csNpc[k]);
                 pkt.seq = ++g_csSeq[k];
                 const Transform t = LOCATOR::GET_TRANSFORM(g_csNpc[k]);
                 pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
@@ -1568,6 +1654,7 @@ namespace coop::enemies {
         if (size < offsetof(CoopVictimPosePayload, q)) return;
         static CoopVictimPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
+        pkt.npc = MapIn(pkt.npc);                          // M3.125
         const int n = pkt.count;
         if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
@@ -1685,6 +1772,7 @@ namespace coop::enemies {
         for (uint16_t i = 0; i < count; ++i) {
             CoopEnemyState s;
             memcpy(&s, data + offsetof(CoopEnemiesPayload, enemies) + i * sizeof(CoopEnemyState), sizeof(s));
+            s.npc = MapIn(s.npc);                          // M3.125
             if (!s.npc || IsPuppet(s.npc) || !std::isfinite(s.pos[0]) || !std::isfinite(s.pos[1]) ||
                 !std::isfinite(s.pos[2]) || !std::isfinite(s.yaw)) continue;
             if (!ENTITY::DOES_EXIST(s.npc)) continue;      // not spawned on this machine (yet)
@@ -1725,6 +1813,7 @@ namespace coop::enemies {
         if (size < kCoopEnemyAnimHeader) return;
         static CoopEnemyAnimPayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
+        pkt.npc = MapIn(pkt.npc);                          // M3.125
         const size_t need = kCoopEnemyAnimHeader + (pkt.bits + 7u) / 8u;
         if (!pkt.npc || !pkt.bits || size < need) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
@@ -1760,6 +1849,7 @@ namespace coop::enemies {
         for (size_t i = 0; i < n; ++i) {
             CoopEnemyEntry e;
             memcpy(&e, data + i * sizeof(CoopEnemyEntry), sizeof(e));
+            e.npc = MapIn(e.npc);                          // M3.125
             if (!e.npc || IsPuppet(e.npc) || !ENTITY::DOES_EXIST(e.npc)) continue;
 
             Known& k = g_known[e.npc];

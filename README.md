@@ -153,6 +153,7 @@ A missing `enemies` line counts as `local`.
   encounter on your board; when you are both in the hideout or the same encounter you are put next
   to each other and the enemies sync.
   The joined player's run saves normally (since M3.124); campaign saves stay off while joined.
+  Enemies that have different names in the two games are paired by where they stand (since M3.125).
 - **Vehicle rides:** when one player rides a vehicle, like the truck at the end of Hillcrest, the
   other sees them sitting in their own copy of it, and the joined player's chase follows the
   host's, so both trucks are at the same point (since M3.120, testing).

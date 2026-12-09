@@ -4860,6 +4860,11 @@ namespace coop {
 
     bool IsPlacedWithHost() { return g_where.placed; }
 
+    bool NoReturnCoop()
+    {
+        return !net::session::IsHost() && net::session::IsRunning() && g_where.have && (g_where.w.flags & kCoopWhereNoReturn) != 0;
+    }
+
     void OnNrRun(uint8_t senderSlot, const uint8_t* data, uint8_t size)
     {
         if (senderSlot != 0 || net::session::IsHost() || size < sizeof(CoopNrRunEvent)) return;   // host is slot 0
