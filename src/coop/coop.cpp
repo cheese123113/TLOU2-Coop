@@ -594,6 +594,8 @@ namespace coop {
             return false;
         }
 
+        StringId64 CurrentWorld();                         // below
+
         void PuppetSpawnerCandidates(std::vector<SpawnerInfo>& out)
         {
             for (const std::string& n : g_cfg.spawners) {
@@ -608,10 +610,21 @@ namespace coop {
             // group names a person; spawners with an empty art group are skipped (no way to tell).
             std::vector<SpawnerInfo> all;
             CollectSpawners(all, false);
-            auto isPersonArt = [](const std::string& a) {
+            auto isPersonArtOnly = [](const std::string& a) {
                 if (a.empty() || IsInfectedArt(a)) return false;
                 static const char* kPerson[] = { "militia", "scar", "wlf", "seraph", "male", "female", "human" };
                 for (const char* k : kPerson) if (a.find(k) != std::string::npos) return true;
+                return false;
+            };
+            // M3.129 (No Return: the partner was never shown): No Return's enemies come from the wave
+            // manager's spawners ("npc-slaver-police-club-1", "npc-wlf-..."), whose art group is
+            // empty, so none counted as human. In No Return an empty art group passes when the
+            // spawner's name names a human faction (and no infected / dog word -- see below).
+            const bool noReturnWorld = CurrentWorld() == SID("world-rogue");
+            auto isPersonArt = [&](const std::string& a) { return isPersonArtOnly(a) || (noReturnWorld && a.empty()); };
+            auto factionName = [](const std::string& n) {
+                static const char* kFaction[] = { "slaver", "wlf", "scar", "seraph", "militia", "rattler", "human" };
+                for (const char* k : kFaction) if (n.find(k) != std::string::npos) return true;
                 return false;
             };
             // M3.104: the "dog" name rule keeps dog spawners out, but not "npc-...-human-with-dog-*"
@@ -621,6 +634,7 @@ namespace coop {
             // with "human" in the name, the dog word is ignored
             auto isHumanSpawner = [&](const SpawnerInfo& s, StringId64 type) {
                 if (!s.sid || s.type != type || s.name.rfind("npc-", 0) != 0 || !isPersonArt(s.art)) return false;
+                if (s.art.empty() && !factionName(s.name)) return false;   // M3.129 (No Return only)
                 const bool human = s.name.find("human") != std::string::npos;
                 std::string n = s.name;
                 if (human) for (size_t at; (at = n.find("dog")) != std::string::npos;) n.replace(at, 3, "---");
@@ -630,6 +644,7 @@ namespace coop {
             std::vector<std::pair<StringId64, int>> votes;
             for (const SpawnerInfo& s : all) {
                 if (!s.type || s.name.rfind("npc-", 0) != 0 || !isPersonArt(s.art)) continue;
+                if (s.art.empty() && (!factionName(s.name) || IsInfectedArt(s.name))) continue;   // M3.129
                 bool found = false;
                 for (auto& v : votes) if (v.first == s.type) { ++v.second; found = true; }
                 if (!found) votes.push_back({ s.type, 1 });
