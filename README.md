@@ -149,9 +149,10 @@ A missing `enemies` line counts as `local`.
 - **Thrown molotovs and bombs:** not thrown again on the other player's screen (a replayed molotov
   froze the game in M3.121); the damage they do still syncs. Bricks and bottles are still shown.
 - **No Return (early, testing since M3.123):** when the host plays No Return, the joined player starts
-  a new run while joined and gets the host's run (same board, shops and waves). Pick the same
-  encounter on your board; when you are both in the hideout or the same encounter you are put next
-  to each other and the enemies sync.
+  a new run while joined and gets the host's run (same board, shops and waves). When the host
+  starts an encounter, the joined player waiting in the hideout follows them into it (since M3.128,
+  testing; if that fails, pick the same encounter on your board). When you are both in the hideout
+  or the same encounter you are put next to each other and the enemies sync.
   The joined player's run saves normally (since M3.124); campaign saves stay off while joined.
   Enemies that have different names in the two games are paired by where they stand (since M3.125).
 - **Vehicle rides:** when one player rides a vehicle, like the truck at the end of Hillcrest, the

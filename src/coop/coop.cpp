@@ -1288,9 +1288,47 @@ namespace coop {
                 if (!same) {
                     if (g_where.w.node == SID("t2r-hub-proto")) Flash("Your friend is back in the hideout");
                     else {
-                        snprintf(s_msg, sizeof(s_msg), "Your friend started an encounter%s%s - pick the same one on your board", tn ? ": " : "", tn ? tn : "");
+                        snprintf(s_msg, sizeof(s_msg), "Your friend started an encounter%s%s", tn ? ": " : "", tn ? tn : "");
                         Flash(s_msg);
                     }
+                }
+            }
+            // M3.128 (user: the partner should follow the host into an encounter): the M3.127
+            // launch log showed what the map table does when an encounter is picked --
+            // rogue-force-remember-checkpoint, then task-subnode-play(subnode, 2.0f, 1, 0, 1), the
+            // subnode being task-find(node, task). The same here when the host is in an encounter
+            // and we stand in the hideout of the same run (once per host encounter; the run's own
+            // start, not task-play-debug!, which starts it outside the run -- NR1b).
+            static StringId64 s_followedTask = 0;
+            static float s_followAt = -100.0f;
+            if (g_where.w.node == SID("t2r-hub-proto")) s_followedTask = 0;
+            if (!same && g_where.w.node != SID("t2r-hub-proto") && cur.node == SID("t2r-hub-proto")
+                && s_followedTask != g_where.w.task && s_runState == 1
+                && g_clock - g_where.playerSince > 3.0f && !g_cutscenePlaying.load(std::memory_order_relaxed)
+                && (DC::Call<"rogue-player-in-hub?">() & 0xFF)) {
+                s_followedTask = g_where.w.task;
+                s_followAt = g_clock;
+                const uint64_t sub = DC::Call<"task-find">(g_where.w.node, g_where.w.task);
+                const char* tn = SidName(g_where.w.task);
+                if (!sub) {
+                    TO1_LOG("[nr] follow: task-find(%016llX, %016llX) found nothing -> the player picks it on the board\n",
+                        static_cast<unsigned long long>(g_where.w.node), static_cast<unsigned long long>(g_where.w.task));
+                    Flash("Your friend started an encounter - pick the same one on your board");
+                }
+                else {
+                    TO1_LOG("[nr] follow: the host is in encounter %016llX \"%s\" / %016llX \"%s\", we are in the hideout -> task-subnode-play(%llX, 2.0, 1, 0, 1)\n",
+                        static_cast<unsigned long long>(g_where.w.node), SidName(g_where.w.node) ? SidName(g_where.w.node) : "?",
+                        static_cast<unsigned long long>(g_where.w.task), tn ? tn : "?", static_cast<unsigned long long>(sub));
+                    DC::Call<"rogue-force-remember-checkpoint">();
+                    DC::Call<"task-subnode-play">(sub, 0x40000000ull /* 2.0f */, 1ull, 0ull, 1ull);
+                    Flash("Following your friend into the encounter");
+                }
+            }
+            if (s_followAt > 0.0f && g_clock - s_followAt > 30.0f) {
+                s_followAt = -100.0f;
+                if (cur.node == SID("t2r-hub-proto") && !same) {
+                    TO1_LOG("[nr] follow: still in the hideout 30 s after task-subnode-play -> the player picks it on the board\n");
+                    Flash("Could not follow your friend - pick the same encounter on your board");
                 }
             }
             if (!same) {
