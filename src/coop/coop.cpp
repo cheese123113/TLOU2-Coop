@@ -5798,6 +5798,32 @@ namespace coop {
         }
         TO1_LOG("[coop] partner spawn: all %d tries failed (at %.1f %.1f %.1f, took %llu ms)\n", tried, pos.x, pos.y, pos.z,
             static_cast<unsigned long long>(GetTickCount64() - startMs));
+        // M3.130 (user: "make him show up in the hideout"): No Return's hideout loads no character
+        // spawners at all. The game ships levels that hold only enemy spawners for the waves
+        // ("t2r-human-enemies-militia-multispawners", -slaver-, -scar-); the militia one is loaded
+        // here with load-level (what Twelve Weeks loads its anim levels with), and the spawn is
+        // tried again once it is in. Not unloaded: the next task load replaces the levels.
+        if (tried == 0 && CurrentWorld() == SID("world-rogue")) {
+            static float s_hubLevelAt = -100.0f;
+            TaskId cur;
+            const bool inHub = CurrentTask(cur) && cur.node == SID("t2r-hub-proto");
+            const bool loaded = (DC::Call<"is-level-loaded?">(SID("t2r-human-enemies-militia-multispawners")) & 0xFF) != 0;
+            if (inHub && !loaded && g_clock - s_hubLevelAt > 60.0f) {
+                s_hubLevelAt = g_clock;
+                TO1_LOG("[coop] No Return hideout: no spawner to show the partner -> loading t2r-human-enemies-militia-multispawners\n");
+                MEMORY::LOAD_LEVEL("t2r-human-enemies-militia-multispawners");
+                g_spawnWaitingForLevel = true;             // not a failure: try again in 3 s
+                return 0;
+            }
+            if (inHub && !loaded && g_clock - s_hubLevelAt < 30.0f) {
+                g_spawnWaitingForLevel = true;             // still loading
+                return 0;
+            }
+            if (inHub && loaded) {
+                static int s_loadedLogs = 0;
+                if (++s_loadedLogs <= 5) TO1_LOG("[coop] No Return hideout: the militia spawner level is loaded, but no spawner was usable\n");
+            }
+        }
         if (tried == 0) {
             std::vector<uintptr_t> levels;
             LoadedLevels(levels);

@@ -155,8 +155,8 @@ A missing `enemies` line counts as `local`.
   or the same encounter you are put next to each other and the enemies sync.
   The joined player's run saves normally (since M3.124); campaign saves stay off while joined.
   Enemies that have different names in the two games are paired by where they stand (since M3.125).
-  In encounters each player sees the other since M3.129. In the hideout neither player can see the
-  other yet, because the game loads no character spawners there.
+  Each player sees the other in encounters (since M3.129) and in the hideout, where the mod loads
+  one of the game's enemy spawner levels to draw the partner (since M3.130, testing).
 - **Vehicle rides:** when one player rides a vehicle, like the truck at the end of Hillcrest, the
   other sees them sitting in their own copy of it, and the joined player's chase follows the
   host's, so both trucks are at the same point (since M3.120, testing).
