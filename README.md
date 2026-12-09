@@ -155,7 +155,8 @@ A missing `enemies` line counts as `local`.
   or the same encounter you are put next to each other and the enemies sync.
   The joined player's run saves normally (since M3.124); campaign saves stay off while joined.
   Enemies that have different names in the two games are paired across the whole wave, closest
-  first, and the joined player's enemies are moved to the host's spots (since M3.131).
+  first, and the joined player's enemies are moved to the host's spots (since M3.131). A wave enemy
+  that spawns in the joined player's game is put at the host's spot right away (since M3.132).
   Each player sees the other in encounters (since M3.129) and in the hideout, where the mod loads
   one of the game's enemy spawner levels to draw the partner (since M3.130, testing). In No Return
   the partner wears your own run's look, the only one fully loaded (since M3.131).

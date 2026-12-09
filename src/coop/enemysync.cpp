@@ -531,6 +531,7 @@ namespace coop::enemies {
             float prevPos[3] = {};                         // our copy's position last frame
             bool  havePrev = false;
             float localSpeed = 0.0f;                       // our copy's own speed (horizontal), smoothed
+            uintptr_t settledProc = 0;                     // M3.132: the game object last put at the host's spot
         };
         std::unordered_map<StringId64, Follower> g_followers;
         constexpr float kFollowerTimeout = 3.0f;           // not in the host's list for 3 s -> leave it alone
@@ -747,6 +748,26 @@ namespace coop::enemies {
             g_driftSum += err; ++g_driftN;
             if (err > g_driftMax) g_driftMax = err;
 
+            // M3.132 (No Return: the waves spawn the same enemies on both machines, same names, but
+            // 15-35 m apart -- each game picks spawn spots around its own player): an enemy that just
+            // appeared here (a new game object for this name) is put at the host enemy's spot at
+            // once, on screen or not -- it only just spawned.
+            if (coop::NoReturnCoop()) {
+                const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(npc));
+                if (proc && proc != f.settledProc) {
+                    f.settledProc = proc;
+                    if (err > kHiddenSnap && !(DC::Call<"character-in-melee-attack?">(npc) & 0xFF)) {
+                        f.lastCmdAt = g_clock;
+                        DC::Call<"npc-teleport-to">(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ goal[0], goal[1], goal[2] }, YawQuat(f.targetYaw)));
+                        f.havePrev = false;
+                        static int s_spawnLogs = 0;
+                        if (++s_spawnLogs <= 40 || s_spawnLogs % 50 == 0)
+                            TO1_LOG("[nr-enemies] %016llX spawned %.1f m from the host's -> put at its spot (#%d)\n",
+                                static_cast<unsigned long long>(npc), err, s_spawnLogs);
+                        return;
+                    }
+                }
+            }
             // big gaps: put it there (off screen, or always when very far)
             const bool tooFar = err >= kPullAlways;
             if (tooFar || (err >= kHiddenSnap && g_clock - f.lastCmdAt >= kSnapEvery && !CameraSees(cur) && !CameraSees(goal))) {
