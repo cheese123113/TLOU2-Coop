@@ -148,6 +148,10 @@ A missing `enemies` line counts as `local`.
   checkpoint once the host is through (since M3.121, testing).
 - **Thrown molotovs and bombs:** not thrown again on the other player's screen (a replayed molotov
   froze the game in M3.121); the damage they do still syncs. Bricks and bottles are still shown.
+- **No Return (early, testing since M3.123):** when the host plays No Return, the joined player starts
+  a new run while joined and gets the host's run (same board, shops and waves). Pick the same
+  encounter on your board; when you are both in the hideout or the same encounter you are put next
+  to each other and the enemies sync.
 - **Vehicle rides:** when one player rides a vehicle, like the truck at the end of Hillcrest, the
   other sees them sitting in their own copy of it, and the joined player's chase follows the
   host's, so both trucks are at the same point (since M3.120, testing).

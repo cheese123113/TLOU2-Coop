@@ -773,6 +773,13 @@ namespace coop {
             TO1_LOG("[coop] save block hook %s\n", g_hkSaveRequest ? "installed" : "FAILED");
         }
 
+        // ---------------------------------------------------------------- No Return co-op (M3.123)
+        // The host's run, from NEVT_COOP_NRRUN (partner side). The seed hook below gives the
+        // partner's next new run this seed while joined.
+        std::atomic<uint32_t> g_nrHostSeed{ 0 };
+        struct NrHost { uint32_t character = 0; StringId64 look = 0; bool inHub = false; float at = -100.0f; } g_nrHost;
+        StringId64 CurrentWorld();                         // below (No Return discovery)
+
         // ---------------------------------------------------------------- No Return seed (NR1c)
         // The run's random numbers come from one state object (exe 0x144162cd0, build 4188655):
         // the primary seed sits at +0x72CC (rogue-get-primary-seed reads it, unless a custom
@@ -791,9 +798,14 @@ namespace coop {
         uint64_t __fastcall hk_RogueSetSeed(uintptr_t state, uint32_t seed)
         {
             const unsigned long long caller = reinterpret_cast<uintptr_t>(_ReturnAddress()) - g_base;
-            const uint32_t use = g_cfg.nrSeed ? g_cfg.nrSeed : seed;
+            uint32_t use = seed;
+            const char* why = nullptr;
+            const uint32_t hostSeed = g_nrHostSeed.load(std::memory_order_relaxed);
+            if (g_cfg.nrSeed) { use = g_cfg.nrSeed; why = "nr_seed"; }
+            // M3.123: joined to a host playing No Return -> our new run is the host's run
+            else if (hostSeed && net::session::IsConnected() && !net::session::IsHost()) { use = hostSeed; why = "the host's run seed"; }
             if (g_seedLogs.fetch_add(1) < 60) {
-                if (use != seed) TO1_LOG("[nr] seed set %08X -> replaced by nr_seed %08X (from exe+%llX)\n", seed, use, caller);
+                if (use != seed) TO1_LOG("[nr] seed set %08X -> replaced by %s %08X (from exe+%llX)\n", seed, why, use, caller);
                 else TO1_LOG("[nr] seed set %08X (from exe+%llX)\n", seed, caller);
             }
             return g_hkRogueSetSeed.unsafe_fastcall<uint64_t>(state, use);
@@ -1125,6 +1137,22 @@ namespace coop {
             e.difficulty = diff <= 0xFE ? static_cast<uint8_t>(diff) : 0xFF;
             e.flags = g_cfg.friendlyFire ? kCoopWhereFriendlyFire : 0;
             if (g_cutscenePlaying.load(std::memory_order_relaxed)) e.flags |= kCoopWhereHostInCutscene;   // M3.103
+            const bool noReturn = CurrentWorld() == SID("world-rogue");           // M3.123
+            if (noReturn) {
+                e.flags |= kCoopWhereNoReturn;
+                CoopNrRunEvent r{};
+                r.seed = static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">());
+                r.character = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
+                r.look = DC::Call<"rogue-get-player-character-look">();
+                r.inHub = id.node == SID("t2r-hub-proto") ? 1 : 0;
+                net::session::SendEvent(NEVT_COOP_NRRUN, r);
+                static uint32_t s_seedLogged = 0;
+                if (r.seed != s_seedLogged) {
+                    s_seedLogged = r.seed;
+                    TO1_LOG("[nr] our No Return run: seed %08X, character %u (look %016llX \"%s\") -> sent to the partner\n", r.seed, r.character,
+                        static_cast<unsigned long long>(r.look), SidName(r.look) ? SidName(r.look) : "?");
+                }
+            }
             static uint64_t s_loggedDiff = ~0ull;
             if (diff != s_loggedDiff) { s_loggedDiff = diff; TO1_LOG("[coop] host difficulty = %llu\n", static_cast<unsigned long long>(diff)); }
             net::session::SendEvent(NEVT_COOP_WHERE, e);
@@ -1201,6 +1229,86 @@ namespace coop {
         // taken back to the host's part.
         constexpr float kAheadWait = 25.0f;
 
+        // ---- M3.123: No Return co-op (user: "work on no return"). The host plays No Return: the
+        // partner plays its own run with the host's seed (same board, vendors, waves -- NR seed
+        // test), picks the same encounter on its board, and is placed next to the host when both
+        // stand in the same task (the hideout, or the same encounter). The host's task is never
+        // loaded here (NR1b: task-play-debug! starts an encounter outside the run). The enemy
+        // sync works as usual while placed (the waves spawn from the same named spawners).
+        void TickWhereNoReturn(bool hasPlayer, bool haveTask, const TaskId& cur)
+        {
+            static float s_noteAt = -100.0f, s_seedNoteAt = -100.0f;
+            static StringId64 s_hostTaskNoted = 0;
+            static int s_runState = -1;                    // 0 another run, 1 the host's run (logged on change)
+            static char s_msg[200];
+            g_where.forceReload = false;                   // never a task load in No Return
+            g_where.joinReload = false;
+            g_where.loadIssued = false;
+            if (!hasPlayer || !haveTask) return;
+            const char* look = SidName(g_nrHost.look);
+            if (CurrentWorld() != SID("world-rogue")) {
+                g_where.placed = false;
+                if (g_clock - s_noteAt > 20.0f) {
+                    s_noteAt = g_clock;
+                    snprintf(s_msg, sizeof(s_msg), "Your friend plays No Return - go to No Return and start a NEW run%s%s (it becomes your friend's run)",
+                        look ? " as " : "", look ? look : "");
+                    TO1_LOG("[nr] the host plays No Return, we are not in it -> told the player to start a new run (host character %u, look %s)\n",
+                        g_nrHost.character, look ? look : "?");
+                    Flash(s_msg);
+                }
+                return;
+            }
+            // our run against the host's
+            const uint32_t hostSeed = g_nrHostSeed.load(std::memory_order_relaxed);
+            if (hostSeed) {
+                const uint32_t ours = static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">());
+                const uint32_t ourChar = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
+                const int state = ours == hostSeed ? 1 : 0;
+                if (state != s_runState) {
+                    s_runState = state;
+                    TO1_LOG("[nr] our run: seed %08X character %u | host's run: seed %08X character %u -> %s\n", ours, ourChar, hostSeed,
+                        g_nrHost.character, state ? "the same run" : "another run");
+                    if (state) Flash(ourChar == g_nrHost.character ? "You are on your friend's run" : "You are on your friend's run (another character: the board may differ)");
+                }
+                if (!state && cur.node == SID("t2r-hub-proto") && g_clock - s_seedNoteAt > 30.0f) {
+                    s_seedNoteAt = g_clock;
+                    snprintf(s_msg, sizeof(s_msg), "This is not your friend's run - leave it and start a NEW run%s%s while joined",
+                        look ? " as " : "", look ? look : "");
+                    Flash(s_msg);
+                }
+            }
+            const bool same = cur.node == g_where.w.node && cur.task == g_where.w.task;
+            if (g_where.w.task != s_hostTaskNoted) {
+                s_hostTaskNoted = g_where.w.task;
+                const char* tn = SidName(g_where.w.task);
+                TO1_LOG("[nr] the host is in %016llX \"%s\" / %016llX \"%s\"%s\n", static_cast<unsigned long long>(g_where.w.node),
+                    SidName(g_where.w.node) ? SidName(g_where.w.node) : "?", static_cast<unsigned long long>(g_where.w.task), tn ? tn : "?",
+                    same ? " -- so are we" : "");
+                if (!same) {
+                    if (g_where.w.node == SID("t2r-hub-proto")) Flash("Your friend is back in the hideout");
+                    else {
+                        snprintf(s_msg, sizeof(s_msg), "Your friend started an encounter%s%s - pick the same one on your board", tn ? ": " : "", tn ? tn : "");
+                        Flash(s_msg);
+                    }
+                }
+            }
+            if (!same) {
+                if (g_where.placed) TO1_LOG("[nr] the host and we are no longer in the same place\n");
+                g_where.placed = false;
+                return;
+            }
+            if (!g_where.placed && g_clock - g_where.playerSince > 3.0f && !g_cutscenePlaying.load(std::memory_order_relaxed)) {
+                g_where.placed = true;
+                g_where.placedNode = cur.node;
+                g_joinHideUntil = g_clock + 3.0f;
+                const Vector3 p{ g_where.w.pos[0] + 1.2f, g_where.w.pos[1], g_where.w.pos[2] };
+                const Quaternion q{ g_where.w.rot[0], g_where.w.rot[1], g_where.w.rot[2], g_where.w.rot[3] };
+                TeleportPlayer(p, q);
+                TO1_LOG("[nr] same place as the host -> placed next to them at %.1f %.1f %.1f\n", p.x, p.y, p.z);
+                Flash("You are next to your friend");
+            }
+        }
+
         void TickWhereClient()
         {
             if (!g_where.have || net::session::IsHost() || !net::session::IsRunning()) return;
@@ -1243,6 +1351,7 @@ namespace coop {
 
             TaskId cur;
             const bool haveTask = hasPlayer && CurrentTask(cur);
+            if (g_where.w.flags & kCoopWhereNoReturn) { TickWhereNoReturn(hasPlayer, haveTask, cur); return; }   // M3.123
             const bool inPart = haveTask && cur.node == g_where.w.node;
             if (inPart) {
                 g_where.loadIssued = false;                // arrived: a later part change is a new event
@@ -4693,11 +4802,14 @@ namespace coop {
         CoopWhereEvent e;
         memcpy(&e, data, sizeof(e));
         if (!e.node || !e.task) return;
+        const bool noReturn = (e.flags & kCoopWhereNoReturn) != 0;   // M3.123: no task loads, no difficulty change
+        if (noReturn != ((g_where.w.flags & kCoopWhereNoReturn) != 0) || !g_where.have)
+            TO1_LOG("[nr] the host %s No Return\n", noReturn ? "plays" : "does not play");
         if (!g_where.have || e.node != g_where.w.node) {
             g_where.loadIssued = false;                    // a new chapter part: load it once more
             g_where.placed = false;
         }
-        if (!g_where.have) {
+        if (!g_where.have && !noReturn) {
             // Joining: always load the host's checkpoint, even when we already stand in the same
             // map / encounter -- our world (enemies, doors, pickups, scripts) has to start from the
             // host's checkpoint, not from wherever our own game was. (In another part a full load
@@ -4706,7 +4818,7 @@ namespace coop {
             g_where.joinReload = true;
         }
         if (g_where.lifeKnown && e.life != g_where.life) {
-            g_where.forceReload = true;                    // the host died / reloaded a checkpoint
+            if (!noReturn) g_where.forceReload = true;     // the host died / reloaded a checkpoint
             TO1_LOG("[coop] host life %u -> %u (died or reloaded)\n", g_where.life, e.life);
         }
         g_where.life = e.life;
@@ -4714,7 +4826,7 @@ namespace coop {
 
         // Difficulty sync: play on the host's difficulty; our own is put back when we leave
         // (StopSession). Our saves are blocked while joined, so it cannot overwrite our setting.
-        if (e.difficulty != 0xFF && ENTITY::DOES_EXIST(SID("player"))) {
+        if (!noReturn && e.difficulty != 0xFF && ENTITY::DOES_EXIST(SID("player"))) {
             const uint64_t mine = DC::Call<"get-difficulty">();
             if (mine != e.difficulty && mine <= 0xFE) {
                 if (g_guestOwnDifficulty < 0) g_guestOwnDifficulty = static_cast<int>(mine);
@@ -4731,6 +4843,18 @@ namespace coop {
     }
 
     bool IsPlacedWithHost() { return g_where.placed; }
+
+    void OnNrRun(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        if (senderSlot != 0 || net::session::IsHost() || size < sizeof(CoopNrRunEvent)) return;   // host is slot 0
+        CoopNrRunEvent e;
+        memcpy(&e, data, sizeof(e));
+        if (e.seed != g_nrHostSeed.load(std::memory_order_relaxed) || e.character != g_nrHost.character)
+            TO1_LOG("[nr] the host's run: seed %08X, character %u (look %016llX \"%s\") -> our next new run gets this seed\n", e.seed, e.character,
+                static_cast<unsigned long long>(e.look), SidName(e.look) ? SidName(e.look) : "?");
+        g_nrHostSeed.store(e.seed, std::memory_order_relaxed);
+        g_nrHost.character = e.character; g_nrHost.look = e.look; g_nrHost.inHub = e.inHub != 0; g_nrHost.at = g_clock;
+    }
 
     bool SceneWithin(float secs) { return g_sceneNow || g_clock - g_lastSceneEndAt < secs; }
 

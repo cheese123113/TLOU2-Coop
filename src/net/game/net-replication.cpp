@@ -2010,6 +2010,9 @@ namespace net::replication {
         case NEVT_COOP_RIDE:
             coop::OnRide(senderSlot, data, size);
             break;
+        case NEVT_COOP_NRRUN:
+            coop::OnNrRun(senderSlot, data, size);
+            break;
         case NEVT_COOP_STEALTH:
             coop::enemies::OnStealth(senderSlot, data, size);
             break;
