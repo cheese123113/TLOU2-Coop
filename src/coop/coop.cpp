@@ -793,7 +793,15 @@ namespace coop {
         // The host's run, from NEVT_COOP_NRRUN (partner side). The seed hook below gives the
         // partner's next new run this seed while joined.
         std::atomic<uint32_t> g_nrHostSeed{ 0 };
-        struct NrHost { uint32_t character = 0; StringId64 look = 0; bool inHub = false; float at = -100.0f; } g_nrHost;
+        struct NrHost {
+            uint32_t character = 0; StringId64 look = 0; bool inHub = false; float at = -100.0f;
+            StringId64 pickTask = 0; int trapCount = 0; uint32_t trap[4][2] = {};   // M3.133
+        } g_nrHost;
+        // M3.133 host: the set-trapdoor-level calls right after our map table's task-subnode-play
+        // (recorded by the launch log's thunks, any thread)
+        std::atomic<uint64_t> g_pickMs{ 0 };
+        std::atomic<int> g_trapN{ 0 };
+        uint32_t g_trapArgs[4][2] = {};
         StringId64 CurrentWorld();                         // below (No Return discovery)
 
         // ---------------------------------------------------------------- No Return seed (NR1c)
@@ -1161,6 +1169,14 @@ namespace coop {
                 r.character = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
                 r.look = DC::Call<"rogue-get-player-character-look">();
                 r.inHub = id.node == SID("t2r-hub-proto") ? 1 : 0;
+                // M3.133: the trapdoor values of our last encounter pick (for 60 s after it)
+                const uint64_t pickMs = g_pickMs.load(std::memory_order_relaxed);
+                const int trapN = (std::min)(g_trapN.load(std::memory_order_relaxed), 4);
+                if (pickMs && GetTickCount64() - pickMs < 60000 && trapN > 0 && !r.inHub) {
+                    r.pickTask = id.task;
+                    r.trapCount = static_cast<uint8_t>(trapN);
+                    memcpy(r.trap, g_trapArgs, sizeof(uint32_t) * 2 * trapN);
+                }
                 net::session::SendEvent(NEVT_COOP_NRRUN, r);
                 static uint32_t s_seedLogged = 0;
                 if (r.seed != s_seedLogged) {
@@ -1316,8 +1332,17 @@ namespace coop {
             // start, not task-play-debug!, which starts it outside the run -- NR1b).
             static StringId64 s_followedTask = 0;
             static float s_followAt = -100.0f;
+            // M3.133 (M3.132 test: the joined player's encounter had WLF, the host's infected): the
+            // map table also calls set-trapdoor-level during its 2 s fade, values the encounter reads
+            // after the load before it seeds its waves. The host sends them (NRRUN); wait for them,
+            // up to 8 s after the host's task changed.
+            static StringId64 s_hostTaskSeen = 0;
+            static float s_hostTaskSince = 0.0f;
+            if (g_where.w.task != s_hostTaskSeen) { s_hostTaskSeen = g_where.w.task; s_hostTaskSince = g_clock; }
+            const bool haveTrap = g_nrHost.trapCount > 0 && g_nrHost.pickTask == g_where.w.task;
             if (g_where.w.node == SID("t2r-hub-proto")) s_followedTask = 0;
             if (!same && g_where.w.node != SID("t2r-hub-proto") && cur.node == SID("t2r-hub-proto")
+                && (haveTrap || g_clock - s_hostTaskSince > 8.0f)
                 && s_followedTask != g_where.w.task && s_runState == 1
                 && g_clock - g_where.playerSince > 3.0f && !g_cutscenePlaying.load(std::memory_order_relaxed)
                 && (DC::Call<"rogue-player-in-hub?">() & 0xFF)) {
@@ -1336,6 +1361,12 @@ namespace coop {
                         static_cast<unsigned long long>(g_where.w.task), tn ? tn : "?", static_cast<unsigned long long>(sub));
                     DC::Call<"rogue-force-remember-checkpoint">();
                     DC::Call<"task-subnode-play">(sub, 0x40000000ull /* 2.0f */, 1ull, 0ull, 1ull);
+                    if (haveTrap) {
+                        for (int i = 0; i < g_nrHost.trapCount; ++i)
+                            DC::Call<"set-trapdoor-level">(static_cast<uint64_t>(g_nrHost.trap[i][0]), static_cast<uint64_t>(g_nrHost.trap[i][1]));
+                        TO1_LOG("[nr] follow: set the host's %d trapdoor value(s) too\n", g_nrHost.trapCount);
+                    }
+                    else TO1_LOG("[nr] follow: no trapdoor values from the host (it may run an older build) -> the waves may differ\n");
                     Flash("Following your friend into the encounter");
                 }
             }
@@ -3479,6 +3510,16 @@ namespace coop {
             if (ret >= g_selfLo && ret < g_selfHi) return;            // the mod's own calls
             NatHook& h = g_nat[idx];
             const uint64_t now = GetTickCount64();
+            // M3.133: what the map table hands to the encounter (host side; see TickWhereHost)
+            if (h.sid == SID("task-subnode-play")) { g_pickMs.store(now); g_trapN.store(0); }
+            else if (h.sid == SID("set-trapdoor-level") && a1 == 2 && now - g_pickMs.load() < 10000) {
+                const int k = g_trapN.load();
+                uint64_t v[2] = {};
+                if (k < 4 && SafeRead(a2, v, sizeof(v))) {
+                    g_trapArgs[k][0] = static_cast<uint32_t>(v[0]); g_trapArgs[k][1] = static_cast<uint32_t>(v[1]);
+                    g_trapN.store(k + 1);
+                }
+            }
             const uint32_t n = h.calls.fetch_add(1, std::memory_order_relaxed) + 1;
             const uint64_t last = h.lastMs.exchange(now, std::memory_order_relaxed);
             const char* why = "";
@@ -5075,6 +5116,14 @@ namespace coop {
                 static_cast<unsigned long long>(e.look), SidName(e.look) ? SidName(e.look) : "?");
         g_nrHostSeed.store(e.seed, std::memory_order_relaxed);
         g_nrHost.character = e.character; g_nrHost.look = e.look; g_nrHost.inHub = e.inHub != 0; g_nrHost.at = g_clock;
+        const int n = (std::min)(static_cast<int>(e.trapCount), 4);
+        if (n > 0 && (e.pickTask != g_nrHost.pickTask || n != g_nrHost.trapCount)) {
+            memcpy(g_nrHost.trap, e.trap, sizeof(uint32_t) * 2 * n);
+            char buf[160]; size_t at = 0; buf[0] = 0;
+            for (int i = 0; i < n; ++i) at += snprintf(buf + at, sizeof(buf) - at, " (%u, %u)", g_nrHost.trap[i][0], g_nrHost.trap[i][1]);
+            TO1_LOG("[nr] the host's map table set the trapdoor values%s for encounter %016llX\n", buf, static_cast<unsigned long long>(e.pickTask));
+        }
+        if (n > 0) { g_nrHost.pickTask = e.pickTask; g_nrHost.trapCount = n; }
     }
 
     bool SceneWithin(float secs) { return g_sceneNow || g_clock - g_lastSceneEndAt < secs; }

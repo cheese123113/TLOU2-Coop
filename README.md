@@ -151,7 +151,8 @@ A missing `enemies` line counts as `local`.
 - **No Return (early, testing since M3.123):** when the host plays No Return, the joined player starts
   a new run while joined and gets the host's run (same board, shops and waves). When the host
   starts an encounter, the joined player waiting in the hideout follows them into it (since M3.128,
-  testing; if that fails, pick the same encounter on your board). When you are both in the hideout
+  testing; if that fails, pick the same encounter on your board), with the same enemy faction and
+  waves as the host's (since M3.133). When you are both in the hideout
   or the same encounter you are put next to each other and the enemies sync.
   The joined player's run saves normally (since M3.124); campaign saves stay off while joined.
   Enemies that have different names in the two games are paired across the whole wave, closest
