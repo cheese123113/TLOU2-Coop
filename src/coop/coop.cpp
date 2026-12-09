@@ -41,6 +41,7 @@
 #include <algorithm>
 #include <cmath>
 #include <intrin.h>   // _ReturnAddress
+extern "C" IMAGE_DOS_HEADER __ImageBase;
 
 extern bool multiplayer;   // match.cpp: gates the session/replication half of NetTick
 
@@ -3391,6 +3392,151 @@ namespace coop {
             }
         }
 
+        // ---- M3.127: No Return launch log (user: the partner should follow the host into an
+        // encounter). The only task load the mod has (task-play-debug!) starts an encounter outside
+        // the run (NR1b), so the run's own start is needed: what the map table calls when an
+        // encounter is picked. While in No Return, every native script function among ~24k
+        // candidate names (task / level / load / play / rogue / encounter / run / hub ...) is
+        // wrapped: its symbol's function slot points at a small thunk that logs the call (name,
+        // arguments, caller) and jumps on to the game's function untouched. Each native's first 3
+        // calls are logged, and after 5 s of quiet its next 8, so busy per-frame ones fall silent
+        // and the rare calls of the encounter start stand out. Our own calls are not logged. Put
+        // back when leaving No Return.
+        constexpr uint64_t kNatSids[] = {
+#include "coop/nat-sids.inc"
+        };
+        constexpr int kNatMax = 4096, kNatThunkSize = 64;
+        struct NatHook {
+            uint64_t sid = 0;
+            uintptr_t orig = 0;                            // the game's function (the thunk jumps here)
+            uintptr_t thunk = 0;
+            std::atomic<uint32_t> calls{ 0 }, burst{ 0 };
+            std::atomic<uint64_t> lastMs{ 0 };
+        };
+        NatHook g_nat[kNatMax];
+        int g_natCount = 0;
+        uint8_t* g_natCode = nullptr;
+        std::atomic<bool> g_natCapture{ false };
+        uintptr_t g_selfLo = 0, g_selfHi = 0;
+        std::atomic<uint32_t> g_natLines{ 0 };
+
+        void __fastcall NatLog(uint64_t idx, uint64_t a1, uint64_t a2, uint64_t ret)
+        {
+            if (!g_natCapture.load(std::memory_order_relaxed) || idx >= static_cast<uint64_t>(g_natCount)) return;
+            if (ret >= g_selfLo && ret < g_selfHi) return;            // the mod's own calls
+            NatHook& h = g_nat[idx];
+            const uint64_t now = GetTickCount64();
+            const uint32_t n = h.calls.fetch_add(1, std::memory_order_relaxed) + 1;
+            const uint64_t last = h.lastMs.exchange(now, std::memory_order_relaxed);
+            const char* why = "";
+            if (n <= 3) { why = n == 1 ? " (first call)" : ""; if (n == 3) h.burst.store(8); }
+            else if (now - last >= 5000) { h.burst.store(1); why = " (after quiet)"; }
+            else if (h.burst.fetch_add(1) + 1 > 8) return;
+            if (g_natLines.fetch_add(1, std::memory_order_relaxed) > 60000) return;   // log size cap
+            // natives: (DcValue* out, int argc, uint64_t* argv, ...) -- out is rcx, so argc is rdx
+            const int argc = a1 <= 16 ? static_cast<int>(a1) : -1;
+            char args[512]; size_t at = 0; args[0] = 0;
+            for (int i = 0; i < (std::min)(argc, 6); ++i) {
+                uint64_t v = 0;
+                if (!SafeRead(a2 + i * 8ull, &v, 8)) break;
+                const char* vn = (v >> 32) ? SidName(v) : nullptr;
+                at += snprintf(args + at, sizeof(args) - at, " %llX%s%s%s", static_cast<unsigned long long>(v),
+                    vn ? "=\"" : "", vn ? vn : "", vn ? "\"" : "");
+                if (at >= sizeof(args)) break;
+            }
+            const char* name = SidName(h.sid);
+            const bool inExe = ret >= g_base && ret < g_base + 0x10000000ull;
+            TO1_LOG("[natlog] %llu.%03llu %s%s%016llX%s argc %d:%s  from %s%llX%s\n",
+                static_cast<unsigned long long>(now / 1000 % 100000), static_cast<unsigned long long>(now % 1000),
+                name ? name : "", name ? " " : "", static_cast<unsigned long long>(h.sid), "", argc, args,
+                inExe ? "exe+" : "", static_cast<unsigned long long>(inExe ? ret - g_base : ret), why);
+        }
+
+        // push rcx/rdx/r8/r9; sub rsp,28; rcx=idx; r9=[rsp+48] (return address); call NatLog;
+        // add rsp,28; pop r9/r8/rdx/rcx; rax=[&orig]; jmp rax. Registers and return value are the
+        // game function's own (a tail jump).
+        void WriteNatThunk(uint8_t* c, uint64_t idx, const uintptr_t* origSlot)
+        {
+            size_t i = 0;
+            auto b = [&](std::initializer_list<uint8_t> l) { for (uint8_t x : l) c[i++] = x; };
+            auto q = [&](uint64_t v) { memcpy(c + i, &v, 8); i += 8; };
+            b({ 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, 0x28 });
+            b({ 0x48, 0xB9 }); q(idx);
+            b({ 0x4C, 0x8B, 0x4C, 0x24, 0x48 });
+            b({ 0x48, 0xB8 }); q(reinterpret_cast<uint64_t>(&NatLog));
+            b({ 0xFF, 0xD0 });
+            b({ 0x48, 0x83, 0xC4, 0x28, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59 });
+            b({ 0x48, 0xB8 }); q(reinterpret_cast<uint64_t>(origSlot));
+            b({ 0x48, 0x8B, 0x00, 0xFF, 0xE0 });
+            while (i < kNatThunkSize) c[i++] = 0xCC;
+        }
+
+        bool g_natInstalled = false;
+
+        // Point every wrapped native's slot at its thunk (again after a script module reload:
+        // the symbol may have moved or been reset to the game's function).
+        int NatPatchAll(bool restore)
+        {
+            int changed = 0;
+            for (int i = 0; i < g_natCount; ++i) {
+                NatHook& h = g_nat[i];
+                const DcValue* v = DcManager::Lookup(h.sid);
+                if (!v) continue;
+                const uintptr_t slot = reinterpret_cast<uintptr_t>(&v->val[SCRIPT_FUNC_INDEX]);
+                uint64_t cur = 0;
+                if (!SafeRead(slot, &cur, 8)) continue;
+                if (restore) { if (cur == h.thunk && SafeWrite64(slot, h.orig)) ++changed; continue; }
+                if (cur == h.thunk) continue;
+                if (!InExeCode(cur)) continue;
+                h.orig = cur;
+                if (SafeWrite64(slot, h.thunk)) ++changed;
+            }
+            return changed;
+        }
+
+        void TickNatLog(bool noReturn)
+        {
+            static bool s_built = false, s_failed = false;
+            if (!noReturn) {
+                g_natCapture = false;
+                if (g_natInstalled) {
+                    g_natInstalled = false;
+                    TO1_LOG("[natlog] left No Return -> %d natives put back\n", NatPatchAll(true));
+                }
+                return;
+            }
+            if (s_failed) return;
+            if (!s_built) {
+                s_built = true;
+                const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(&__ImageBase);
+                const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(dos) + dos->e_lfanew);
+                g_selfLo = reinterpret_cast<uintptr_t>(dos);
+                g_selfHi = g_selfLo + nt->OptionalHeader.SizeOfImage;
+                g_natCode = static_cast<uint8_t*>(VirtualAlloc(nullptr, kNatMax * kNatThunkSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
+                if (!g_natCode) { s_failed = true; TO1_LOG("[natlog] no memory for thunks -> launch log off\n"); return; }
+                int skipped = 0;
+                for (uint64_t sid : kNatSids) {
+                    const uintptr_t f = ScriptFunctionSlot(sid);
+                    if (!f || !InExeCode(f)) continue;
+                    if (g_natCount >= kNatMax) { ++skipped; continue; }
+                    NatHook& h = g_nat[g_natCount];
+                    h.sid = sid;
+                    h.orig = f;
+                    h.thunk = reinterpret_cast<uintptr_t>(g_natCode + g_natCount * kNatThunkSize);
+                    WriteNatThunk(g_natCode + g_natCount * kNatThunkSize, static_cast<uint64_t>(g_natCount), &h.orig);
+                    ++g_natCount;
+                }
+                FlushInstructionCache(GetCurrentProcess(), g_natCode, kNatMax * kNatThunkSize);
+                TO1_LOG("[natlog] %d of %zu names are natives -> wrapped%s (%d over the cap)\n", g_natCount, std::size(kNatSids),
+                    skipped ? "" : "", skipped);
+            }
+            const int n = NatPatchAll(false);
+            if (!g_natInstalled) TO1_LOG("[natlog] in No Return -> launch log on (%d slots pointed at the log)\n", n);
+            else if (n) TO1_LOG("[natlog] %d slots were reset (script reload) -> pointed at the log again\n", n);
+            g_natInstalled = true;
+            g_natCapture = true;
+        }
+
         // Where the game is, in the log whenever it changes (campaign chapter part / task, No
         // Return hideout / encounter): one line per change, plus the task object's names when
         // the part (node) changes. Cheap (one script call a second), runs solo too -- it is
@@ -3406,6 +3552,7 @@ namespace coop {
             if (!CurrentTask(cur)) return;
             const bool noReturn = CurrentWorld() == SID("world-rogue");
             if (noReturn) TickNoReturnProbe();
+            TickNatLog(noReturn);                          // M3.127: launch log
             if (cur.node == last.node && cur.task == last.task && cur.day == last.day) return;
             const bool newNode = cur.node != last.node;
             last = cur;
