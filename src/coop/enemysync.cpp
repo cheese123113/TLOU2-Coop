@@ -700,8 +700,14 @@ namespace coop::enemies {
         //    a melee move (a grab must stay where it is);
         //  - when it is more than kHiddenSnap off and neither end is on our screen it is put there
         //    (once a second at most); past kPullAlways it goes even on screen (a load, a respawn).
-        constexpr float kNudgeFrom = 0.6f, kHiddenSnap = 3.0f, kPullAlways = 25.0f, kSnapEvery = 1.0f;
-        constexpr float kNudgeShare = 0.35f, kNudgeMax = 1.6f;
+        // M3.126 (tighter): slides from 0.3 m off at 60% of its pace (2.5 m/s max), a bigger gap
+        // (> 1.5 m) is closed at 0.8x the gap per second (4 m/s max) even on screen, a standing
+        // copy is slid too (0.5 m/s, 1.2 m/s off screen), and the off-screen move starts at
+        // 1.5 m, every 0.5 s at most.
+        constexpr float kNudgeFrom = 0.3f, kHiddenSnap = 1.5f, kPullAlways = 25.0f, kSnapEvery = 0.5f;
+        constexpr float kNudgeShare = 0.6f, kNudgeMax = 2.5f;
+        constexpr float kGapFrom = 1.5f, kGapRate = 0.8f, kGapMax = 4.0f;
+        constexpr float kStandSlide = 0.5f, kStandSlideHidden = 1.2f;
         // drift numbers for the log, every 10 s
         float g_driftSum = 0.0f, g_driftMax = 0.0f;
         int   g_driftN = 0, g_nudgeFrames = 0, g_hiddenMoves = 0, g_farMoves = 0;
@@ -756,10 +762,12 @@ namespace coop::enemies {
             }
             // small gaps while it moves: slide it toward the goal, blended into its own pace
             if (errH < kNudgeFrom) return;
-            const float pace = (std::max)(f.localSpeed, f.hostSpeed);
-            if (pace < 0.5f) return;
             if (DC::Call<"character-in-melee-attack?">(npc) & 0xFF) return;
-            const float step = (std::min)(errH, (std::min)(kNudgeMax, pace * kNudgeShare) * fdt);
+            const float pace = (std::max)(f.localSpeed, f.hostSpeed);
+            float rate = pace >= 0.5f ? (std::min)(kNudgeMax, pace * kNudgeShare)          // walking / running
+                                      : (CameraSees(cur) ? kStandSlide : kStandSlideHidden); // standing
+            if (errH > kGapFrom) rate = (std::max)(rate, (std::min)(kGapMax, errH * kGapRate)); // a bigger gap
+            const float step = (std::min)(errH, rate * fdt);
             cur[0] += hx / errH * step;
             cur[2] += hz / errH * step;
             LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ cur[0], cur[1], cur[2] }, t.Rotation));

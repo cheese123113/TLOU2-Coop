@@ -89,9 +89,9 @@ cutscene_pull=1 ; move to where your friend started a cutscene, so it plays for 
 - `local` (default, recommended): the enemies on your screen run their own AI. They move, take
   cover, aim, hold their guns and shoot like in single player. Deaths and health are shared: an
   enemy killed on either screen dies on both. The catch is that the two screens don't match
-  exactly, so an enemy can stand a few metres from where it is on your partner's screen. An
-  enemy that drifts more than 6 m away is moved back to the host's spot while it is off your
-  screen.
+  exactly, but each enemy is kept close to its spot on the host's screen: it is slid back
+  whenever it is more than 0.3 m off (gently while you watch it), and one more than 1.5 m
+  away is moved back to the host's spot while it is off your screen.
 - `host` (**unfinished, not recommended**): the enemies on your screen copy the host's enemies,
   so they stand in the same spots on both screens. They jitter, aim at the wrong place, hold no
   guns, and hits from the host's game can stunlock you.
