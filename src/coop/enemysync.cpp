@@ -957,28 +957,40 @@ namespace coop::enemies {
                 if (g_alive.enemies.count(npc) || g_nrOut.count(npc)) continue;
                 locals.push_back(npc);
             }
-            int byName = 0, paired = 0, open = 0;
+            // M3.131 (M3.130 test: the two games' waves spawned at different spots, 5-30 m apart, so
+            // nothing paired and ours were removed after 10 s): pairs are made across the whole
+            // wave -- every open host enemy against every open one of ours up to kPairMax apart,
+            // closest pairs first. Ours is then pulled to the host's spot (TickLocalPull: moved off
+            // screen, slid while seen, put there at once past 25 m).
+            constexpr float kPairMax = 80.0f;
+            int byName = 0, paired = 0;
+            struct Cand { float d2; StringId64 hn; size_t li; };
+            std::vector<Cand> cands;
+            std::vector<StringId64> openHost;
+            std::vector<Vector3> localPos(locals.size());
+            for (size_t i = 0; i < locals.size(); ++i) localPos[i] = LOCATOR::GET_TRANSFORM(locals[i]).Position;
             for (auto& [hn, pos] : g_alive.enemies) {
                 if (ENTITY::DOES_EXIST(hn)) { ++byName; continue; }
                 if (g_nrIn.count(hn)) { ++paired; continue; }
-                float best = 5.0f * 5.0f, bestD = 0.0f;
-                size_t bi = SIZE_MAX;
+                openHost.push_back(hn);
                 for (size_t i = 0; i < locals.size(); ++i) {
-                    if (!locals[i]) continue;
-                    const Vector3 p = LOCATOR::GET_TRANSFORM(locals[i]).Position;
-                    const float dx = p.x - pos[0], dy = p.y - pos[1], dz = p.z - pos[2];
+                    const float dx = localPos[i].x - pos[0], dy = localPos[i].y - pos[1], dz = localPos[i].z - pos[2];
                     const float d2 = dx * dx + dy * dy + dz * dz;
-                    if (d2 < best) { best = d2; bi = i; bestD = std::sqrt(d2); }
+                    if (d2 <= kPairMax * kPairMax) cands.push_back({ d2, hn, i });
                 }
-                if (bi == SIZE_MAX) { ++open; continue; }
-                const StringId64 ours = locals[bi];
-                locals[bi] = 0;
-                g_nrIn[hn] = ours; g_nrOut[ours] = hn;
+            }
+            std::sort(cands.begin(), cands.end(), [](const Cand& a, const Cand& b) { return a.d2 < b.d2; });
+            int open = static_cast<int>(openHost.size());
+            for (const Cand& c : cands) {
+                if (!locals[c.li] || g_nrIn.count(c.hn)) continue;
+                const StringId64 ours = locals[c.li];
+                locals[c.li] = 0;
+                g_nrIn[c.hn] = ours; g_nrOut[ours] = c.hn;
                 g_followers.erase(ours);
-                ++paired;
+                ++paired; --open;
                 const char* n = NdGameSdk::Sidbase::g_bSidbaseAvailable ? NdGameSdk::Sidbase::StringIdToStringInternal(ours) : nullptr;
-                TO1_LOG("[nr-enemies] the host's %016llX is our %016llX \"%s\" (%.1f m apart) -> paired\n", static_cast<unsigned long long>(hn),
-                    static_cast<unsigned long long>(ours), n ? n : "?", bestD);
+                TO1_LOG("[nr-enemies] the host's %016llX is our %016llX \"%s\" (%.1f m apart) -> paired\n", static_cast<unsigned long long>(c.hn),
+                    static_cast<unsigned long long>(ours), n ? n : "?", std::sqrt(c.d2));
             }
             size_t oursOpen = 0;
             for (StringId64 l : locals) if (l) ++oursOpen;

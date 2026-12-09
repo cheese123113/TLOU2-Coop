@@ -5749,7 +5749,19 @@ namespace coop {
         PuppetSpawnerCandidates(cands);
         // M3.115: spawners in an active (state C) level first -- state B ones lose their copy at once
         std::stable_partition(cands.begin(), cands.end(), [](const SpawnerInfo& s) { return SpawnerActive(s.sp); });
-        const StringId64 lookSid = (look && look[0]) ? ToStringId64(look) : 0;
+        StringId64 lookSid = (look && look[0]) ? ToStringId64(look) : 0;
+        // M3.131 (M3.130 test: the partner showed up in the hideout as a head and half a torso):
+        // the partner's look is the campaign one ("ellie"), whose body parts No Return does not
+        // load. In No Return our own run look is used (rogue-get-player-character-look, e.g.
+        // "ellie-iconic14-alt"): our player wears it, so all of it is loaded.
+        if (CurrentWorld() == SID("world-rogue")) {
+            const StringId64 own = static_cast<StringId64>(DC::Call<"rogue-get-player-character-look">());
+            if (own && own != lookSid) {
+                TO1_LOG("[coop] No Return: the partner is shown with our run look %016llX instead of \"%s\" (only that one is loaded)\n",
+                    static_cast<unsigned long long>(own), look ? look : "");
+                lookSid = own;
+            }
+        }
 
         int tried = 0, inactive = 0;
         for (const SpawnerInfo& s : cands) {

@@ -154,9 +154,11 @@ A missing `enemies` line counts as `local`.
   testing; if that fails, pick the same encounter on your board). When you are both in the hideout
   or the same encounter you are put next to each other and the enemies sync.
   The joined player's run saves normally (since M3.124); campaign saves stay off while joined.
-  Enemies that have different names in the two games are paired by where they stand (since M3.125).
+  Enemies that have different names in the two games are paired across the whole wave, closest
+  first, and the joined player's enemies are moved to the host's spots (since M3.131).
   Each player sees the other in encounters (since M3.129) and in the hideout, where the mod loads
-  one of the game's enemy spawner levels to draw the partner (since M3.130, testing).
+  one of the game's enemy spawner levels to draw the partner (since M3.130, testing). In No Return
+  the partner wears your own run's look, the only one fully loaded (since M3.131).
 - **Vehicle rides:** when one player rides a vehicle, like the truck at the end of Hillcrest, the
   other sees them sitting in their own copy of it, and the joined player's chase follows the
   host's, so both trucks are at the same point (since M3.120, testing).
