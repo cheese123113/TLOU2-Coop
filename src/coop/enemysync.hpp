@@ -15,6 +15,7 @@ namespace coop::enemies {
     void OnEvent(uint8_t senderSlot, const uint8_t* data, uint8_t size);
     void OnHostState(const uint8_t* data, size_t size);    // partner: CoopEnemies packet from the host
     void OnHostAlive(const uint8_t* data, size_t size);    // partner: CoopAlive snapshot from the host
+    int  RemoveAll();                                      // M3.134: every enemy here goes, not told as kills (No Return: the host finished)
     void SendAliveSnapshot();                              // host: every enemy alive here -> partners
     void NoteShot(uint32_t shooterId);                     // host, from the shot hook (any thread): an enemy fired
     void OnEnemyFire(uint8_t senderSlot, const uint8_t* data, uint8_t size);   // partner: copy fires

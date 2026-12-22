@@ -793,15 +793,8 @@ namespace coop {
         // The host's run, from NEVT_COOP_NRRUN (partner side). The seed hook below gives the
         // partner's next new run this seed while joined.
         std::atomic<uint32_t> g_nrHostSeed{ 0 };
-        struct NrHost {
-            uint32_t character = 0; StringId64 look = 0; bool inHub = false; float at = -100.0f;
-            StringId64 pickTask = 0; int trapCount = 0; uint32_t trap[4][2] = {};   // M3.133
-        } g_nrHost;
-        // M3.133 host: the set-trapdoor-level calls right after our map table's task-subnode-play
-        // (recorded by the launch log's thunks, any thread)
-        std::atomic<uint64_t> g_pickMs{ 0 };
-        std::atomic<int> g_trapN{ 0 };
-        uint32_t g_trapArgs[4][2] = {};
+        // M3.134: the host's run as last told (see "the run manager" below)
+        struct NrHost { bool have = false; float at = -100.0f; CoopNrRunEvent e{}; } g_nrHost;
         StringId64 CurrentWorld();                         // below (No Return discovery)
 
         // ---------------------------------------------------------------- No Return seed (NR1c)
@@ -1017,6 +1010,18 @@ namespace coop {
                 MEMORY::NEW_BOXED_VALUE(BoxedValueType::kBoundFrame, MEMORY::ALLOC_BOUND_FRAME(p, q)));
         }
 
+        // Are we in No Return? (looked up twice a second; kept while a loading screen has no task)
+        bool InNoReturn()
+        {
+            static bool s_in = false;
+            static float s_at = -100.0f;
+            if (g_clock - s_at > 0.5f || g_clock < s_at) {
+                s_at = g_clock;
+                if (const StringId64 w = CurrentWorld()) s_in = w == SID("world-rogue");
+            }
+            return s_in;
+        }
+
         // Host: every 2 s while a partner is connected.
         float g_nextWhere = 0.0f;
 
@@ -1049,6 +1054,8 @@ namespace coop {
             static float s_lastBump = -100.0f;              // one count per event, even if several signals fire
             if (g_clock - s_lastBump <= 5.0f) return;
             s_lastBump = g_clock;
+            // M3.134: No Return has no checkpoints; each load is the way into / out of an encounter
+            if (InNoReturn()) { TO1_LOG("[nr] host player %s -> an encounter / hideout load, not a restart\n", why); return; }
             g_restartFenceUntilMs = GetTickCount64() + kRestartFenceMs;
             ++g_hostLife;
             g_nextWhere = 0.0f;                          // tell the partner right away
@@ -1142,15 +1149,330 @@ namespace coop {
             if (why) BumpHostLife(why);
         }
 
+        // ---- M3.134: the No Return run manager ------------------------------------------------
+        // (user: "look through no return and fix everything". M3.132 test: the joined player had WLF,
+        // the host infected, other spawn spots, another start time.) The game's scripts, read from
+        // bin.psarc, show how an encounter really starts. The board only says
+        //     broadcast-event('player-next-task, index)
+        // and ss-encounter-manager-1 (state "respite") does the rest: the encounter-index stat, the
+        // faction for the wave manager, the layout, the modifiers, the save, the load, and its own
+        // state "encounter", which also runs the end of the encounter. M3.128 - M3.133 only did the
+        // load, so the encounter was "not in the run": default faction and layout, unseeded waves, a
+        // random loadout, no way on. Now the joined player's game gets the same event.
+        // The board itself comes from the seed AND from what each player has unlocked (modes,
+        // bosses, factions), so the same seed can still give two boards: the host sends the picked
+        // encounter's own fields and they are written into our run at that place first. The number of
+        // finished encounters (it sets the wave strength) is the host's too.
+        constexpr StringId64 kNrEnc = SID("ss-encounter-manager-1");
+        constexpr StringId64 kNrKeys[kNrFields] = { SID("task"), SID("subtask"), SID("id"), SID("mode"),
+            SID("encounter-master-seed"), SID("layout"), SID("faction-enum"), SID("buddy") };
+        constexpr const char* kNrKeyNames[kNrFields] = { "task", "subtask", "id", "mode", "seed", "layout", "faction", "buddy" };
+        constexpr int kNrBuddy = 7;
+
+        int  NrStat(StringId64 name) { return static_cast<int>(DC::Call<"stat-value?">(name)); }
+        void NrSetStat(StringId64 name, int v) { DC::Call<"set-svar-value">(name, static_cast<uint64_t>(static_cast<uint32_t>(v))); }
+
+        uintptr_t ScriptFunctionSlot(StringId64 sid);
+        bool InExeCode(uintptr_t a);
+
+        // Every native used here, checked once: without one of them (another game build) the joined
+        // player has to pick on the board, as before.
+        bool NrReady()
+        {
+            static int s_state = -1;
+            if (s_state >= 0) return s_state == 1;
+            static constexpr const char* kNeed[] = { "broadcast-event", "send-event", "new-boxed-value", "get-script-state",
+                "force-state-change", "get-symbol", "get-int32", "set-int32", "darray-count", "darray-at", "darray-create",
+                "darray-append", "ddict-get", "ddict-set", "ddict-remove", "ddict-is-valid?", "stat-value?", "set-svar-value",
+                "rogue-get-run-structure", "rogue-player-in-hub?" };
+            int missing = 0;
+            for (const char* n : kNeed)
+                if (!InExeCode(ScriptFunctionSlot(ToStringId64(n)))) { ++missing; TO1_LOG("[nr] the game function %s is not there\n", n); }
+            s_state = missing ? 0 : 1;
+            TO1_LOG("[nr] run manager: %s\n", missing ? "OFF (game functions missing)" : "ready");
+            return s_state == 1;
+        }
+
+        // A boxed script value: the value at +0, its type (u16) at +12.
+        struct NrBox { uint8_t type = 0; uint64_t v = 0; };
+        NrBox NrUnbox(uint64_t boxed)
+        {
+            NrBox b;
+            uint16_t type = 0; uint64_t v = 0;
+            if (!PlausiblePtr(boxed) || !SafeRead(boxed, &v, 8) || !SafeRead(boxed + 12, &type, 2)) return b;
+            if (type < 1 || type > 7 || type == 6) return b;       // bool, ints, pointer, symbol
+            b.type = static_cast<uint8_t>(type);
+            b.v = type == 1 ? (v & 0xFF) : type <= 3 ? (v & 0xFFFFFFFFull) : v;
+            return b;
+        }
+
+        // The run's list of encounters, and the data (a "ddict") of the one at an index.
+        uint64_t NrEncounterAt(uint64_t run, int index)
+        {
+            if (!run || run == ~0ull || index < 0) return 0;
+            if (index >= static_cast<int>(DC::Call<"darray-count">(run))) return 0;
+            const NrBox b = NrUnbox(DC::Call<"darray-at">(run, static_cast<uint64_t>(index)));
+            if (b.type != 7 && b.type != 5 && b.type != 4) return 0;
+            return (DC::Call<"ddict-is-valid?">(b.v) & 0xFF) ? b.v : 0;
+        }
+        uint64_t NrManagerRun() { return DC::Call<"get-symbol">(SID("darray-run-structure"), kNrEnc); }
+
+        int NrSkulls(uint64_t enc, NetSid64 out[kNrSkulls])
+        {
+            const NrBox list = NrUnbox(DC::Call<"ddict-get">(enc, SID("skulls")));
+            if (!list.type || !list.v) return 0;
+            const int n = (std::min)(static_cast<int>(DC::Call<"darray-count">(list.v)), kNrSkulls);
+            int got = 0;
+            for (int i = 0; i < n; ++i) {
+                const NrBox b = NrUnbox(DC::Call<"darray-at">(list.v, static_cast<uint64_t>(i)));
+                if (b.type && b.v) out[got++] = b.v;
+            }
+            return got;
+        }
+
+        // Each mode's own manager: the countdown to a wave runs in it, one step a second.
+        struct NrMode { const char* name; StringId64 ent[2]; StringId64 prep, prepCd, active, activeCd, recovery, recoveryCd, done; };
+        constexpr NrMode kNrModes[] = {
+            { "assault", { SID("ss-assault-manager-1"), SID("ss-assault-manager") }, SID("assault-preparation"), SID("assault-time-countdown"),
+              SID("assault-wave-active"), 0, SID("assault-recovery-phase"), SID("assault-recovery-time-countdown"), SID("assault-complete-success") },
+            { "hunted", { SID("ss-survival-manager-1"), SID("ss-survival-manager") }, SID("survival-preparation"), SID("survival-time-countdown"),
+              SID("survival-wave-active"), SID("survival-time-countdown"), 0, 0, SID("survival-complete-success") },
+            { "holdout", { SID("ss-siege-manager-1"), SID("ss-siege-manager") }, SID("siege-preparation"), SID("siege-time-countdown"),
+              SID("siege-wave-active"), 0, SID("siege-recovery-phase"), SID("siege-recovery-time-countdown"), SID("siege-complete-success") },
+            { "hard assault", { SID("ss-hard-assault-manager-1"), SID("ss-hard-assault-manager") }, SID("preparation"), SID("hard-assault-time-countdown"),
+              SID("wave-active"), 0, 0, 0, SID("wrap-up") },
+            { "capture", { SID("ss-capture-manager-1"), SID("ss-capture-manager") }, SID("capture-preparation"), 0,
+              SID("capture-active"), 0, 0, 0, SID("capture-complete-success") },
+        };
+        struct NrPhase { int mode = -1; int phase = kNrPhaseNone; int wave = 0; int count = 0; StringId64 ent = 0; StringId64 cd = 0; };
+
+        NrPhase NrCurrentPhase()
+        {
+            NrPhase r;
+            for (int m = 0; m < static_cast<int>(std::size(kNrModes)); ++m) {
+                const NrMode& k = kNrModes[m];
+                for (StringId64 ent : k.ent) {
+                    const StringId64 st = DC::Call<"get-script-state">(ent);
+                    if (!st || st == ~0ull) continue;
+                    if (st == k.prep) { r.phase = kNrPhasePrep; r.cd = k.prepCd; }
+                    else if (st == k.active) { r.phase = kNrPhaseWave; r.cd = k.activeCd; }
+                    else if (k.recovery && st == k.recovery) { r.phase = kNrPhaseRecovery; r.cd = k.recoveryCd; }
+                    else if (st == k.done) r.phase = kNrPhaseDone;
+                    else continue;
+                    r.mode = m; r.ent = ent;
+                    r.wave = static_cast<int>(DC::Call<"get-int32">(SID("current-wave-num"), ent));
+                    if (r.cd) r.count = static_cast<int>(DC::Call<"get-int32">(r.cd, ent));
+                    return r;
+                }
+            }
+            return r;
+        }
+        // One number for "how far along": before wave 1 = 0, wave 1 = 1, the break after it = 2, ...
+        int NrProgress(int phase, int wave)
+        {
+            switch (phase) {
+            case kNrPhasePrep:     return 0;
+            case kNrPhaseWave:     return (std::max)(wave * 2 - 1, 1);
+            case kNrPhaseRecovery: return (std::max)(wave * 2, 2);
+            case kNrPhaseDone:     return 1000;
+            default:               return -1;
+            }
+        }
+
+        // New place in the run: the old encounter's enemy pairs, tries and taken items are over.
+        void NrPlaceChanged(const TaskId& cur)
+        {
+            static StringId64 s_node = 0, s_task = 0;
+            if (cur.node == s_node && cur.task == s_task) return;
+            const bool first = !s_task;
+            s_node = cur.node; s_task = cur.task;
+            if (first) return;
+            coop::enemies::Reset();
+            coop::world::Reset();
+            TO1_LOG("[nr] new place in the run -> enemy and item sync start fresh\n");
+        }
+
+        // Host: the run, the pick and the wave countdown -- twice a second, and at once on a pick.
+        void TickNrHost()
+        {
+            if (!InNoReturn() || !NrReady()) return;
+            static float s_check = -100.0f, s_sent = -100.0f;
+            static StringId64 s_state = 0;
+            if (g_clock - s_check < 0.1f) return;
+            s_check = g_clock;
+            TaskId id;
+            if (!ENTITY::DOES_EXIST(SID("player")) || !CurrentTask(id) || CurrentWorld() != SID("world-rogue")) return;
+            NrPlaceChanged(id);
+            const StringId64 state = DC::Call<"get-script-state">(kNrEnc);
+            const bool changed = state != s_state;
+            if (changed) {
+                s_state = state;
+                TO1_LOG("[nr] our run manager: %016llX \"%s\"\n", static_cast<unsigned long long>(state), SidName(state) ? SidName(state) : "?");
+            }
+            if (!changed && g_clock - s_sent < 0.5f) return;
+            s_sent = g_clock;
+            CoopNrRunEvent r{};
+            r.seed = static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">());
+            r.character = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
+            r.look = DC::Call<"rogue-get-player-character-look">();
+            if (id.node == SID("t2r-hub-proto")) r.flags |= kNrInHub;
+            if (state == SID("encounter")) r.flags |= kNrPicked;
+            if (state == SID("encounter-fail") || state == SID("wait-for-post-flow-run-complete")) r.flags |= kNrRunEnded;
+            const int index = NrStat(SID("encounter-index"));
+            r.index = static_cast<uint8_t>(index);
+            r.depth = static_cast<uint8_t>(NrStat(SID("encounter-depth")));
+            r.completed = static_cast<uint32_t>(NrStat(SID("completed-encounters")));
+            if (r.flags & kNrPicked) {
+                if (const uint64_t enc = NrEncounterAt(NrManagerRun(), index)) {
+                    for (int i = 0; i < kNrFields; ++i) {
+                        const NrBox b = NrUnbox(DC::Call<"ddict-get">(enc, kNrKeys[i]));
+                        r.fieldType[i] = b.type; r.field[i] = b.v;
+                    }
+                    r.skullCount = static_cast<uint8_t>(NrSkulls(enc, r.skulls));
+                }
+                else r.flags &= ~kNrPicked;
+            }
+            const NrPhase ph = NrCurrentPhase();
+            r.mode = static_cast<uint8_t>(ph.mode + 1);
+            r.phase = static_cast<uint8_t>(ph.phase);
+            r.wave = static_cast<uint8_t>(ph.wave);
+            r.countdown = static_cast<int16_t>((std::max)(-1, (std::min)(ph.count, 30000)));
+            net::session::SendEvent(NEVT_COOP_NRRUN, r);
+
+            static uint32_t s_seedLogged = 0;
+            if (r.seed != s_seedLogged) {
+                s_seedLogged = r.seed;
+                TO1_LOG("[nr] our No Return run: seed %08X, character %u (look %016llX \"%s\") -> sent to the partner\n", r.seed, r.character,
+                    static_cast<unsigned long long>(r.look), SidName(r.look) ? SidName(r.look) : "?");
+            }
+            if (changed && (r.flags & kNrPicked))
+                TO1_LOG("[nr] we picked encounter %d (finished %u): task %016llX / %016llX, seed %08llX, layout %llu, faction %llu, %u modifier(s) -> told the partner\n",
+                    index, r.depth, static_cast<unsigned long long>(r.field[0]), static_cast<unsigned long long>(r.field[1]),
+                    static_cast<unsigned long long>(r.field[4]), static_cast<unsigned long long>(r.field[5]),
+                    static_cast<unsigned long long>(r.field[6]), r.skullCount);
+            static int s_ph = -1;
+            const int phKey = ph.mode * 100000 + ph.phase * 1000 + ph.wave;
+            if (phKey != s_ph) {
+                s_ph = phKey;
+                TO1_LOG("[nr] our encounter: %s, phase %d, wave %d, countdown %d\n", ph.mode < 0 ? "-" : kNrModes[ph.mode].name, ph.phase, ph.wave, ph.count);
+            }
+        }
+
+        // Joined player: write the host's encounter into our run at its place, where ours differs.
+        bool NrCopyHostEncounter(const CoopNrRunEvent& h)
+        {
+            const uint64_t a = NrEncounterAt(NrManagerRun(), h.index);
+            const uint64_t b = NrEncounterAt(DC::Call<"rogue-get-run-structure">(), h.index);
+            if (!a) { TO1_LOG("[nr] follow: our run has no encounter %u\n", h.index); return false; }
+            for (uint64_t enc : { a, b }) {
+                if (!enc) continue;
+                for (int i = 0; i < kNrFields; ++i) {
+                    const NrBox ours = NrUnbox(DC::Call<"ddict-get">(enc, kNrKeys[i]));
+                    if (!h.fieldType[i]) {
+                        if (i == kNrBuddy && ours.type) {
+                            DC::Call<"ddict-remove">(enc, kNrKeys[i]);
+                            TO1_LOG("[nr] follow: our encounter %u had a buddy, the host's has none -> removed\n", h.index);
+                        }
+                        continue;
+                    }
+                    if (ours.type && ours.v == h.field[i]) continue;
+                    DC::Call<"ddict-set">(enc, kNrKeys[i], MEMORY::NEW_BOXED_VALUE(static_cast<BoxedValueType>(h.fieldType[i]), h.field[i]));
+                    const NrBox now = NrUnbox(DC::Call<"ddict-get">(enc, kNrKeys[i]));
+                    TO1_LOG("[nr] follow: our encounter %u %s %llX -> the host's %llX%s\n", h.index, kNrKeyNames[i],
+                        static_cast<unsigned long long>(ours.v), static_cast<unsigned long long>(h.field[i]), now.v == h.field[i] ? "" : "  (NOT taken)");
+                    if (now.v != h.field[i]) return false;
+                }
+                // the modifiers ("skulls") and gambits of the encounter
+                NetSid64 mine[kNrSkulls] = {};
+                const int n = NrSkulls(enc, mine);
+                const int hn = (std::min)(static_cast<int>(h.skullCount), kNrSkulls);
+                bool same = n == hn;
+                for (int i = 0; same && i < n; ++i) same = mine[i] == h.skulls[i];
+                if (!same) {
+                    const uint64_t list = DC::Call<"darray-create">(kNrEnc, 0xFFFFFFFFull, 0ull);
+                    for (int i = 0; i < hn; ++i)
+                        DC::Call<"darray-append">(list, MEMORY::NEW_BOXED_VALUE(BoxedValueType::kSymbol, static_cast<uint64_t>(h.skulls[i])), 0ull);
+                    DC::Call<"ddict-set">(enc, SID("skulls"), MEMORY::NEW_BOXED_VALUE(BoxedValueType::kSymbol, list));
+                    TO1_LOG("[nr] follow: our encounter %u had %d modifier(s) -> the host's %d\n", h.index, n, hn);
+                }
+                if (b == a) break;                         // one shared object
+            }
+            return true;
+        }
+
+        // Joined player, in the same encounter as the host: our countdown to the next wave is the
+        // host's, so the waves come at the same moment (a wave picks its spawn spots from where the
+        // player stands right then). Host not there yet (still loading) or still in the last wave:
+        // ours waits at 3 s. Host already further: ours starts now.
+        void TickNrCountdown(const CoopNrRunEvent& h, bool hostFresh, bool samePlace)
+        {
+            static float s_next = -100.0f, s_holdSince = -1.0f;
+            static int s_key = -1;
+            if (g_clock - s_next < 0.0f && s_next - g_clock < 1.0f) return;
+            s_next = g_clock + 0.25f;
+            const NrPhase me = NrCurrentPhase();
+            const int key = me.mode * 100000 + me.phase * 1000 + me.wave;
+            if (key != s_key) {
+                s_key = key; s_holdSince = -1.0f;
+                TO1_LOG("[nr] our encounter: %s, phase %d, wave %d, countdown %d (host: phase %u, wave %u, countdown %d)\n",
+                    me.mode < 0 ? "-" : kNrModes[me.mode].name, me.phase, me.wave, me.count, h.phase, h.wave, h.countdown);
+            }
+            if (me.mode < 0 || !me.cd || me.phase == kNrPhaseDone) return;
+            const bool there = hostFresh && samePlace && h.mode == me.mode + 1;
+            const int ours = NrProgress(me.phase, me.wave);
+            const int host = there ? NrProgress(h.phase, h.wave) : -1;
+            if (host >= 1000) return;                      // the host is done: no new wave here (NrFinishEncounter)
+            if (host < 0 && me.phase == kNrPhaseRecovery) return;   // the host left, or is between two states
+            int want = me.count;
+            const char* why = "";
+            if (host == ours) {
+                s_holdSince = -1.0f;
+                const int diff = me.count - h.countdown;
+                // (hunted: the clock of the whole wave; left alone near its end, where the game has cues)
+                if (me.phase == kNrPhaseWave && (me.count < 20 || h.countdown < 20)) return;
+                if (diff > 1 || diff < -1) { want = (std::max)(static_cast<int>(h.countdown), 0); why = "the host's countdown"; }
+            }
+            else if (me.phase == kNrPhaseWave) return;
+            else if (host > ours) { if (me.count > 0) { want = 0; why = "the host's wave is already on"; } }
+            else if (me.count < 3) {                       // the host is not there yet
+                if (s_holdSince < 0.0f) { s_holdSince = g_clock; Flash("Waiting for your friend..."); }
+                if (g_clock - s_holdSince > 60.0f) return; // (never forever)
+                want = 3; why = "waiting for the host";
+            }
+            if (want == me.count) return;
+            DC::Call<"set-int32">(me.cd, static_cast<uint64_t>(static_cast<uint32_t>(want)), me.ent);
+            static float s_logAt = -100.0f;
+            if (g_clock - s_logAt > 5.0f) {
+                s_logAt = g_clock;
+                TO1_LOG("[nr] our countdown %d -> %d (%s)\n", me.count, want, why);
+            }
+        }
+
+        // Joined player: the host finished the encounter and ours goes on (a wave of ours was
+        // still up): end ours the game's own way, so both come back to the hideout.
+        void NrFinishEncounter()
+        {
+            const NrPhase me = NrCurrentPhase();
+            if (me.phase == kNrPhaseDone) return;          // ours is ending by itself
+            const int removed = coop::enemies::RemoveAll();
+            if (me.mode >= 0) DC::Call<"force-state-change">(me.ent, kNrModes[me.mode].done);
+            else DC::Call<"broadcast-event">(SID("encounter-complete"));
+            TO1_LOG("[nr] the host finished the encounter, ours was still on (%s) -> %d enemies removed, ours ends too\n",
+                me.mode >= 0 ? kNrModes[me.mode].name : "no mode manager", removed);
+            Flash("Your friend finished the encounter");
+        }
+
         void TickWhereHost()
         {
             if (!net::session::IsHost()) return;
             TrackHostLife();
             if (!net::session::IsConnected()) return;
+            TickNrHost();                                  // M3.134
             if (g_clock < g_nextWhere) return;
             g_nextWhere = g_clock + 2.0f;
             TaskId id;
             if (!ENTITY::DOES_EXIST(SID("player")) || !CurrentTask(id)) return;
+            if (id.node == SID("main-menu")) return;       // M3.134: a No Return run that ended goes there; nothing to follow
             const Transform t = LOCATOR::GET_TRANSFORM(SID("player"));
             CoopWhereEvent e{};
             e.node = id.node; e.task = id.task;
@@ -1161,30 +1483,7 @@ namespace coop {
             e.difficulty = diff <= 0xFE ? static_cast<uint8_t>(diff) : 0xFF;
             e.flags = g_cfg.friendlyFire ? kCoopWhereFriendlyFire : 0;
             if (g_cutscenePlaying.load(std::memory_order_relaxed)) e.flags |= kCoopWhereHostInCutscene;   // M3.103
-            const bool noReturn = CurrentWorld() == SID("world-rogue");           // M3.123
-            if (noReturn) {
-                e.flags |= kCoopWhereNoReturn;
-                CoopNrRunEvent r{};
-                r.seed = static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">());
-                r.character = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
-                r.look = DC::Call<"rogue-get-player-character-look">();
-                r.inHub = id.node == SID("t2r-hub-proto") ? 1 : 0;
-                // M3.133: the trapdoor values of our last encounter pick (for 60 s after it)
-                const uint64_t pickMs = g_pickMs.load(std::memory_order_relaxed);
-                const int trapN = (std::min)(g_trapN.load(std::memory_order_relaxed), 4);
-                if (pickMs && GetTickCount64() - pickMs < 60000 && trapN > 0 && !r.inHub) {
-                    r.pickTask = id.task;
-                    r.trapCount = static_cast<uint8_t>(trapN);
-                    memcpy(r.trap, g_trapArgs, sizeof(uint32_t) * 2 * trapN);
-                }
-                net::session::SendEvent(NEVT_COOP_NRRUN, r);
-                static uint32_t s_seedLogged = 0;
-                if (r.seed != s_seedLogged) {
-                    s_seedLogged = r.seed;
-                    TO1_LOG("[nr] our No Return run: seed %08X, character %u (look %016llX \"%s\") -> sent to the partner\n", r.seed, r.character,
-                        static_cast<unsigned long long>(r.look), SidName(r.look) ? SidName(r.look) : "?");
-                }
-            }
+            if (CurrentWorld() == SID("world-rogue")) e.flags |= kCoopWhereNoReturn;   // M3.123 (the run itself: TickNrHost)
             static uint64_t s_loggedDiff = ~0ull;
             if (diff != s_loggedDiff) { s_loggedDiff = diff; TO1_LOG("[coop] host difficulty = %llu\n", static_cast<unsigned long long>(diff)); }
             net::session::SendEvent(NEVT_COOP_WHERE, e);
@@ -1262,121 +1561,143 @@ namespace coop {
         constexpr float kAheadWait = 25.0f;
 
         // ---- M3.123: No Return co-op (user: "work on no return"). The host plays No Return: the
-        // partner plays its own run with the host's seed (same board, vendors, waves -- NR seed
-        // test), picks the same encounter on its board, and is placed next to the host when both
-        // stand in the same task (the hideout, or the same encounter). The host's task is never
-        // loaded here (NR1b: task-play-debug! starts an encounter outside the run). The enemy
-        // sync works as usual while placed (the waves spawn from the same named spawners).
+        // partner plays its own run with the host's seed, follows each encounter the host picks
+        // (M3.134: through the game's own pick event, see the run manager above) and is placed next
+        // to the host when both stand in the same task (the hideout, or the same encounter). The
+        // host's task is never loaded with task-play-debug! (it starts an encounter outside the run).
         void TickWhereNoReturn(bool hasPlayer, bool haveTask, const TaskId& cur)
         {
-            static float s_noteAt = -100.0f, s_seedNoteAt = -100.0f;
+            static float s_noteAt = -100.0f, s_seedNoteAt = -100.0f, s_noPlayerSince = -1.0f;
             static StringId64 s_hostTaskNoted = 0;
             static int s_runState = -1;                    // 0 another run, 1 the host's run (logged on change)
             static char s_msg[200];
             g_where.forceReload = false;                   // never a task load in No Return
             g_where.joinReload = false;
             g_where.loadIssued = false;
-            if (!hasPlayer || !haveTask) return;
-            const char* look = SidName(g_nrHost.look);
-            if (CurrentWorld() != SID("world-rogue")) {
-                g_where.placed = false;
-                if (g_clock - s_noteAt > 20.0f) {
-                    s_noteAt = g_clock;
-                    snprintf(s_msg, sizeof(s_msg), "Your friend plays No Return - go to No Return and start a NEW run%s%s (it becomes your friend's run)",
-                        look ? " as " : "", look ? look : "");
-                    TO1_LOG("[nr] the host plays No Return, we are not in it -> told the player to start a new run (host character %u, look %s)\n",
-                        g_nrHost.character, look ? look : "?");
-                    Flash(s_msg);
+            const CoopNrRunEvent& h = g_nrHost.e;
+            const char* look = SidName(h.look);
+            // Not in No Return: say what to do -- also on the main menu, where there is no player
+            // (a loading screen has none either, so only after 10 s without one).
+            if (hasPlayer) s_noPlayerSince = -1.0f;
+            else if (s_noPlayerSince < 0.0f) s_noPlayerSince = g_clock;
+            const bool atMenu = !hasPlayer && g_clock - s_noPlayerSince > 10.0f;
+            if ((hasPlayer && haveTask) || atMenu) {
+                if (CurrentWorld() != SID("world-rogue")) {
+                    g_where.placed = false;
+                    if (g_clock - s_noteAt > 20.0f) {
+                        s_noteAt = g_clock;
+                        snprintf(s_msg, sizeof(s_msg), "Your friend plays No Return - go to No Return and start a NEW run%s%s (it becomes your friend's run)",
+                            look ? " as " : "", look ? look : "");
+                        TO1_LOG("[nr] the host plays No Return, we are not in it -> told the player to start a new run (host character %u, look %s)\n",
+                            h.character, look ? look : "?");
+                        Flash(s_msg);
+                    }
+                    return;
                 }
-                return;
             }
+            if (!hasPlayer || !haveTask || !g_nrHost.have) return;
+            NrPlaceChanged(cur);
+            const bool hub = cur.node == SID("t2r-hub-proto");
+            const bool fresh = g_clock - g_nrHost.at < 3.0f;
             // our run against the host's
-            const uint32_t hostSeed = g_nrHostSeed.load(std::memory_order_relaxed);
-            if (hostSeed) {
-                const uint32_t ours = static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">());
-                const uint32_t ourChar = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
-                const int state = ours == hostSeed ? 1 : 0;
-                if (state != s_runState) {
-                    s_runState = state;
-                    TO1_LOG("[nr] our run: seed %08X character %u | host's run: seed %08X character %u -> %s\n", ours, ourChar, hostSeed,
-                        g_nrHost.character, state ? "the same run" : "another run");
-                    if (state) Flash(ourChar == g_nrHost.character ? "You are on your friend's run" : "You are on your friend's run (another character: the board may differ)");
-                }
-                if (!state && cur.node == SID("t2r-hub-proto") && g_clock - s_seedNoteAt > 30.0f) {
-                    s_seedNoteAt = g_clock;
-                    snprintf(s_msg, sizeof(s_msg), "This is not your friend's run - leave it and start a NEW run%s%s while joined",
-                        look ? " as " : "", look ? look : "");
-                    Flash(s_msg);
-                }
+            const uint32_t ours = static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">());
+            const uint32_t ourChar = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
+            const int runState = ours == h.seed ? 1 : 0;
+            if (runState != s_runState) {
+                s_runState = runState;
+                TO1_LOG("[nr] our run: seed %08X character %u | host's run: seed %08X character %u -> %s\n", ours, ourChar, h.seed,
+                    h.character, runState ? "the same run" : "another run");
+                if (runState) Flash("You are on your friend's run - your friend picks the encounters, you follow");
+            }
+            if (!runState && hub && g_clock - s_seedNoteAt > 30.0f) {
+                s_seedNoteAt = g_clock;
+                snprintf(s_msg, sizeof(s_msg), "This is not your friend's run - leave it and start a NEW run%s%s while joined",
+                    look ? " as " : "", look ? look : "");
+                Flash(s_msg);
             }
             const bool same = cur.node == g_where.w.node && cur.task == g_where.w.task;
             if (g_where.w.task != s_hostTaskNoted) {
                 s_hostTaskNoted = g_where.w.task;
-                const char* tn = SidName(g_where.w.task);
                 TO1_LOG("[nr] the host is in %016llX \"%s\" / %016llX \"%s\"%s\n", static_cast<unsigned long long>(g_where.w.node),
-                    SidName(g_where.w.node) ? SidName(g_where.w.node) : "?", static_cast<unsigned long long>(g_where.w.task), tn ? tn : "?",
-                    same ? " -- so are we" : "");
-                if (!same) {
-                    if (g_where.w.node == SID("t2r-hub-proto")) Flash("Your friend is back in the hideout");
-                    else {
-                        snprintf(s_msg, sizeof(s_msg), "Your friend started an encounter%s%s", tn ? ": " : "", tn ? tn : "");
-                        Flash(s_msg);
+                    SidName(g_where.w.node) ? SidName(g_where.w.node) : "?", static_cast<unsigned long long>(g_where.w.task),
+                    SidName(g_where.w.task) ? SidName(g_where.w.task) : "?", same ? " -- so are we" : "");
+                if (!same && g_where.w.node == SID("t2r-hub-proto")) Flash("Your friend is back in the hideout");
+            }
+
+            if (NrReady()) {
+                static StringId64 s_state = 0;             // our run manager's state (logged on change)
+                static uint32_t s_joinedKey = 0;           // the host's encounter we were in (never followed twice)
+                static uint32_t s_triedKey = 0;
+                static int s_joinedIndex = -1, s_tries = 0;
+                static float s_triedAt = -100.0f, s_hostDoneAt = -1.0f;
+                static bool s_endNoted = false;
+                const StringId64 state = DC::Call<"get-script-state">(kNrEnc);
+                if (state != s_state) {
+                    s_state = state;
+                    TO1_LOG("[nr] our run manager: %016llX \"%s\"\n", static_cast<unsigned long long>(state), SidName(state) ? SidName(state) : "?");
+                }
+                const bool picked = fresh && (h.flags & kNrPicked);
+                const uint32_t key = 1u + h.index + (static_cast<uint32_t>(h.depth) << 8) + (h.seed << 16);
+                if (picked && same && !hub && state == SID("encounter") && s_joinedKey != key) {
+                    s_joinedKey = key; s_joinedIndex = h.index; s_hostDoneAt = -1.0f;
+                    TO1_LOG("[nr] we are in the host's encounter %u, inside the run\n", h.index);
+                }
+
+                // The host picked: do the same pick here, at once (the host is still fading out).
+                if (picked && hub && runState && state == SID("respite") && s_joinedKey != key
+                    && g_clock - g_where.playerSince > 2.0f && !g_cutscenePlaying.load(std::memory_order_relaxed)
+                    && (DC::Call<"rogue-player-in-hub?">() & 0xFF)) {
+                    if (s_triedKey != key) { s_triedKey = key; s_tries = 0; s_triedAt = -100.0f; }
+                    if (s_tries < 2 && g_clock - s_triedAt > 5.0f) {
+                        ++s_tries;
+                        s_triedAt = g_clock;
+                        const int depth = NrStat(SID("encounter-depth"));
+                        const int runLength = static_cast<int>(DC::Call<"get-int32">(SID("run-length"), kNrEnc));
+                        TO1_LOG("[nr] follow: the host picked encounter %u (it finished %u, we %d of %d) -> the same pick here (try %d)\n",
+                            h.index, h.depth, depth, runLength, s_tries);
+                        if (h.depth < runLength && NrCopyHostEncounter(h)) {
+                            if (depth != h.depth) NrSetStat(SID("encounter-depth"), h.depth);
+                            if (static_cast<uint32_t>(NrStat(SID("completed-encounters"))) != h.completed)
+                                NrSetStat(SID("completed-encounters"), static_cast<int>(h.completed));
+                            DC::Call<"broadcast-event">(SID("player-next-task"),
+                                MEMORY::NEW_BOXED_VALUE(BoxedValueType::kI32, static_cast<uint64_t>(h.index)));
+                            s_joinedIndex = h.index; s_hostDoneAt = -1.0f;
+                            Flash("Following your friend into the encounter");
+                        }
+                        else Flash("Your friend started an encounter - pick the same one on your board");
+                    }
+                    else if (s_tries == 2 && g_clock - s_triedAt > 5.0f) {
+                        ++s_tries;
+                        TO1_LOG("[nr] follow: our run manager did not take the pick -> the player picks it on the board\n");
+                        Flash("Could not follow your friend - pick the same encounter on your board");
                     }
                 }
-            }
-            // M3.128 (user: the partner should follow the host into an encounter): the M3.127
-            // launch log showed what the map table does when an encounter is picked --
-            // rogue-force-remember-checkpoint, then task-subnode-play(subnode, 2.0f, 1, 0, 1), the
-            // subnode being task-find(node, task). The same here when the host is in an encounter
-            // and we stand in the hideout of the same run (once per host encounter; the run's own
-            // start, not task-play-debug!, which starts it outside the run -- NR1b).
-            static StringId64 s_followedTask = 0;
-            static float s_followAt = -100.0f;
-            // M3.133 (M3.132 test: the joined player's encounter had WLF, the host's infected): the
-            // map table also calls set-trapdoor-level during its 2 s fade, values the encounter reads
-            // after the load before it seeds its waves. The host sends them (NRRUN); wait for them,
-            // up to 8 s after the host's task changed.
-            static StringId64 s_hostTaskSeen = 0;
-            static float s_hostTaskSince = 0.0f;
-            if (g_where.w.task != s_hostTaskSeen) { s_hostTaskSeen = g_where.w.task; s_hostTaskSince = g_clock; }
-            const bool haveTrap = g_nrHost.trapCount > 0 && g_nrHost.pickTask == g_where.w.task;
-            if (g_where.w.node == SID("t2r-hub-proto")) s_followedTask = 0;
-            if (!same && g_where.w.node != SID("t2r-hub-proto") && cur.node == SID("t2r-hub-proto")
-                && (haveTrap || g_clock - s_hostTaskSince > 8.0f)
-                && s_followedTask != g_where.w.task && s_runState == 1
-                && g_clock - g_where.playerSince > 3.0f && !g_cutscenePlaying.load(std::memory_order_relaxed)
-                && (DC::Call<"rogue-player-in-hub?">() & 0xFF)) {
-                s_followedTask = g_where.w.task;
-                s_followAt = g_clock;
-                const uint64_t sub = DC::Call<"task-find">(g_where.w.node, g_where.w.task);
-                const char* tn = SidName(g_where.w.task);
-                if (!sub) {
-                    TO1_LOG("[nr] follow: task-find(%016llX, %016llX) found nothing -> the player picks it on the board\n",
-                        static_cast<unsigned long long>(g_where.w.node), static_cast<unsigned long long>(g_where.w.task));
-                    Flash("Your friend started an encounter - pick the same one on your board");
-                }
-                else {
-                    TO1_LOG("[nr] follow: the host is in encounter %016llX \"%s\" / %016llX \"%s\", we are in the hideout -> task-subnode-play(%llX, 2.0, 1, 0, 1)\n",
-                        static_cast<unsigned long long>(g_where.w.node), SidName(g_where.w.node) ? SidName(g_where.w.node) : "?",
-                        static_cast<unsigned long long>(g_where.w.task), tn ? tn : "?", static_cast<unsigned long long>(sub));
-                    DC::Call<"rogue-force-remember-checkpoint">();
-                    DC::Call<"task-subnode-play">(sub, 0x40000000ull /* 2.0f */, 1ull, 0ull, 1ull);
-                    if (haveTrap) {
-                        for (int i = 0; i < g_nrHost.trapCount; ++i)
-                            DC::Call<"set-trapdoor-level">(static_cast<uint64_t>(g_nrHost.trap[i][0]), static_cast<uint64_t>(g_nrHost.trap[i][1]));
-                        TO1_LOG("[nr] follow: set the host's %d trapdoor value(s) too\n", g_nrHost.trapCount);
+
+                // In the host's encounter: the same countdowns, and the same end.
+                if (!hub && s_joinedIndex >= 0 && state == SID("encounter")) {
+                    TickNrCountdown(h, fresh, same);
+                    const bool hostDone = fresh && !(h.flags & kNrPicked) && !(h.flags & kNrRunEnded)
+                        && s_joinedIndex < 32 && ((h.completed >> s_joinedIndex) & 1u);
+                    if (!hostDone) s_hostDoneAt = -1.0f;
+                    else if (s_hostDoneAt < 0.0f) s_hostDoneAt = g_clock;
+                    else if (g_clock - s_hostDoneAt > 8.0f) {
+                        // (no wave manager phase and no enemies: opening the safe, a boss's last scene)
+                        if (NrCurrentPhase().mode >= 0 || !FEDRA::GET_ALL_ENEMIES().empty() || g_clock - s_hostDoneAt > 40.0f) {
+                            s_joinedIndex = -1;
+                            NrFinishEncounter();
+                        }
                     }
-                    else TO1_LOG("[nr] follow: no trapdoor values from the host (it may run an older build) -> the waves may differ\n");
-                    Flash("Following your friend into the encounter");
                 }
-            }
-            if (s_followAt > 0.0f && g_clock - s_followAt > 30.0f) {
-                s_followAt = -100.0f;
-                if (cur.node == SID("t2r-hub-proto") && !same) {
-                    TO1_LOG("[nr] follow: still in the hideout 30 s after task-subnode-play -> the player picks it on the board\n");
-                    Flash("Could not follow your friend - pick the same encounter on your board");
+                if (hub && g_clock - s_triedAt > 15.0f) s_joinedIndex = -1;   // (the pick fades out for 2 s first)
+
+                const bool ended = fresh && (h.flags & kNrRunEnded);
+                if (ended && !s_endNoted) {
+                    TO1_LOG("[nr] the host's run is over\n");
+                    Flash("Your friend's run is over - when they start a new one, start a NEW run too");
                 }
+                if (fresh) s_endNoted = ended;
             }
+
             if (!same) {
                 if (g_where.placed) TO1_LOG("[nr] the host and we are no longer in the same place\n");
                 g_where.placed = false;
@@ -2061,6 +2382,14 @@ namespace coop {
 
         void TickInteractPull(bool playing)
         {
+            // M3.134: not in No Return -- the run manager follows the host there. (M3.132 test: the
+            // host's use of the map board was replayed in the joined player's hideout.)
+            if (InNoReturn()) {
+                g_usedSeen.store(0, std::memory_order_relaxed);
+                g_used = UsedObj{};
+                g_intPull.pending = false; g_intPull.stage = 0;
+                return;
+            }
             // ---- sender: our player used an object; did the story go on?
             if (const uint64_t u = g_usedSeen.exchange(0, std::memory_order_relaxed)) {
                 TaskId id; Vector3 p; Quaternion q;
@@ -3396,241 +3725,6 @@ namespace coop {
             return f ? f : 1;                              // exists, but no function in that slot
         }
 
-        constexpr const char* kNoReturnNames[] = {
-#include "coop/nr-names.inc"
-        };
-
-        // Questions about the run that take no arguments, asked once a second in No Return and
-        // logged when the answer changes: what an encounter / the hideout / a run end look like.
-        constexpr const char* kNoReturnWatch[] = {
-            "in-rogue-mode?", "is-rogue-mode?", "is-rogue-like?", "rogue-player-loaded?", "rogue-player-set?",
-            "rogue-player-in-hub?", "rogue-player-in-encounter?", "rogue-run-abandoned?",
-            "is-rogue-in-post-encounter-flow?", "is-rogue-hub-waiting-on-post-encounter-flow?",
-            "is-encounter-select?", "is-encounter-restart?", "is-boss-encounter?", "is-defense-encounter?",
-            "is-human-faction-encounter?", "is-infected-faction-encounter?", "encounter-over?", "failed-encounter?",
-            "defense-wave-active?", "assault-wave-active?", "last-npc-in-rogue-wave?", "is-speed-run-mode-enabled?",
-            // NR1b: the run itself -- seeds, character, layout (natives found by the M3.4 scan).
-            // Values that are string ids are logged with their names.
-            "rogue-get-primary-seed", "rogue-get-daily-run-seed", "custom-run--using-override-seed?",
-            "rogue-get-player-character", "rogue-get-player-character-look", "rogue-get-most-recent-character",
-            "rogue-get-overall-mode", "rogue-get-hub-node", "rogue-get-hub-subnode", "rogue-get-is-resumed-run",
-            "rogue-get-run-template", "rogue-get-run-structure", "rogue-get-custom-run", "get-speed-run-mode",
-            "task-played-from-encounter-selection?",
-        };
-
-        // The last No Return encounter seen this session (Shift+F11 loads it from the hideout).
-        TaskId g_lastEncounter{};
-
-        void TickNoReturnProbe()
-        {
-            // Once per game session: which of the No Return names are native script functions.
-            static bool scanned = false;
-            if (!scanned) {
-                scanned = true;
-                int natives = 0, others = 0;
-                TO1_LOG("[nr] ===== No Return name scan: %zu names =====\n", std::size(kNoReturnNames));
-                for (const char* n : kNoReturnNames) {
-                    const uintptr_t f = ScriptFunctionSlot(ToStringId64(n));
-                    if (!f) continue;
-                    if (InExeCode(f)) {
-                        ++natives;
-                        TO1_LOG("[nr] native %s  exe+%llX\n", n, static_cast<unsigned long long>(f - g_base));
-                    }
-                    else {
-                        ++others;
-                        TO1_LOG("[nr] symbol %s  (%016llX)\n", n, static_cast<unsigned long long>(f));
-                    }
-                }
-                TO1_LOG("[nr] ===== %d native functions, %d other symbols =====\n", natives, others);
-            }
-
-            // The watch list: natives only (a script-defined function cannot be called this way).
-            struct Watch { const char* name; uintptr_t fn; uint64_t last; bool called; int logs; };
-            static std::vector<Watch> watch;
-            static bool built = false;
-            if (!built) {
-                built = true;
-                for (const char* n : kNoReturnWatch) {
-                    const uintptr_t f = ScriptFunctionSlot(ToStringId64(n));
-                    if (f && InExeCode(f)) watch.push_back({ n, f, 0, false, 0 });
-                    else TO1_LOG("[nr] watch: %s is not a native, skipped\n", n);
-                }
-            }
-            using NativeFn = DcValue (*)(int, DcValue*, uint64_t);
-            for (Watch& w : watch) {
-                // The first call of each is logged first: if one of them crashes the game, the
-                // log's last line names it.
-                if (!w.called) TO1_LOG("[nr] first call: %s\n", w.name);
-                DcValue args{};
-                const uint64_t v = reinterpret_cast<NativeFn>(w.fn)(0, &args, 0).val[0];
-                // (at most 12 changes each: a value that is a fresh pointer every call would
-                // flood the log)
-                if ((!w.called || v != w.last) && w.logs < 12) {
-                    ++w.logs;
-                    const char* n = SidName(v);
-                    TO1_LOG("[nr] %s = %llX%s%s%s%s\n", w.name, static_cast<unsigned long long>(v),
-                        n ? " \"" : "", n ? n : "", n ? "\"" : "", w.logs == 12 ? "  (no more changes logged)" : "");
-                }
-                w.called = true;
-                w.last = v;
-            }
-        }
-
-        // ---- M3.127: No Return launch log (user: the partner should follow the host into an
-        // encounter). The only task load the mod has (task-play-debug!) starts an encounter outside
-        // the run (NR1b), so the run's own start is needed: what the map table calls when an
-        // encounter is picked. While in No Return, every native script function among ~24k
-        // candidate names (task / level / load / play / rogue / encounter / run / hub ...) is
-        // wrapped: its symbol's function slot points at a small thunk that logs the call (name,
-        // arguments, caller) and jumps on to the game's function untouched. Each native's first 3
-        // calls are logged, and after 5 s of quiet its next 8, so busy per-frame ones fall silent
-        // and the rare calls of the encounter start stand out. Our own calls are not logged. Put
-        // back when leaving No Return.
-        constexpr uint64_t kNatSids[] = {
-#include "coop/nat-sids.inc"
-        };
-        constexpr int kNatMax = 4096, kNatThunkSize = 64;
-        struct NatHook {
-            uint64_t sid = 0;
-            uintptr_t orig = 0;                            // the game's function (the thunk jumps here)
-            uintptr_t thunk = 0;
-            std::atomic<uint32_t> calls{ 0 }, burst{ 0 };
-            std::atomic<uint64_t> lastMs{ 0 };
-        };
-        NatHook g_nat[kNatMax];
-        int g_natCount = 0;
-        uint8_t* g_natCode = nullptr;
-        std::atomic<bool> g_natCapture{ false };
-        uintptr_t g_selfLo = 0, g_selfHi = 0;
-        std::atomic<uint32_t> g_natLines{ 0 };
-
-        void __fastcall NatLog(uint64_t idx, uint64_t a1, uint64_t a2, uint64_t ret)
-        {
-            if (!g_natCapture.load(std::memory_order_relaxed) || idx >= static_cast<uint64_t>(g_natCount)) return;
-            if (ret >= g_selfLo && ret < g_selfHi) return;            // the mod's own calls
-            NatHook& h = g_nat[idx];
-            const uint64_t now = GetTickCount64();
-            // M3.133: what the map table hands to the encounter (host side; see TickWhereHost)
-            if (h.sid == SID("task-subnode-play")) { g_pickMs.store(now); g_trapN.store(0); }
-            else if (h.sid == SID("set-trapdoor-level") && a1 == 2 && now - g_pickMs.load() < 10000) {
-                const int k = g_trapN.load();
-                uint64_t v[2] = {};
-                if (k < 4 && SafeRead(a2, v, sizeof(v))) {
-                    g_trapArgs[k][0] = static_cast<uint32_t>(v[0]); g_trapArgs[k][1] = static_cast<uint32_t>(v[1]);
-                    g_trapN.store(k + 1);
-                }
-            }
-            const uint32_t n = h.calls.fetch_add(1, std::memory_order_relaxed) + 1;
-            const uint64_t last = h.lastMs.exchange(now, std::memory_order_relaxed);
-            const char* why = "";
-            if (n <= 3) { why = n == 1 ? " (first call)" : ""; if (n == 3) h.burst.store(8); }
-            else if (now - last >= 5000) { h.burst.store(1); why = " (after quiet)"; }
-            else if (h.burst.fetch_add(1) + 1 > 8) return;
-            if (g_natLines.fetch_add(1, std::memory_order_relaxed) > 60000) return;   // log size cap
-            // natives: (DcValue* out, int argc, uint64_t* argv, ...) -- out is rcx, so argc is rdx
-            const int argc = a1 <= 16 ? static_cast<int>(a1) : -1;
-            char args[512]; size_t at = 0; args[0] = 0;
-            for (int i = 0; i < (std::min)(argc, 6); ++i) {
-                uint64_t v = 0;
-                if (!SafeRead(a2 + i * 8ull, &v, 8)) break;
-                const char* vn = (v >> 32) ? SidName(v) : nullptr;
-                at += snprintf(args + at, sizeof(args) - at, " %llX%s%s%s", static_cast<unsigned long long>(v),
-                    vn ? "=\"" : "", vn ? vn : "", vn ? "\"" : "");
-                if (at >= sizeof(args)) break;
-            }
-            const char* name = SidName(h.sid);
-            const bool inExe = ret >= g_base && ret < g_base + 0x10000000ull;
-            TO1_LOG("[natlog] %llu.%03llu %s%s%016llX%s argc %d:%s  from %s%llX%s\n",
-                static_cast<unsigned long long>(now / 1000 % 100000), static_cast<unsigned long long>(now % 1000),
-                name ? name : "", name ? " " : "", static_cast<unsigned long long>(h.sid), "", argc, args,
-                inExe ? "exe+" : "", static_cast<unsigned long long>(inExe ? ret - g_base : ret), why);
-        }
-
-        // push rcx/rdx/r8/r9; sub rsp,28; rcx=idx; r9=[rsp+48] (return address); call NatLog;
-        // add rsp,28; pop r9/r8/rdx/rcx; rax=[&orig]; jmp rax. Registers and return value are the
-        // game function's own (a tail jump).
-        void WriteNatThunk(uint8_t* c, uint64_t idx, const uintptr_t* origSlot)
-        {
-            size_t i = 0;
-            auto b = [&](std::initializer_list<uint8_t> l) { for (uint8_t x : l) c[i++] = x; };
-            auto q = [&](uint64_t v) { memcpy(c + i, &v, 8); i += 8; };
-            b({ 0x51, 0x52, 0x41, 0x50, 0x41, 0x51, 0x48, 0x83, 0xEC, 0x28 });
-            b({ 0x48, 0xB9 }); q(idx);
-            b({ 0x4C, 0x8B, 0x4C, 0x24, 0x48 });
-            b({ 0x48, 0xB8 }); q(reinterpret_cast<uint64_t>(&NatLog));
-            b({ 0xFF, 0xD0 });
-            b({ 0x48, 0x83, 0xC4, 0x28, 0x41, 0x59, 0x41, 0x58, 0x5A, 0x59 });
-            b({ 0x48, 0xB8 }); q(reinterpret_cast<uint64_t>(origSlot));
-            b({ 0x48, 0x8B, 0x00, 0xFF, 0xE0 });
-            while (i < kNatThunkSize) c[i++] = 0xCC;
-        }
-
-        bool g_natInstalled = false;
-
-        // Point every wrapped native's slot at its thunk (again after a script module reload:
-        // the symbol may have moved or been reset to the game's function).
-        int NatPatchAll(bool restore)
-        {
-            int changed = 0;
-            for (int i = 0; i < g_natCount; ++i) {
-                NatHook& h = g_nat[i];
-                const DcValue* v = DcManager::Lookup(h.sid);
-                if (!v) continue;
-                const uintptr_t slot = reinterpret_cast<uintptr_t>(&v->val[SCRIPT_FUNC_INDEX]);
-                uint64_t cur = 0;
-                if (!SafeRead(slot, &cur, 8)) continue;
-                if (restore) { if (cur == h.thunk && SafeWrite64(slot, h.orig)) ++changed; continue; }
-                if (cur == h.thunk) continue;
-                if (!InExeCode(cur)) continue;
-                h.orig = cur;
-                if (SafeWrite64(slot, h.thunk)) ++changed;
-            }
-            return changed;
-        }
-
-        void TickNatLog(bool noReturn)
-        {
-            static bool s_built = false, s_failed = false;
-            if (!noReturn) {
-                g_natCapture = false;
-                if (g_natInstalled) {
-                    g_natInstalled = false;
-                    TO1_LOG("[natlog] left No Return -> %d natives put back\n", NatPatchAll(true));
-                }
-                return;
-            }
-            if (s_failed) return;
-            if (!s_built) {
-                s_built = true;
-                const auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(&__ImageBase);
-                const auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(reinterpret_cast<const uint8_t*>(dos) + dos->e_lfanew);
-                g_selfLo = reinterpret_cast<uintptr_t>(dos);
-                g_selfHi = g_selfLo + nt->OptionalHeader.SizeOfImage;
-                g_natCode = static_cast<uint8_t*>(VirtualAlloc(nullptr, kNatMax * kNatThunkSize, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE));
-                if (!g_natCode) { s_failed = true; TO1_LOG("[natlog] no memory for thunks -> launch log off\n"); return; }
-                int skipped = 0;
-                for (uint64_t sid : kNatSids) {
-                    const uintptr_t f = ScriptFunctionSlot(sid);
-                    if (!f || !InExeCode(f)) continue;
-                    if (g_natCount >= kNatMax) { ++skipped; continue; }
-                    NatHook& h = g_nat[g_natCount];
-                    h.sid = sid;
-                    h.orig = f;
-                    h.thunk = reinterpret_cast<uintptr_t>(g_natCode + g_natCount * kNatThunkSize);
-                    WriteNatThunk(g_natCode + g_natCount * kNatThunkSize, static_cast<uint64_t>(g_natCount), &h.orig);
-                    ++g_natCount;
-                }
-                FlushInstructionCache(GetCurrentProcess(), g_natCode, kNatMax * kNatThunkSize);
-                TO1_LOG("[natlog] %d of %zu names are natives -> wrapped%s (%d over the cap)\n", g_natCount, std::size(kNatSids),
-                    skipped ? "" : "", skipped);
-            }
-            const int n = NatPatchAll(false);
-            if (!g_natInstalled) TO1_LOG("[natlog] in No Return -> launch log on (%d slots pointed at the log)\n", n);
-            else if (n) TO1_LOG("[natlog] %d slots were reset (script reload) -> pointed at the log again\n", n);
-            g_natInstalled = true;
-            g_natCapture = true;
-        }
-
         // Where the game is, in the log whenever it changes (campaign chapter part / task, No
         // Return hideout / encounter): one line per change, plus the task object's names when
         // the part (node) changes. Cheap (one script call a second), runs solo too -- it is
@@ -3645,8 +3739,6 @@ namespace coop {
             TaskId cur;
             if (!CurrentTask(cur)) return;
             const bool noReturn = CurrentWorld() == SID("world-rogue");
-            if (noReturn) TickNoReturnProbe();
-            TickNatLog(noReturn);                          // M3.127: launch log
             if (cur.node == last.node && cur.task == last.task && cur.day == last.day) return;
             const bool newNode = cur.node != last.node;
             last = cur;
@@ -3657,7 +3749,6 @@ namespace coop {
                 static_cast<unsigned long long>(cur.day), name(cur.day),
                 static_cast<unsigned long long>(DC::Call<"get-difficulty">()), noReturn ? "  [No Return]" : "");
             if (newNode || noReturn) ProbeTask();          // No Return: every task (hideout, each encounter)
-            if (noReturn && cur.node != SID("t2r-hub-proto")) g_lastEncounter = cur;
         }
 
         // Name tags: the partner's name centred 2.1 m above its puppet. Screen space is the
@@ -4791,19 +4882,20 @@ namespace coop {
             // made the plain-F11 branch never fire).
             const bool f11 = Pressed(VK_F11);
             if (f11 && (GetAsyncKeyState(VK_SHIFT) & 0x8000)) {
-                // Shift+F11 (No Return test): from the hideout, load the last encounter played
-                // this session through task-play-debug! -- what a joining partner's game would
-                // do to follow the host into an encounter.
+                // Shift+F11 (No Return test, works alone): from the hideout, start the next encounter
+                // the way a joined player follows the host (the board's own pick event, M3.134).
                 TaskId cur;
-                if (CurrentWorld() != SID("world-rogue")) Flash("Shift+F11: No Return only");
-                else if (!g_lastEncounter.task) Flash("Shift+F11: play one encounter first, then come back to the hideout");
-                else if (!CurrentTask(cur) || cur.node != SID("t2r-hub-proto")) Flash("Shift+F11: go back to the hideout first");
+                if (CurrentWorld() != SID("world-rogue") || !CurrentTask(cur) || cur.node != SID("t2r-hub-proto") || !NrReady())
+                    Flash("Shift+F11: only in the No Return hideout");
+                else if (DC::Call<"get-script-state">(kNrEnc) != SID("respite")) Flash("Shift+F11: the hideout is not ready yet");
                 else {
-                    TO1_LOG("[nr] Shift+F11: loading the last encounter %016llX \"%s\" / %016llX \"%s\" from the hideout\n",
-                        static_cast<unsigned long long>(g_lastEncounter.node), SidName(g_lastEncounter.node) ? SidName(g_lastEncounter.node) : "?",
-                        static_cast<unsigned long long>(g_lastEncounter.task), SidName(g_lastEncounter.task) ? SidName(g_lastEncounter.task) : "?");
-                    Flash("Shift+F11: loading the last encounter (No Return join test)");
-                    DEBUG::PLAY_TASK(g_lastEncounter.node, g_lastEncounter.task, 0);
+                    const uint32_t done = static_cast<uint32_t>(NrStat(SID("completed-encounters")));
+                    int index = 0;
+                    while (index < 31 && ((done >> index) & 1u)) ++index;
+                    const bool ok = NrEncounterAt(NrManagerRun(), index) != 0;
+                    TO1_LOG("[nr] Shift+F11: encounter %d of our run -> %s\n", index, ok ? "player-next-task" : "there is none");
+                    if (ok) DC::Call<"broadcast-event">(SID("player-next-task"), MEMORY::NEW_BOXED_VALUE(BoxedValueType::kI32, static_cast<uint64_t>(index)));
+                    Flash(ok ? "Shift+F11: starting the next encounter (test)" : "Shift+F11: no encounter left");
                 }
             }
             else if (f11) {
@@ -4929,9 +5021,13 @@ namespace coop {
             s_saveWorldAt = g_clock;
             if (ENTITY::DOES_EXIST(SID("player")))
                 if (const StringId64 w = CurrentWorld()) s_saveWorld = w;
+            // M3.134 (M3.132 test: the saves of the new run itself, written on the menu before it
+            // loads, were blocked): on the main menu there is no campaign game loaded to protect.
+            TaskId menu;
+            if (CurrentTask(menu) && menu.node == SID("main-menu")) s_saveWorld = 0;
         }
         // (the host must be in No Return too: a guest loading the host's campaign chapter never saves)
-        const bool ownNoReturnRun = guest && s_saveWorld == SID("world-rogue")
+        const bool ownNoReturnRun = guest && (s_saveWorld == SID("world-rogue") || !s_saveWorld)
             && g_where.have && (g_where.w.flags & kCoopWhereNoReturn) != 0;
         const bool block = (guest && !ownNoReturnRun) || g_testBlockSaves;
         if (block != g_blockSaves.load(std::memory_order_relaxed)) {
@@ -5111,19 +5207,15 @@ namespace coop {
         if (senderSlot != 0 || net::session::IsHost() || size < sizeof(CoopNrRunEvent)) return;   // host is slot 0
         CoopNrRunEvent e;
         memcpy(&e, data, sizeof(e));
-        if (e.seed != g_nrHostSeed.load(std::memory_order_relaxed) || e.character != g_nrHost.character)
+        if (e.seed != g_nrHostSeed.load(std::memory_order_relaxed) || e.character != g_nrHost.e.character)
             TO1_LOG("[nr] the host's run: seed %08X, character %u (look %016llX \"%s\") -> our next new run gets this seed\n", e.seed, e.character,
                 static_cast<unsigned long long>(e.look), SidName(e.look) ? SidName(e.look) : "?");
+        if ((e.flags & kNrPicked) && !(g_nrHost.have && (g_nrHost.e.flags & kNrPicked)))
+            TO1_LOG("[nr] the host picked encounter %u (finished %u): task %016llX / %016llX, layout %llu, faction %llu\n", e.index, e.depth,
+                static_cast<unsigned long long>(e.field[0]), static_cast<unsigned long long>(e.field[1]),
+                static_cast<unsigned long long>(e.field[5]), static_cast<unsigned long long>(e.field[6]));
         g_nrHostSeed.store(e.seed, std::memory_order_relaxed);
-        g_nrHost.character = e.character; g_nrHost.look = e.look; g_nrHost.inHub = e.inHub != 0; g_nrHost.at = g_clock;
-        const int n = (std::min)(static_cast<int>(e.trapCount), 4);
-        if (n > 0 && (e.pickTask != g_nrHost.pickTask || n != g_nrHost.trapCount)) {
-            memcpy(g_nrHost.trap, e.trap, sizeof(uint32_t) * 2 * n);
-            char buf[160]; size_t at = 0; buf[0] = 0;
-            for (int i = 0; i < n; ++i) at += snprintf(buf + at, sizeof(buf) - at, " (%u, %u)", g_nrHost.trap[i][0], g_nrHost.trap[i][1]);
-            TO1_LOG("[nr] the host's map table set the trapdoor values%s for encounter %016llX\n", buf, static_cast<unsigned long long>(e.pickTask));
-        }
-        if (n > 0) { g_nrHost.pickTask = e.pickTask; g_nrHost.trapCount = n; }
+        g_nrHost.e = e; g_nrHost.have = true; g_nrHost.at = g_clock;
     }
 
     bool SceneWithin(float secs) { return g_sceneNow || g_clock - g_lastSceneEndAt < secs; }

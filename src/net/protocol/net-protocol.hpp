@@ -10,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 77;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT, 72 CoopCutsceneEvent.late + NEVT_COOP_OBJMOVE, 73 NEVT_COOP_CUTSKIP, 74 CoopObjMoveEvent.home, 75 NEVT_COOP_RIDE, 76 kCoopWhereNoReturn + NEVT_COOP_NRRUN, 77 CoopNrRunEvent.pickTask / trapdoor values
+constexpr uint16_t kProtocolVersion = 78;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT, 72 CoopCutsceneEvent.late + NEVT_COOP_OBJMOVE, 73 NEVT_COOP_CUTSKIP, 74 CoopObjMoveEvent.home, 75 NEVT_COOP_RIDE, 76 kCoopWhereNoReturn + NEVT_COOP_NRRUN, 77 CoopNrRunEvent.pickTask / trapdoor values, 78 CoopNrRunEvent: the picked encounter, run progress, wave countdown
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -190,7 +190,7 @@ enum NetEventType : uint8_t {
     NEVT_COOP_OBJMOVE,       // CoopObjMoveEvent      -- co-op: both ways, an object our player pushes (a dumpster) is here now
     NEVT_COOP_CUTSKIP,       // NetSid64              -- co-op: both ways, our player skipped this cutscene
     NEVT_COOP_RIDE,          // CoopRideEvent         -- co-op: both ways, 15/s while our player rides a vehicle / a rail mover moves
-    NEVT_COOP_NRRUN,         // CoopNrRunEvent        -- co-op: host -> partner, every 2 s in No Return: the host's run
+    NEVT_COOP_NRRUN,         // CoopNrRunEvent        -- co-op: host -> partner, twice a second in No Return: the host's run
 };
 
 // M3.99 (cutscene step 3): a cutscene started in the sender's game. `cin` = the cinematic's
@@ -253,11 +253,23 @@ static_assert(sizeof(CoopRideEvent) == 53, "CoopRideEvent layout");
 // M3.123 (protocol 76): the host's No Return run -- rogue-get-primary-seed (a new run with the
 // same seed and character has the same board, vendors and waves: NR seed test), the character
 // (rogue-get-player-character) and its look, and whether the host is in the hideout
-// M3.133: pickTask + trap: the set-trapdoor-level(a, b) calls the host's map table made when it
-// started pickTask (the encounter reads them after the load; without them its waves get the level's
-// default faction). trap holds trapCount pairs of u32 (a, b), little endian.
-struct CoopNrRunEvent { uint32_t seed; uint32_t character; NetSid64 look; uint8_t inHub; NetSid64 pickTask; uint8_t trapCount; uint8_t trap[32]; };
-static_assert(sizeof(CoopNrRunEvent) == 58, "CoopNrRunEvent layout");
+// M3.134 (protocol 78): also where the host is in the run, the encounter it picked and its waves.
+//  index / depth / completed: the stats encounter-index, encounter-depth, completed-encounters.
+//  field / fieldType: the picked encounter's data from the run (kNrKeys in coop.cpp; type 0 = not
+//  there), skulls: its modifiers. Both only while kNrPicked.
+//  mode (0 none, else kNrModes index + 1), phase, wave, countdown (seconds): the mode's manager.
+constexpr int kNrFields = 8;
+constexpr int kNrSkulls = 4;
+constexpr uint8_t kNrInHub = 0x01, kNrPicked = 0x02, kNrRunEnded = 0x04;
+constexpr uint8_t kNrPhaseNone = 0, kNrPhasePrep = 1, kNrPhaseWave = 2, kNrPhaseRecovery = 3, kNrPhaseDone = 4;
+struct CoopNrRunEvent {
+    uint32_t seed; uint32_t character; NetSid64 look;
+    uint8_t  flags; uint8_t index; uint8_t depth; uint32_t completed;
+    uint8_t  fieldType[kNrFields]; NetSid64 field[kNrFields];
+    uint8_t  skullCount; NetSid64 skulls[kNrSkulls];
+    uint8_t  mode; uint8_t phase; uint8_t wave; int16_t countdown;
+};
+static_assert(sizeof(CoopNrRunEvent) == 133, "CoopNrRunEvent layout");
 
 // Late-join world state, sent by the host every 10 s in chunks that fit the 200 B event cap.
 constexpr int kCoopSidsPerEvent = 24;       // 1 + 24 * 8 = 193 B

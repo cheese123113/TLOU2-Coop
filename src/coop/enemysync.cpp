@@ -1772,6 +1772,20 @@ namespace coop::enemies {
         g_sentSeen = false;
         g_spawnTries.clear();
         g_nextReconcile = 0.0f;
+        g_nrIn.clear(); g_nrOut.clear(); g_hostOnlySince.clear();   // M3.134: pairs of the last encounter
+    }
+
+    int RemoveAll()
+    {
+        int n = 0;
+        for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+            if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
+            ENTITY::KILL_ENTITY(npc);
+            g_known[npc] = { 0.0f, true };                 // not reported as our own kill
+            g_followers.erase(npc);
+            ++n;
+        }
+        return n;
     }
 
     void Tick(float dt)
