@@ -64,6 +64,7 @@ namespace coop {
             bool localEnemyAi = true;           // M3.80 default (M3.78: option): enemies=local, the joined player's enemies keep their own AI
             bool cutscenePull = true;           // M3.99 cutscene_pull=0: a cutscene the friend starts does not move us there
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
+            bool nrSelfTest = false;            // test only: nr_selftest=1 (M3.135, TickNrSelfTest)
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
         Config g_cfg;
@@ -150,6 +151,7 @@ namespace coop {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
                 }
+                else if (key == "nr_selftest")            g_cfg.nrSelfTest = (val == "1");
                 else if (key == "nr_seed")                g_cfg.nrSeed = static_cast<uint32_t>(strtoul(val.c_str(), nullptr, 16));
                 else if (key == "spawner") {
                     size_t start = 0;
@@ -1560,6 +1562,174 @@ namespace coop {
         // taken back to the host's part.
         constexpr float kAheadWait = 25.0f;
 
+        // ---- M3.135: joining a No Return run (user: "work on joining"). M3.134 test: the partner was
+        // already in the hideout with a run of its own when it connected; it had to quit to the menu
+        // and start a new run by hand, 100 s in which the host's encounter had begun. Now:
+        //  - on the No Return menu page: the game's own "start a new run" step runs with the host's
+        //    character and (seed hook) the host's seed -- the menu's OK button calls the same function.
+        //    Never from the page before it: the No Return button switches the game's mode, which loads
+        //    the No Return save. (Solo test: started one page too early, the campaign's opening loaded
+        //    instead, and the unlocks were not loaded yet.)
+        //  - in the hideout with a run where nothing is done yet: the run manager's own
+        //    "generate-run" state builds the run again, with the host's seed, on the spot;
+        //  - a run with progress is never thrown away unasked: F8 does it.
+        constexpr uint32_t kRvaNewRunStep = 0xFD9A00;      // void(int step); 9 = start it
+        constexpr uint32_t kRvaRunInProgress = 0x104C530;  // bool(): the "you still have a run" check of that menu
+        constexpr uint32_t kRvaNewRunMode = 0x4144614;     // int: 0 standard, 1 custom, 2 daily
+        constexpr uint32_t kRvaGetMenuMode = 0x1C8FD40;    // int*(int* out): the game's mode now
+        constexpr uint32_t kRvaModeNoReturn = 0x38020B0;   // int constant the menu compares it with (2)
+        struct NrJoin {
+            uint32_t startedSeed = 0;                      // the host's run we started from the menu by ourselves (once)
+            uint32_t regenSeed = 0; int regenTries = 0;
+            float startedAt = -1000.0f, regenAt = -1000.0f, menuSince = -1.0f, noteAt = -1000.0f;
+            StringId64 page = 0;
+            bool offer = false;                            // "press F8" is on offer
+            bool want = false;                             // ... and F8 was pressed
+            uint32_t joinedKey = 0;                        // the host's encounter we were in (never followed twice)
+        } g_nrJoin;
+
+        bool NrMenuStartReady()
+        {
+            static int s_state = -1;
+            if (s_state >= 0) return s_state == 1;
+            static const uint8_t kStep[24] = { 0x48, 0x89, 0x5C, 0x24, 0x08, 0x48, 0x89, 0x74, 0x24, 0x10, 0x48, 0x89, 0x7C, 0x24, 0x18, 0x55,
+                0x48, 0x8D, 0xAC, 0x24, 0xE0, 0xFC, 0xFF, 0xFF };
+            static const uint8_t kProg[9] = { 0x40, 0x53, 0x48, 0x83, 0xEC, 0x20, 0x0F, 0xB6, 0x1D };
+            static const uint8_t kMode[12] = { 0x8B, 0x05, 0xCA, 0x0B, 0x71, 0x07, 0x89, 0x01, 0x48, 0x8B, 0xC1, 0xC3 };
+            const uintptr_t a = g_base + kRvaNewRunStep, b = g_base + kRvaRunInProgress, c = g_base + kRvaGetMenuMode;
+            const bool ok = Readable(a, sizeof(kStep)) && memcmp(reinterpret_cast<const void*>(a), kStep, sizeof(kStep)) == 0
+                && Readable(b, sizeof(kProg)) && memcmp(reinterpret_cast<const void*>(b), kProg, sizeof(kProg)) == 0
+                && Readable(c, sizeof(kMode)) && memcmp(reinterpret_cast<const void*>(c), kMode, sizeof(kMode)) == 0
+                && *reinterpret_cast<const int*>(g_base + kRvaModeNoReturn) == 2
+                && InExeCode(ScriptFunctionSlot(SID("rogue-menu-set-player-character")));
+            s_state = ok ? 1 : 0;
+            TO1_LOG("[nr] starting the run from the menu: %s\n", ok ? "ready" : "OFF (other game build)");
+            return ok;
+        }
+        bool NrRunInProgress() { return reinterpret_cast<bool(__fastcall*)()>(g_base + kRvaRunInProgress)(); }
+
+        // The game is in No Return (its own save loaded), not in the campaign or on the first menu page.
+        bool NrModeOn()
+        {
+            int mode = -1;
+            reinterpret_cast<int*(__fastcall*)(int*)>(g_base + kRvaGetMenuMode)(&mode);
+            return mode == *reinterpret_cast<const int*>(g_base + kRvaModeNoReturn);
+        }
+
+        // The two hideouts: Abby's people live in the aquarium, Ellie's in the theater.
+        StringId64 NrHubTask(uint32_t character)
+        {
+            switch (character) {
+            case 1: case 4: case 6: case 8: case 9: case 10: return SID("t2r-aquarium-hub");
+            default: return SID("t2r-theater-hub");
+            }
+        }
+
+        bool NrStartRun(const CoopNrRunEvent& h, const char* why)
+        {
+            if (h.character > 11 || !NrMenuStartReady() || !NrModeOn()) return false;
+            g_nrJoin.startedAt = g_clock;
+            g_nrJoin.startedSeed = h.seed;
+            g_nrJoin.joinedKey = 0;
+            g_nrJoin.menuSince = -1.0f;
+            TO1_LOG("[nr] join: starting the host's run here (%s): seed %08X, character %u, look %016llX\n", why, h.seed, h.character,
+                static_cast<unsigned long long>(h.look));
+            Flash("Joining your friend's No Return run...");
+            DC::Call<"rogue-menu-set-player-character">(static_cast<uint64_t>(h.character), static_cast<uint64_t>(h.look));
+            *reinterpret_cast<volatile uint32_t*>(g_base + kRvaNewRunMode) = 0;
+            if (!ENTITY::DOES_EXIST(SID("player"))) { g_closeMenuAfterLoad = true; g_menuLoadPlayerSince = -1.0f; }
+            reinterpret_cast<void(__fastcall*)(int)>(g_base + kRvaNewRunStep)(9);
+            return true;
+        }
+
+        // A menu page a run may be started from: No Return's own pages.
+        bool NrStartPage(StringId64 page)
+        {
+            static constexpr StringId64 kPages[] = { SID("canvas.menuRoot.main.menu/page-rogue"),
+                SID("canvas.menuRoot.main.menu/page-new-run"), SID("canvas.menuRoot.main.menu/page-new-run-difficulty"),
+                SID("canvas.menuRoot.main.t2r-menu-character-select/t2r-character-select") };
+            for (StringId64 p : kPages) if (p == page) return true;
+            return false;
+        }
+
+        // Not in No Return: on the main menu the host's run starts by itself.
+        void NrJoinFromMenu(const CoopNrRunEvent& h, bool hostOn, bool hasPlayer)
+        {
+            NrJoin& j = g_nrJoin;
+            const StringId64 page = hasPlayer ? 0 : MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main);
+            if (page != j.page) {
+                j.page = page;
+                j.menuSince = page ? g_clock : -1.0f;
+                if (page) TO1_LOG("[nr] join: menu page %016llX \"%s\"%s, No Return mode %s\n", static_cast<unsigned long long>(page),
+                    SidName(page) ? SidName(page) : "?", NrStartPage(page) ? "" : " (not one to start from)",
+                    !NrMenuStartReady() ? "?" : NrModeOn() ? "on" : "off");
+            }
+            const bool note = g_clock - j.noteAt > 20.0f;
+            if (hasPlayer) {
+                if (note) { j.noteAt = g_clock; Flash("Your friend plays No Return - go to the main menu and click No Return, the rest happens by itself"); }
+                return;
+            }
+            if (!hostOn || g_clock - j.startedAt < 90.0f) return;   // (loading)
+            if (j.menuSince < 0.0f || g_clock - j.menuSince < 2.0f) return;
+            if (!NrStartPage(page) || (NrMenuStartReady() && !NrModeOn())) {
+                if (note) { j.noteAt = g_clock; Flash("Your friend plays No Return - click No Return in the menu, the rest happens by itself"); }
+                return;
+            }
+            if (!NrReady() || !NrMenuStartReady()) {
+                if (note) { j.noteAt = g_clock; Flash("Your friend plays No Return - start a NEW No Return run (it becomes your friend's run)"); }
+                return;
+            }
+            const int done = NrRunInProgress() ? NrStat(SID("encounter-depth")) : 0;
+            if (j.want || (done <= 0 && j.startedSeed != h.seed)) {
+                const bool asked = j.want;
+                j.want = false;
+                NrStartRun(h, asked ? "F8" : "from the main menu");
+                return;
+            }
+            j.offer = true;
+            if (!note) return;
+            j.noteAt = g_clock;
+            static char s_msg[200];
+            if (done > 0 && static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">()) == h.seed)
+                Flash("Your run with your friend is saved - continue it in the No Return menu (or press F8 to join with a new one)");
+            else if (done > 0) {
+                snprintf(s_msg, sizeof(s_msg), "You have a No Return run of your own (%d done) - press F8 to give it up and join your friend's", done);
+                Flash(s_msg);
+            }
+            else Flash("Press F8 to go back into your friend's run");
+            TO1_LOG("[nr] join: waiting for F8 (our saved run: %d encounter(s) done)\n", done);
+        }
+
+        // In the hideout with another run than the host's: make it the host's.
+        void NrJoinFromHideout(const CoopNrRunEvent& h, bool hostOn, const TaskId& cur, StringId64 state)
+        {
+            NrJoin& j = g_nrJoin;
+            if (!hostOn || state != SID("respite") || g_clock - g_where.playerSince < 3.0f || g_clock - j.regenAt < 10.0f
+                || g_clock - j.startedAt < 10.0f || g_cutscenePlaying.load(std::memory_order_relaxed)
+                || !(DC::Call<"rogue-player-in-hub?">() & 0xFF)) return;
+            const int done = NrStat(SID("encounter-depth"));
+            if (j.regenSeed != h.seed) { j.regenSeed = h.seed; j.regenTries = 0; }
+            if (j.want || (done <= 0 && j.regenTries < 2)) {
+                j.want = false;
+                ++j.regenTries;
+                j.regenAt = g_clock;
+                j.joinedKey = 0;
+                // the host's hideout is the other one: only a new start gets us there
+                if (NrHubTask(h.character) != cur.task && NrStartRun(h, "the host's hideout is the other one")) return;
+                TO1_LOG("[nr] join: our own run (%d done) -> building the host's run here, seed %08X (try %d)\n", done, h.seed, j.regenTries);
+                Flash("Switching to your friend's run...");
+                DC::Call<"force-state-change">(kNrEnc, SID("generate-run"));
+                return;
+            }
+            j.offer = true;
+            if (g_clock - j.noteAt < 20.0f) return;
+            j.noteAt = g_clock;
+            static char s_msg[200];
+            snprintf(s_msg, sizeof(s_msg), "This is your own run (%d done) - press F8 to give it up and join your friend's", done);
+            Flash(s_msg);
+            TO1_LOG("[nr] join: our own run has %d encounter(s) done -> waiting for F8\n", done);
+        }
+
         // ---- M3.123: No Return co-op (user: "work on no return"). The host plays No Return: the
         // partner plays its own run with the host's seed, follows each encounter the host picks
         // (M3.134: through the game's own pick event, see the run manager above) and is placed next
@@ -1567,38 +1737,27 @@ namespace coop {
         // host's task is never loaded with task-play-debug! (it starts an encounter outside the run).
         void TickWhereNoReturn(bool hasPlayer, bool haveTask, const TaskId& cur)
         {
-            static float s_noteAt = -100.0f, s_seedNoteAt = -100.0f, s_noPlayerSince = -1.0f;
             static StringId64 s_hostTaskNoted = 0;
             static int s_runState = -1;                    // 0 another run, 1 the host's run (logged on change)
-            static char s_msg[200];
             g_where.forceReload = false;                   // never a task load in No Return
             g_where.joinReload = false;
             g_where.loadIssued = false;
+            g_nrJoin.offer = false;
+            if (!g_nrHost.have) return;
             const CoopNrRunEvent& h = g_nrHost.e;
-            const char* look = SidName(h.look);
-            // Not in No Return: say what to do -- also on the main menu, where there is no player
-            // (a loading screen has none either, so only after 10 s without one).
-            if (hasPlayer) s_noPlayerSince = -1.0f;
-            else if (s_noPlayerSince < 0.0f) s_noPlayerSince = g_clock;
-            const bool atMenu = !hasPlayer && g_clock - s_noPlayerSince > 10.0f;
-            if ((hasPlayer && haveTask) || atMenu) {
-                if (CurrentWorld() != SID("world-rogue")) {
-                    g_where.placed = false;
-                    if (g_clock - s_noteAt > 20.0f) {
-                        s_noteAt = g_clock;
-                        snprintf(s_msg, sizeof(s_msg), "Your friend plays No Return - go to No Return and start a NEW run%s%s (it becomes your friend's run)",
-                            look ? " as " : "", look ? look : "");
-                        TO1_LOG("[nr] the host plays No Return, we are not in it -> told the player to start a new run (host character %u, look %s)\n",
-                            h.character, look ? look : "?");
-                        Flash(s_msg);
-                    }
-                    return;
-                }
+            const bool fresh = g_clock - g_nrHost.at < 3.0f;
+            const bool hostOn = fresh && !(h.flags & kNrRunEnded);
+            if (hasPlayer ? haveTask && CurrentWorld() != SID("world-rogue") : CurrentWorld() != SID("world-rogue") || g_nrJoin.menuSince >= 0.0f
+                || MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main) != 0) {
+                g_where.placed = false;
+                if (hasPlayer || MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main)) s_runState = -1;   // (not on a loading screen)
+                NrJoinFromMenu(h, hostOn, hasPlayer);
+                return;
             }
-            if (!hasPlayer || !haveTask || !g_nrHost.have) return;
+            g_nrJoin.menuSince = -1.0f; g_nrJoin.page = 0;
+            if (!hasPlayer || !haveTask) return;
             NrPlaceChanged(cur);
             const bool hub = cur.node == SID("t2r-hub-proto");
-            const bool fresh = g_clock - g_nrHost.at < 3.0f;
             // our run against the host's
             const uint32_t ours = static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">());
             const uint32_t ourChar = static_cast<uint32_t>(DC::Call<"rogue-get-player-character">());
@@ -1608,12 +1767,6 @@ namespace coop {
                 TO1_LOG("[nr] our run: seed %08X character %u | host's run: seed %08X character %u -> %s\n", ours, ourChar, h.seed,
                     h.character, runState ? "the same run" : "another run");
                 if (runState) Flash("You are on your friend's run - your friend picks the encounters, you follow");
-            }
-            if (!runState && hub && g_clock - s_seedNoteAt > 30.0f) {
-                s_seedNoteAt = g_clock;
-                snprintf(s_msg, sizeof(s_msg), "This is not your friend's run - leave it and start a NEW run%s%s while joined",
-                    look ? " as " : "", look ? look : "");
-                Flash(s_msg);
             }
             const bool same = cur.node == g_where.w.node && cur.task == g_where.w.task;
             if (g_where.w.task != s_hostTaskNoted) {
@@ -1626,7 +1779,7 @@ namespace coop {
 
             if (NrReady()) {
                 static StringId64 s_state = 0;             // our run manager's state (logged on change)
-                static uint32_t s_joinedKey = 0;           // the host's encounter we were in (never followed twice)
+                uint32_t& s_joinedKey = g_nrJoin.joinedKey;
                 static uint32_t s_triedKey = 0;
                 static int s_joinedIndex = -1, s_tries = 0;
                 static float s_triedAt = -100.0f, s_hostDoneAt = -1.0f;
@@ -1642,6 +1795,9 @@ namespace coop {
                     s_joinedKey = key; s_joinedIndex = h.index; s_hostDoneAt = -1.0f;
                     TO1_LOG("[nr] we are in the host's encounter %u, inside the run\n", h.index);
                 }
+
+                if (runState) g_nrJoin.want = false;
+                if (hub && !runState) NrJoinFromHideout(h, hostOn, cur, state);   // M3.135
 
                 // The host picked: do the same pick here, at once (the host is still fading out).
                 if (picked && hub && runState && state == SID("respite") && s_joinedKey != key
@@ -1693,7 +1849,7 @@ namespace coop {
                 const bool ended = fresh && (h.flags & kNrRunEnded);
                 if (ended && !s_endNoted) {
                     TO1_LOG("[nr] the host's run is over\n");
-                    Flash("Your friend's run is over - when they start a new one, start a NEW run too");
+                    Flash("Your friend's run is over - go to the No Return menu, you join their next run from there");
                 }
                 if (fresh) s_endNoted = ended;
             }
@@ -1713,6 +1869,85 @@ namespace coop {
                 TO1_LOG("[nr] same place as the host -> placed next to them at %.1f %.1f %.1f\n", p.x, p.y, p.z);
                 Flash("You are next to your friend");
             }
+        }
+
+        // ---------------------------------------------------------------- nr_selftest (testing, M3.135)
+        // nr_selftest=1 in tlou2-coop.ini: on the main menu, alone, the No Return joining code runs
+        // against a made-up host: (1) a run starts from the menu, (2) the host's seed changes -> the
+        // run is built again in the hideout, (3) the host has a character of the other hideout,
+        // (4) the host picks encounter 0. Saving is off for that game session.
+        void NrLogRun(const char* what)
+        {
+            const uint64_t run = NrManagerRun();
+            const int n = run && run != ~0ull ? static_cast<int>(DC::Call<"darray-count">(run)) : 0;
+            TO1_LOG("[test] %s: seed %08X, character %u, %d encounters\n", what, static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">()),
+                static_cast<uint32_t>(DC::Call<"rogue-get-player-character">()), n);
+            for (int i = 0; i < n && i < 12; ++i) {
+                const uint64_t enc = NrEncounterAt(run, i);
+                if (!enc) continue;
+                uint64_t f[kNrFields] = {};
+                for (int k = 0; k < kNrFields; ++k) f[k] = NrUnbox(DC::Call<"ddict-get">(enc, kNrKeys[k])).v;
+                TO1_LOG("[test]   %d: task %016llX/%016llX seed %08llX layout %llu faction %llu\n", i, static_cast<unsigned long long>(f[0]),
+                    static_cast<unsigned long long>(f[1]), static_cast<unsigned long long>(f[4]), static_cast<unsigned long long>(f[5]),
+                    static_cast<unsigned long long>(f[6]));
+            }
+        }
+
+        void TickNrSelfTest()
+        {
+            if (!g_cfg.nrSelfTest || net::session::IsRunning()) return;
+            static int s_step = 0;
+            static float s_okSince = -1.0f;
+            static uintptr_t s_proc = 0;
+            constexpr uint32_t kSeeds[] = { 0x2F9015E0, 0x2F901638, 0x2F9015E0, 0x2F9015E0 };
+            if (s_step >= 5) return;
+            g_testBlockSaves = true;
+            const int i = (std::min)(s_step, 3);
+            g_cfg.nrSeed = kSeeds[i];                      // what the seed hook does while joined
+            const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
+            if ((proc != 0) != (s_proc != 0)) { g_where.playerSince = proc ? g_clock : -1.0f; g_where.placed = false; }
+            s_proc = proc;
+            g_where.playerProc = proc;
+            CoopNrRunEvent& e = g_nrHost.e;
+            g_nrHost.have = true; g_nrHost.at = g_clock;
+            e.seed = kSeeds[i];
+            e.character = s_step >= 2 ? 1 : 0;
+            e.look = 0;
+            e.flags = s_step >= 3 ? kNrPicked : kNrInHub;
+            g_where.have = true;
+            g_where.w.flags |= kCoopWhereNoReturn;
+            g_where.w.node = SID("t2r-hub-proto");
+            g_where.w.task = NrHubTask(e.character);
+            if (proc) {
+                const Vector3 p = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+                g_where.w.pos[0] = p.x - 1.2f; g_where.w.pos[1] = p.y; g_where.w.pos[2] = p.z;
+                g_where.w.rot[3] = 1.0f;
+            }
+            TaskId cur;
+            const bool haveTask = proc && CurrentTask(cur);
+            const bool rogue = haveTask && CurrentWorld() == SID("world-rogue");
+            const StringId64 state = rogue ? static_cast<StringId64>(DC::Call<"get-script-state">(kNrEnc)) : 0;
+            if (s_step == 3 && rogue && !e.fieldType[0]) {
+                if (const uint64_t enc = NrEncounterAt(NrManagerRun(), 0))
+                    for (int k = 0; k < kNrFields; ++k) {
+                        const NrBox b = NrUnbox(DC::Call<"ddict-get">(enc, kNrKeys[k]));
+                        e.fieldType[k] = b.type; e.field[k] = b.v;
+                    }
+            }
+            TickWhereNoReturn(proc != 0, haveTask, cur);
+            const bool ok = s_step == 3
+                ? rogue && state == SID("encounter") && cur.node != SID("t2r-hub-proto")
+                : rogue && state == SID("respite") && cur.task == g_where.w.task
+                    && static_cast<uint32_t>(DC::Call<"rogue-get-primary-seed">()) == e.seed;
+            if (!ok) { s_okSince = -1.0f; return; }
+            if (s_okSince < 0.0f) { s_okSince = g_clock; return; }
+            if (g_clock - s_okSince < 12.0f) return;
+            s_okSince = -1.0f;
+            static const char* kDone[] = { "step 1, started from the menu", "step 2, built again in the hideout",
+                "step 3, the other hideout", "step 4, inside encounter 0" };
+            NrLogRun(kDone[s_step]);
+            Flash(kDone[s_step]);
+            if (++s_step == 4) { s_step = 5; g_where = WhereState{}; g_nrHost = NrHost{}; g_cfg.nrSeed = 0; TO1_LOG("[test] nr_selftest: all steps done\n"); }
         }
 
         void TickWhereClient()
@@ -3179,6 +3414,7 @@ namespace coop {
             coop::world::Reset();
             coop::audio::Reset();
             g_where = WhereState{};
+            g_nrHost = NrHost{}; g_nrHostSeed.store(0); g_nrJoin = NrJoin{};   // M3.135: the next session joins from scratch
             g_hostFriendlyFire = false;
             if (g_guestOwnDifficulty >= 0) {                // put our own difficulty back
                 if (ENTITY::DOES_EXIST(SID("player"))) DC::Call<"set-difficulty">(static_cast<uint64_t>(g_guestOwnDifficulty));
@@ -4852,7 +5088,10 @@ namespace coop {
                 else
                     StartSession(Want::Host);
             }
-            if (Pressed(VK_F8)) StartSession(Want::Join);
+            if (Pressed(VK_F8)) {
+                if (g_nrJoin.offer && net::session::IsRunning() && !net::session::IsHost()) { g_nrJoin.want = true; TO1_LOG("[nr] join: F8 -> the host's run\n"); }   // M3.135
+                else StartSession(Want::Join);
+            }
             if (Pressed(VK_F2)) SetAiIgnore(!g_aiIgnore);   // testing: enemies ignore you
             if (Pressed(VK_F6)) {
                 // Shift+F6 (solo test): the nearest enemy takes a "partner melee hit" from the F10
@@ -4981,6 +5220,7 @@ namespace coop {
         LobbyTick();
         coop::world::Tick(TIME::GET_DELTA_TIME());
         TickWhereHost();
+        TickNrSelfTest();
         TickWhereClient();
         TickGuestLife();
         TickJoinStealth();

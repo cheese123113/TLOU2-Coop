@@ -148,15 +148,19 @@ A missing `enemies` line counts as `local`.
   checkpoint once the host is through (since M3.121, testing).
 - **Thrown molotovs and bombs:** not thrown again on the other player's screen (a replayed molotov
   froze the game in M3.121); the damage they do still syncs. Bricks and bottles are still shown.
-- **No Return (early, testing since M3.123):** when the host plays No Return, the joined player starts
-  a new run while joined and gets the host's run (same seed). The host picks the encounters: when
+- **No Return (early, testing since M3.123):** when the host plays No Return, the joined player gets
+  the host's run (same seed). Join from the main menu and click No Return: the run starts by itself,
+  with the host's character (since M3.135). A joined player already in the hideout with a run where
+  nothing is done yet gets the host's run on the spot. A run with progress is never replaced by
+  itself: F8 does it, and F8 on the No Return menu also brings you back after dying or quitting.
+  The host picks the encounters: when
   they pick one on the board, the joined player waiting in the hideout is taken into the same one at
   the same moment, with the host's enemy faction, layout, modifiers and wave strength, even when the
   two boards differ (since M3.134, testing; if that fails, pick the same encounter on your board).
   The countdowns to the waves follow the host's, and when the host finishes the encounter the joined
   player's ends too. When you are both in the hideout or the same encounter you are put next to each
   other and the enemies sync. If a player dies, that player's run is over, as in the normal game; a
-  joined player can start a new run and follows the host again from the next encounter.
+  joined player gets back in with F8 on the No Return menu (a new run, since M3.135, testing).
   The joined player's run saves normally (since M3.124); campaign saves stay off while joined.
   Enemies that have different names in the two games are paired across the whole wave, closest
   first, and the joined player's enemies are moved to the host's spots (since M3.131). A wave enemy
