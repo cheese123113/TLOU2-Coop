@@ -1570,6 +1570,9 @@ namespace coop {
         //    Never from the page before it: the No Return button switches the game's mode, which loads
         //    the No Return save. (Solo test: started one page too early, the campaign's opening loaded
         //    instead, and the unlocks were not loaded yet.)
+        //  - on the main menu before that (M3.136, user: "if he presses join in the menu it loads him
+        //    into the hideout"): the mod sends the menu the No Return button's own event, so its own
+        //    checks and questions still run, and the No Return page comes up by itself;
         //  - in the hideout with a run where nothing is done yet: the run manager's own
         //    "generate-run" state builds the run again, with the host's seed, on the spot;
         //  - a run with progress is never thrown away unasked: F8 does it.
@@ -1578,6 +1581,9 @@ namespace coop {
         constexpr uint32_t kRvaNewRunMode = 0x4144614;     // int: 0 standard, 1 custom, 2 daily
         constexpr uint32_t kRvaGetMenuMode = 0x1C8FD40;    // int*(int* out): the game's mode now
         constexpr uint32_t kRvaModeNoReturn = 0x38020B0;   // int constant the menu compares it with (2)
+        constexpr uint32_t kRvaGetMainMenu = 0xFEADD0;     // MainMenu*(): null when it is not up
+        constexpr uint32_t kRvaMainMenuVtbl = 0x2D5FFD0;   // its class...
+        constexpr uint32_t kRvaMainMenuEvent = 0xFE0E90;   // ...and its slot 0x70: void(menu, event*), [event] = name
         struct NrJoin {
             uint32_t startedSeed = 0;                      // the host's run we started from the menu by ourselves (once)
             uint32_t regenSeed = 0; int regenTries = 0;
@@ -1585,6 +1591,8 @@ namespace coop {
             StringId64 page = 0;
             bool offer = false;                            // "press F8" is on offer
             bool want = false;                             // ... and F8 was pressed
+            float pressedAt = -1000.0f;                    // we pressed the menu's No Return button
+            uint32_t pressedSeed = 0;                      // ... by ourselves for this run of the host (once)
             uint32_t joinedKey = 0;                        // the host's encounter we were in (never followed twice)
         } g_nrJoin;
 
@@ -1614,6 +1622,23 @@ namespace coop {
             int mode = -1;
             reinterpret_cast<int*(__fastcall*)(int*)>(g_base + kRvaGetMenuMode)(&mode);
             return mode == *reinterpret_cast<const int*>(g_base + kRvaModeNoReturn);
+        }
+
+        // What a click on the main menu's No Return button does.
+        bool NrPressNoReturn()
+        {
+            static const uint8_t kEvent[15] = { 0x48, 0x89, 0x5C, 0x24, 0x18, 0x55, 0x56, 0x57, 0x41, 0x54, 0x41, 0x55, 0x41, 0x56, 0x41 };
+            static const uint8_t kGet[5] = { 0x48, 0x83, 0xEC, 0x28, 0xE8 };
+            const uintptr_t get = g_base + kRvaGetMainMenu, ev = g_base + kRvaMainMenuEvent;
+            if (!Readable(get, sizeof(kGet)) || memcmp(reinterpret_cast<const void*>(get), kGet, sizeof(kGet)) != 0
+                || !Readable(ev, sizeof(kEvent)) || memcmp(reinterpret_cast<const void*>(ev), kEvent, sizeof(kEvent)) != 0) return false;
+            const uintptr_t menu = reinterpret_cast<uintptr_t(__fastcall*)()>(get)();
+            if (!menu || !Readable(menu, 8) || *reinterpret_cast<const uintptr_t*>(menu) != g_base + kRvaMainMenuVtbl
+                || *reinterpret_cast<const uintptr_t*>(g_base + kRvaMainMenuVtbl + 0x70) != ev) return false;
+            alignas(16) uint64_t event[64] = {};           // name, arguments (none), count at +0x128
+            event[0] = SID("buttonRogue");
+            reinterpret_cast<void(__fastcall*)(uintptr_t, void*)>(ev)(menu, event);
+            return true;
         }
 
         // The two hideouts: Abby's people live in the aquarium, Ellie's in the theater.
@@ -1666,11 +1691,31 @@ namespace coop {
             }
             const bool note = g_clock - j.noteAt > 20.0f;
             if (hasPlayer) {
-                if (note) { j.noteAt = g_clock; Flash("Your friend plays No Return - go to the main menu and click No Return, the rest happens by itself"); }
+                if (note) { j.noteAt = g_clock; Flash("Your friend plays No Return - go to the main menu, the rest happens by itself"); }
                 return;
             }
             if (!hostOn || g_clock - j.startedAt < 90.0f) return;   // (loading)
             if (j.menuSince < 0.0f || g_clock - j.menuSince < 2.0f) return;
+            // M3.136: the main menu: press No Return for them, once per run of the host, or on F8.
+            if (page == SID("canvas.menuRoot.main.menu/page-game-select") && NrReady() && NrMenuStartReady()
+                && g_clock - j.pressedAt > 15.0f) {
+                if (j.want || (j.startedSeed != h.seed && j.pressedSeed != h.seed)) {
+                    const bool asked = j.want;
+                    j.want = false;                        // (a saved run with progress is asked about on the next page)
+                    j.pressedAt = g_clock; j.pressedSeed = h.seed;
+                    j.noteAt = g_clock;
+                    Flash("Joining your friend's No Return run...");
+                    const bool ok = NrPressNoReturn();
+                    TO1_LOG("[nr] join: No Return button (%s): %s\n", asked ? "F8" : "by itself", ok ? "pressed" : "NOT possible, the player clicks it");
+                    if (!ok) { j.noteAt = -1000.0f; j.pressedAt = -1000.0f; }
+                    return;
+                }
+                if (j.startedSeed == h.seed) {             // back from the host's run (died, quit)
+                    j.offer = true;
+                    if (note) { j.noteAt = g_clock; Flash("Press F8 to go back into your friend's run"); }
+                    return;
+                }
+            }
             if (!NrStartPage(page) || (NrMenuStartReady() && !NrModeOn())) {
                 if (note) { j.noteAt = g_clock; Flash("Your friend plays No Return - click No Return in the menu, the rest happens by itself"); }
                 return;
@@ -1680,9 +1725,10 @@ namespace coop {
                 return;
             }
             const int done = NrRunInProgress() ? NrStat(SID("encounter-depth")) : 0;
-            if (j.want || (done <= 0 && j.startedSeed != h.seed)) {
+            if (j.want || (done <= 0 && (j.startedSeed != h.seed || g_clock - j.pressedAt < 30.0f))) {
                 const bool asked = j.want;
                 j.want = false;
+                j.pressedAt = -1000.0f;
                 NrStartRun(h, asked ? "F8" : "from the main menu");
                 return;
             }
@@ -1756,6 +1802,7 @@ namespace coop {
             }
             g_nrJoin.menuSince = -1.0f; g_nrJoin.page = 0;
             if (!hasPlayer || !haveTask) return;
+            if (g_clock - g_nrJoin.startedAt > 15.0f) g_nrJoin.startedAt = -1000.0f;   // arrived: a quit to the menu may start again at once
             NrPlaceChanged(cur);
             const bool hub = cur.node == SID("t2r-hub-proto");
             // our run against the host's
