@@ -65,6 +65,7 @@ namespace coop {
             bool enemyAnim = true;              // M3.137 enemy_anim=0: the joined player's enemies never show the host's animation
             bool cutscenePull = true;           // M3.99 cutscene_pull=0: a cutscene the friend starts does not move us there
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
+            bool menuTest = false;             // test only: menu_selftest=1 opens the co-op menu on the main menu and steps through its pages
             int nrSelfTest = 0;                 // test only: nr_selftest=1 (M3.135, TickNrSelfTest), 2 = only the encounter + enemy test
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
@@ -155,6 +156,7 @@ namespace coop {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
                 }
+                else if (key == "menu_selftest")          g_cfg.menuTest = atoi(val.c_str()) != 0;
                 else if (key == "nr_selftest")            g_cfg.nrSelfTest = atoi(val.c_str());
                 else if (key == "nr_seed")                g_cfg.nrSeed = static_cast<uint32_t>(strtoul(val.c_str(), nullptr, 16));
                 else if (key == "spawner") {
@@ -4359,23 +4361,43 @@ namespace coop {
             // M3.84: box colours are given as seen on screen; Rect converts them (the engine
             // brightens rectangle colours like linear values -- M3.83 screenshot: the dark panel
             // came out mid grey, the teal pale mint). Text colours are used as they are.
-            constexpr uint32_t kDim      = _rgba(0, 0, 0, 160);
-            constexpr uint32_t kPanel    = _rgba(24, 27, 32, 246);
-            constexpr uint32_t kHeader   = _rgba(32, 36, 42, 255);
-            constexpr uint32_t kLine     = _rgba(70, 76, 86, 255);
-            constexpr uint32_t kAccent   = _rgba(40, 150, 118, 255);
-            constexpr uint32_t kAccentHi = _rgba(54, 172, 138, 255);
-            constexpr uint32_t kText     = _rgba(240, 242, 245, 255);   // text colours: as they are
-            constexpr uint32_t kSub      = _rgba(196, 202, 210, 255);
-            constexpr uint32_t kFaint    = _rgba(168, 175, 184, 255);
-            constexpr uint32_t kBtn      = _rgba(46, 51, 59, 255);
-            constexpr uint32_t kBtnHi    = _rgba(62, 68, 78, 255);
-            constexpr uint32_t kDanger   = _rgba(170, 58, 58, 255);
-            constexpr uint32_t kDangerHi = _rgba(196, 74, 74, 255);
-            constexpr uint32_t kDark     = _rgba(240, 242, 245, 255);   // (was dark text on teal: now white)
-            constexpr uint32_t kOk       = _rgba(96, 214, 172, 255);    // status colours (dot + chip text)
-            constexpr uint32_t kWait     = _rgba(240, 192, 100, 255);
-            constexpr uint32_t kOff      = _rgba(170, 176, 184, 255);
+            // M3.138: like the game's own menus -- off-white on near-black, a grey bar with a
+            // bright edge under the pointer, colour only for states (connected, waiting, leaving). The
+            // text stays light on the bar: the engine draws a dark outline round it (dark text smears).
+            constexpr uint32_t kText     = _rgba(236, 233, 226, 255);
+            constexpr uint32_t kSub      = _rgba(178, 175, 168, 255);
+            constexpr uint32_t kFaint    = _rgba(128, 126, 121, 255);
+            constexpr uint32_t kInk      = _rgba(255, 253, 247, 255);   // text on the bar
+            constexpr uint32_t kInkSub   = _rgba(222, 218, 208, 255);
+            constexpr uint32_t kBar      = _rgba(88, 84, 76, 255);
+            constexpr uint32_t kEdge     = _rgba(232, 227, 214, 255);
+            constexpr uint32_t kDangerBar= _rgba(150, 44, 38, 255);
+            constexpr uint32_t kLine     = _rgba(255, 255, 255, 38);
+            constexpr uint32_t kRow      = _rgba(255, 255, 255, 13);
+            constexpr uint32_t kOk       = _rgba(134, 196, 128, 255);
+            constexpr uint32_t kWait     = _rgba(222, 176, 92, 255);
+            constexpr uint32_t kOff      = _rgba(140, 138, 132, 255);
+
+            uint32_t Mix(uint32_t a, uint32_t b, float t)
+            {
+                uint32_t r = 0;
+                for (int s = 0; s < 32; s += 8) {
+                    const float x = static_cast<float>((a >> s) & 0xFF), y = static_cast<float>((b >> s) & 0xFF);
+                    r |= static_cast<uint32_t>(x + (y - x) * t + 0.5f) << s;
+                }
+                return r;
+            }
+            float g_fade = 1.0f;                               // the whole menu while it opens (0..1)
+            float g_dt = 0.016f;                               // real time: the game clock stops while paused
+            uint32_t Fade(uint32_t c) { return (c & 0x00FFFFFFu) | (static_cast<uint32_t>(((c >> 24) & 0xFF) * g_fade + 0.5f) << 24); }
+            // the light bar eases in and out per row (key = its place on screen)
+            float Ease(float x, float y, bool on)
+            {
+                static std::unordered_map<int, float> s_v;
+                float& v = s_v[static_cast<int>(x) * 1000 + static_cast<int>(y)];
+                v += ((on ? 1.0f : 0.0f) - v) * (1.0f - std::exp(-(on ? 26.0f : 14.0f) * g_dt));
+                return v;
+            }
 
             uint32_t Lin(uint32_t c)
             {
@@ -4385,7 +4407,7 @@ namespace coop {
             void Rect(float x, float y, float w, float h, uint32_t c)
             {
                 const float k = 1280.0f / g_uiW;               // M3.116: text space -> the rectangles' 1280 space
-                DebugDrawCommon::DrawRectangle(x * k, y, (x + w) * k, y + h, Lin(c));
+                DebugDrawCommon::DrawRectangle(x * k, y, (x + w) * k, y + h, Lin(Fade(c)));
             }
             void Frame(float x, float y, float w, float h, uint32_t c)
             {
@@ -4394,29 +4416,44 @@ namespace coop {
             }
             bool Hover(float x, float y, float w, float h) { return g_mx >= x && g_mx < x + w && g_my >= y && g_my < y + h; }
             vec2 Size(const char* s, float sz) { return DebugDrawCommon::GetTextWidthHeight(s, sz); }
-            void Text(float x, float y, float sz, uint32_t c, const char* s) { DebugDrawCommon::DrawTextPrintV(x, y, sz, c, "%s", s); }
+            void Text(float x, float y, float sz, uint32_t c, const char* s) { DebugDrawCommon::DrawTextPrintV(x, y, sz, Fade(c), "%s", s); }
             void TextMid(float x, float y, float w, float h, float sz, uint32_t c, const char* s)
             {
                 const vec2 t = Size(s, sz);
                 Text(x + (w - t.x) * 0.5f, y + (h - t.y) * 0.5f, sz, c, s);
             }
-            // a button; true when clicked
-            bool Button(float x, float y, float w, float h, const char* label, int style, bool enabled = true)
+            // one line of a list: label, a smaller line under it, something at the right end.
+            // True when clicked. style 1 = leaves / stops something (red bar).
+            bool Item(float x, float y, float w, float h, const char* label, const char* desc, const char* right, int style = 0, bool enabled = true)
             {
                 const bool hov = enabled && Hover(x, y, w, h);
-                uint32_t bg = style == 1 ? (hov ? kAccentHi : kAccent) : style == 2 ? (hov ? kDangerHi : kDanger) : (hov ? kBtnHi : kBtn);
-                if (!enabled) bg = _rgba(32, 35, 40, 255);
-                Rect(x, y, w, h, bg);
-                if (style == 0) Frame(x, y, w, h, kLine);
-                TextMid(x, y, w, h, 0.7f, !enabled ? kFaint : style == 1 ? kDark : kText, label);
+                const float e = Ease(x, y, hov);
+                Rect(x, y, w, h, kRow);
+                if (e > 0.01f) Rect(x, y, w, h, Mix(style == 1 ? (kDangerBar & 0x00FFFFFFu) : (kBar & 0x00FFFFFFu), style == 1 ? kDangerBar : kBar, e));
+                if (e > 0.01f) Rect(x, y, 3.0f, h, Mix(kEdge & 0x00FFFFFFu, kEdge, e));
+                const uint32_t ink = style == 1 ? kText : kInk, ink2 = style == 1 ? kText : kInkSub;
+                const float tx = x + 20.0f + 4.0f * e;
+                const vec2 tl = Size(label, 0.78f);
+                if (desc && desc[0]) {
+                    Text(tx, y + h * 0.5f - tl.y - 0.5f, 0.78f, !enabled ? kFaint : Mix(kText, ink, e), label);
+                    Text(tx, y + h * 0.5f + 3.0f, 0.6f, !enabled ? kFaint : Mix(kSub, ink2, e), desc);
+                }
+                else Text(tx, y + (h - tl.y) * 0.5f, 0.78f, !enabled ? kFaint : Mix(kText, ink, e), label);
+                if (right && right[0]) {
+                    const vec2 tr = Size(right, 0.68f);
+                    Text(x + w - 20.0f - tr.x, y + (h - tr.y) * 0.5f, 0.68f, !enabled ? kFaint : Mix(kSub, ink, e), right);
+                }
                 return hov && g_mClick;
             }
-            // an on / off switch drawn at the right end of a row
-            void Switch(float x, float y, bool on, bool hov, bool enabled)
+            // a key and what it does; returns the width used
+            float Key(float x, float y, const char* key, const char* what)
             {
-                const uint32_t track = !enabled ? _rgba(36, 39, 44, 255) : on ? (hov ? kAccentHi : kAccent) : (hov ? _rgba(70, 76, 85, 255) : _rgba(58, 63, 71, 255));
-                Rect(x, y, 44.0f, 22.0f, track);
-                Rect(on ? x + 24.0f : x + 2.0f, y + 2.0f, 18.0f, 18.0f, enabled ? _rgba(245, 247, 250, 255) : kFaint);
+                const vec2 k = Size(key, 0.56f), t = Size(what, 0.6f);
+                const float kw = k.x + 16.0f;
+                Rect(x, y, kw, 22.0f, _rgba(255, 255, 255, 34));
+                TextMid(x, y, kw, 22.0f, 0.56f, kText, key);
+                Text(x + kw + 9.0f, y + (22.0f - t.y) * 0.5f, 0.6f, kSub, what);
+                return kw + 9.0f + t.x;
             }
             // our pointer: an arrow from 1-px rows, dark outline under a white body
             void Pointer(float x, float y)
@@ -4449,8 +4486,8 @@ namespace coop {
             const vec2 t = ui::Size(g_flash, 0.62f);
             UpdateUiWidth();
             const float w = t.x + 48.0f, h = 34.0f, x = (g_uiW - w) * 0.5f, y = 26.0f;
-            ui::Rect(x, y, w, h, _rgba(24, 27, 32, static_cast<uint32_t>(235 * a)));
-            ui::Rect(x, y, 3.0f, h, _rgba(40, 150, 118, static_cast<uint32_t>(255 * a)));
+            ui::Rect(x, y, w, h, _rgba(12, 12, 12, static_cast<uint32_t>(225 * a)));
+            ui::Rect(x, y, 2.0f, h, _rgba(226, 222, 212, static_cast<uint32_t>(255 * a)));
             ui::Text(x + 26.0f, y + (h - t.y) * 0.5f, 0.62f, _rgba(240, 242, 245, static_cast<uint32_t>(255 * a)), g_flash);
         }
 
@@ -4487,14 +4524,14 @@ namespace coop {
             UpdateUiWidth();
             const float x = g_uiW - 24.0f - w + slide, y = 720.0f - 24.0f - h;
             ui::Rect(x + 3.0f, y + 4.0f, w, h, A(_rgba(0, 0, 0, 90)));                 // shadow
-            ui::Rect(x, y, w, h, A(_rgba(24, 27, 32, 240)));
-            ui::Rect(x, y, 3.0f, h, A(_rgba(40, 150, 118, 255)));                       // accent edge
+            ui::Rect(x, y, w, h, A(_rgba(12, 12, 12, 230)));
+            ui::Rect(x, y, 2.0f, h, A(_rgba(226, 222, 212, 255)));                      // light edge
             float cx = x + 22.0f;
             const float ty = y + (h - sp.y) * 0.5f;
             ui::Text(cx, ty, sz, A(_rgba(240, 242, 245, 255)), pre);
             cx += sp.x + gap;
-            ui::Rect(cx, y + 10.0f, kw, h - 20.0f, A(_rgba(58, 64, 74, 255)));        // key cap
-            ui::Rect(cx, y + h - 12.0f, kw, 2.0f, A(_rgba(36, 40, 47, 255)));
+            ui::Rect(cx, y + 10.0f, kw, h - 20.0f, A(_rgba(62, 61, 58, 255)));        // key cap
+            ui::Rect(cx, y + h - 12.0f, kw, 2.0f, A(_rgba(38, 37, 35, 255)));
             ui::Text(cx + 10.0f, y + (h - sk.y) * 0.5f - 1.0f, 0.58f, A(_rgba(240, 242, 245, 255)), key);
             cx += kw + gap;
             ui::Text(cx, ty, sz, A(_rgba(196, 202, 210, 255)), post);
@@ -4576,28 +4613,22 @@ namespace coop {
         void DrawJoinList(float x, float y, float w)
         {
             using namespace ui;
-            if (Button(x, y, 84.0f, 30.0f, "Back", 0)) { g_menuJoinList = false; g_browsing = false; return; }
-            Text(x + 100.0f, y + 6.0f, 0.78f, kText, "Friends hosting");
+            if (Item(x, y, w, 40.0f, "Back", nullptr, nullptr)) { g_menuJoinList = false; g_browsing = false; AUDIO::PLAY_SOUND(SID("sfx-change")); return; }
             if (!net::steam::Available()) {
-                Text(x, y + 56.0f, 0.62f, kSub, "Steam is not available.");
-                Text(x, y + 80.0f, 0.58f, kFaint, "For LAN play, set join_ip in tlou2-coop.ini.");
+                Text(x + 20.0f, y + 62.0f, 0.68f, kText, "Steam is not available");
+                Text(x + 20.0f, y + 86.0f, 0.6f, kSub, "For LAN play, set join_ip in tlou2-coop.ini.");
                 return;
             }
             static std::vector<uint64_t> s_inGame;
             static float s_nextFriends = 0.0f;
             if (g_clock >= s_nextFriends) { s_nextFriends = g_clock + 2.0f; s_inGame.clear(); net::steam::FriendsInThisGame(s_inGame); }
 
-            float ry = y + 48.0f;
-            const float rh = 52.0f;
+            float ry = y + 52.0f;
+            const float rh = 60.0f;
             int rows = 0;
             for (const HostSeen& h : g_hostsSeen) {
                 if (rows >= 5) break;
-                const bool hov = Hover(x, ry, w, rh - 6.0f);
-                Rect(x, ry, w, rh - 6.0f, hov ? kBtnHi : kBtn);
-                Rect(x, ry, 3.0f, rh - 6.0f, kAccent);
-                Text(x + 18.0f, ry + 6.0f, 0.72f, kText, net::steam::FriendName(h.id));
-                Text(x + 18.0f, ry + 26.0f, 0.56f, kOk, "Hosting");
-                if (Button(x + w - 118.0f, ry + 7.0f, 106.0f, 32.0f, "Join", 1)) {
+                if (Item(x, ry, w, rh - 6.0f, net::steam::FriendName(h.id), "Hosting a game", "Join")) {
                     const uint64_t id = h.id;
                     g_menuPending = [id] { CloseMenu(); g_joinTarget = id; StartSession(Want::Join); };
                 }
@@ -4610,9 +4641,7 @@ namespace coop {
                 bool hosting = false;
                 for (const HostSeen& h : g_hostsSeen) if (h.id == f) hosting = true;
                 if (hosting) continue;
-                Rect(x, ry, w, rh - 6.0f, _rgba(32, 35, 41, 255));
-                Text(x + 18.0f, ry + 6.0f, 0.72f, kFaint, net::steam::FriendName(f));
-                Text(x + 18.0f, ry + 26.0f, 0.56f, kFaint, "Playing, not hosting");
+                Item(x, ry, w, rh - 6.0f, net::steam::FriendName(f), "Playing, not hosting", nullptr, 0, false);
                 ry += rh;
                 ++rows;
             }
@@ -4620,8 +4649,8 @@ namespace coop {
                 static const char* dots[4] = { "", ".", "..", "..." };
                 char m[96];
                 snprintf(m, sizeof(m), "Looking for friends who are hosting%s", dots[static_cast<int>(g_clock * 2.0f) & 3]);
-                Text(x, ry + 6.0f, 0.62f, kSub, m);
-                Text(x, ry + 28.0f, 0.58f, kFaint, s_inGame.empty() ? "None of your Steam friends are playing TLOU2 right now."
+                Text(x + 20.0f, ry + 12.0f, 0.68f, kText, m);
+                Text(x + 20.0f, ry + 36.0f, 0.6f, kSub, s_inGame.empty() ? "None of your Steam friends are playing TLOU2 right now."
                                                                     : "Ask your friend to press Insert and pick Host a game.");
             }
         }
@@ -4633,7 +4662,11 @@ namespace coop {
             g_menuJoinList = false;
             uint32_t sc = kOff;
             const char* status = MenuStatusText(sc);
-            Text(x, y, 0.95f, kText, status);
+            {
+                const vec2 ts = Size(status, 1.0f);
+                Rect(x, y + ts.y * 0.5f - 4.0f, 8.0f, 8.0f, sc);
+                Text(x + 20.0f, y, 1.0f, kText, status);
+            }
             char sub[160] = "";
             if (net::session::IsConnected()) {
                 for (NetPlayer& p : NetPlayers::Remotes()) {
@@ -4648,22 +4681,23 @@ namespace coop {
                 snprintf(sub, sizeof(sub), "Host to let a Steam friend join you, or join a friend who is hosting.");
             else if (net::session::IsHost())
                 snprintf(sub, sizeof(sub), "Your friend opens this menu and picks Join, or presses F8.");
-            Text(x, y + 30.0f, 0.6f, kSub, sub);
+            Text(x + 20.0f, y + 32.0f, 0.62f, kSub, sub);
 
-            float by = y + 72.0f;
-            const float bw = (w - 16.0f) * 0.5f, bh = 46.0f;
+            float by = y + 74.0f;
+            const float bh = 62.0f, step = 68.0f;
             if (!net::session::IsRunning() && !g_searching) {
-                if (Button(x, by, bw, bh, "Host a game", 1)) g_menuPending = [] { CloseMenu(); StartSession(Want::Host); };
-                if (Button(x + bw + 16.0f, by, bw, bh, "Join a friend", 0)) {
+                if (Item(x, by, w, bh, "Host a game", "A Steam friend joins you where you are now.", nullptr)) g_menuPending = [] { CloseMenu(); StartSession(Want::Host); };
+                by += step;
+                if (Item(x, by, w, bh, "Join a friend", "See which of your friends are hosting.", nullptr)) {
                     if (!g_cfg.joinIp.empty()) g_menuPending = [] { CloseMenu(); StartSession(Want::Join); };   // LAN: join_ip
                     else { g_menuJoinList = true; g_browsing = true; g_nextBrowseQuery = 0.0f; AUDIO::PLAY_SOUND(SID("sfx-change")); }
                 }
-                Text(x, by + bh + 8.0f, 0.58f, kFaint, "Your own save is never touched while you are in a friend's game.");
+                Text(x + 20.0f, by + bh + 12.0f, 0.6f, kFaint, "Your own save is never touched while you are in a friend's game.");
+                by += 24.0f;
             }
             else {
                 const char* label = (g_searching && !net::session::IsRunning()) ? "Stop looking"
                                   : net::session::IsHost() ? "Stop hosting" : "Leave the game";
-                if (Button(x, by, bw, bh, label, 2)) g_menuPending = [] { CloseMenu(); StopSession(); };
                 // M3.116: "Go to <friend>" -- right behind them. Only in the same story part (another
                 // part's map is not loaded here), not during a cutscene, and with a fresh position.
                 if (net::session::IsConnected()) {
@@ -4678,7 +4712,7 @@ namespace coop {
                         why = "Your friend is in another part of the story";
                     char go[64];
                     snprintf(go, sizeof(go), "Go to %s", fr ? fr->DisplayName() : "friend");
-                    if (Button(x + bw + 16.0f, by, bw, bh, go, 1, why == nullptr) && !why && fr) {
+                    if (Item(x, by, w, bh, go, why ? why : "Puts you right behind your friend.", nullptr, 0, why == nullptr) && !why && fr) {
                         const PlayerNetState st = fr->State();
                         g_menuPending = [st] {
                             CloseMenu();
@@ -4692,19 +4726,17 @@ namespace coop {
                             Flash("Moved to your friend");
                         };
                     }
-                    Text(x + bw + 16.0f, by + bh + 8.0f, 0.58f, kFaint, why ? why : "Puts you right behind your friend.");
+                    by += step;
                 }
-                else {
-                    Text(x + bw + 16.0f, by + 8.0f, 0.6f, kFaint, "You keep playing on your own");
-                    Text(x + bw + 16.0f, by + 24.0f, 0.6f, kFaint, "after the session ends.");
-                }
+                if (Item(x, by, w, bh, label, net::session::IsHost() ? "Your friend is sent back; you keep playing on your own." : "You keep playing on your own.", nullptr, 1))
+                    g_menuPending = [] { CloseMenu(); StopSession(); };
             }
 
             // update strip
-            by += bh + 48.0f;
+            by += bh + 26.0f;
             const coop::update::State us = coop::update::GetState();
             Rect(x, by, w, 1.0f, kLine);
-            by += 16.0f;
+            by += 12.0f;
             char upd[128];
             switch (us) {
             case coop::update::State::Available:   snprintf(upd, sizeof(upd), "Update %s is available", coop::update::LatestName()); break;
@@ -4715,8 +4747,8 @@ namespace coop {
             case coop::update::State::UpToDate:    snprintf(upd, sizeof(upd), "You have the newest build (%s)", coop::version::kName); break;
             default:                               snprintf(upd, sizeof(upd), "Update check is off"); break;
             }
-            Text(x, by + 12.0f, 0.62f, us == coop::update::State::Available ? kWait : kSub, upd);
-            if (us == coop::update::State::Available && Button(x + w - 150.0f, by, 150.0f, 38.0f, "Install", 1))
+            if (us != coop::update::State::Available) Text(x + 20.0f, by + 4.0f, 0.6f, kFaint, upd);
+            else if (Item(x, by, w, 52.0f, upd, "The game restarts by itself when it is installed.", "Install"))
                 g_menuPending = [] {
                     CloseMenu();
                     coop::update::StartDownload();
@@ -4737,15 +4769,10 @@ namespace coop {
                 { "Check for updates",   "Ask GitHub for a newer build when the game starts.",                 &g_cfg.updateCheck,  "update_check" },
                 { "God mode (testing)",  "You take no damage. This session only.",                             &g_cfg.godMode,      nullptr },
             };
-            const float rh = 44.0f;
+            const float rh = 54.0f;
             float ry = y;
             for (const Row& r : rows) {
-                const bool hov = Hover(x - 10.0f, ry, w + 20.0f, rh);
-                if (hov) Rect(x - 10.0f, ry, w + 20.0f, rh, _rgba(255, 255, 255, 10));
-                Text(x, ry + 5.0f, 0.68f, kText, r.label);
-                Text(x, ry + 24.0f, 0.56f, kSub, r.desc);
-                Switch(x + w - 44.0f, ry + 11.0f, *r.value, hov, true);
-                if (hov && g_mClick) {
+                if (Item(x, ry, w, rh - 4.0f, r.label, r.desc, *r.value ? "On" : "Off")) {
                     *r.value = !*r.value;
                     if (r.key) SaveSetting(r.key, *r.value ? "1" : "0");
                     TO1_LOG("[menu] %s %s\n", r.label, *r.value ? "on" : "off");
@@ -4755,21 +4782,11 @@ namespace coop {
             }
             // enemies: two choices; not while joined to someone (the copies would be stuck)
             const bool locked = net::session::IsRunning() && !net::session::IsHost();
-            Text(x, ry + 5.0f, 0.68f, locked ? kFaint : kText, "Enemies when you join");
-            Text(x, ry + 24.0f, 0.56f, kSub, locked ? "Change it outside a friend's game." : "Copy host is unfinished.");
-            const float sw = 112.0f, sx = x + w - sw * 2.0f;
-            const char* names[2] = { "Own AI", "Copy host" };
-            for (int i = 0; i < 2; ++i) {
-                const bool sel = (i == 0) == g_cfg.localEnemyAi;
-                const float bx = sx + i * sw;
-                const bool hov = !locked && Hover(bx, ry + 8.0f, sw, 28.0f);
-                Rect(bx, ry + 8.0f, sw, 28.0f, sel ? (locked ? _rgba(52, 70, 64, 255) : kAccent) : (hov ? kBtnHi : kBtn));
-                TextMid(bx, ry + 8.0f, sw, 28.0f, 0.58f, sel ? kDark : (locked ? kFaint : kText), names[i]);
-                if (hov && g_mClick && !sel) {
-                    g_cfg.localEnemyAi = (i == 0);
-                    SaveSetting("enemies", g_cfg.localEnemyAi ? "local" : "host");
-                    AUDIO::PLAY_SOUND(SID("sfx-change"));
-                }
+            if (Item(x, ry, w, rh - 4.0f, "Enemies when you join", locked ? "Change it outside a friend's game." : "Copy host is unfinished.",
+                    g_cfg.localEnemyAi ? "Own AI" : "Copy host", 0, !locked)) {
+                g_cfg.localEnemyAi = !g_cfg.localEnemyAi;
+                SaveSetting("enemies", g_cfg.localEnemyAi ? "local" : "host");
+                AUDIO::PLAY_SOUND(SID("sfx-change"));
             }
         }
 
@@ -4777,22 +4794,18 @@ namespace coop {
         {
             using namespace ui;
             (void)w;
-            Text(x, y, 0.85f, kText, "TLOU2 Campaign Co-op");
+            Text(x, y, 1.0f, kText, "TLOU2 Campaign Co-op");
             char v[96]; snprintf(v, sizeof(v), "Version %s  -  test build, expect bugs", coop::version::kName);
-            Text(x, y + 28.0f, 0.6f, kSub, v);
-            Text(x, y + 48.0f, 0.6f, kSub, "Built on Twelve Weeks by Kellie and contributors (GPL-3.0).");
-            Text(x, y + 68.0f, 0.6f, kSub, "github.com/cheese123113/TLOU2-Coop");
+            Text(x, y + 34.0f, 0.62f, kSub, v);
+            Text(x, y + 56.0f, 0.62f, kSub, "Built on Twelve Weeks by Kellie and contributors (GPL-3.0).");
+            Text(x, y + 78.0f, 0.62f, kSub, "github.com/cheese123113/TLOU2-Coop");
             const char* keys[][2] = {
                 { "Insert", "this menu" }, { "F7", "host" }, { "F8", "join a hosting friend" },
                 { "F6", "leave" }, { "F4", "install an update" }, { "F3", "god mode (testing)" },
             };
-            float ky = y + 108.0f;
-            for (const auto& k : keys) {
-                Rect(x, ky, 64.0f, 24.0f, kBtn);
-                TextMid(x, ky, 64.0f, 24.0f, 0.55f, kText, k[0]);
-                Text(x + 78.0f, ky + 4.0f, 0.58f, kSub, k[1]);
-                ky += 32.0f;
-            }
+            float ky = y + 126.0f;
+            Rect(x, ky - 14.0f, w, 1.0f, kLine);
+            for (const auto& k : keys) { Key(x, ky + 4.0f, k[0], k[1]); ky += 34.0f; }
         }
 
         // ---------------------------------------------------------------- cutscene hold (M3.105)
@@ -5012,6 +5025,10 @@ namespace coop {
                     s_escStep = 0;
                 }
             }
+            // menu_selftest=1 (testing, M3.138): opened on the main menu, the pointer moved and clicked
+            // by the script below, so the look can be checked without anyone's mouse
+            static ULONGLONG s_mt = 0;
+            if (g_cfg.menuTest && !s_mt && MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main) && g_clock > 14.0f) { s_mt = GetTickCount64(); OpenMenu(); }
             if (!g_menuOpen.load()) return;
 
             // M3.91: opened in game, on our own (not in a co-op session: the partner's game keeps
@@ -5044,57 +5061,81 @@ namespace coop {
                 g_mDown = down;
             }
             else g_mClick = false;
+            if (s_mt) {
+                struct S { float at, x, y; bool click; const char* what; };       // x, y: in the text space, on a 16:9 screen
+                static const S steps[] = {
+                    { 0.0f, 700, 280, false, "session, over Host" }, { 5.0f, 150, 248, true, "Settings" },
+                    { 6.0f, 700, 255, true, "name tag off" }, { 11.0f, 700, 255, true, "name tag on" },
+                    { 12.0f, 150, 298, true, "About" }, { 17.0f, 150, 198, true, "Session" },
+                    { 18.0f, 700, 345, true, "Join a friend" }, { 21.0f, 700, 195, true, "Back" }, { 22.0f, 700, 280, false, "looks like searching" }, { 27.0f, 700, 280, false, "end" },
+                };
+                static int s_i = -1;
+                g_mClick = false;
+                const float mt = (GetTickCount64() - s_mt) / 1000.0f;
+                if (s_i + 1 < static_cast<int>(std::size(steps)) && mt >= steps[s_i + 1].at) {
+                    ++s_i;
+                    g_mClick = steps[s_i].click;
+                    TO1_LOG("[menu] self-test: %s (screen %.0f wide)\n", steps[s_i].what, g_uiW);
+                }
+                if (s_i >= 0) { g_mx = steps[s_i].x; g_my = steps[s_i].y; }
+            }
 
             using namespace ui;
-            const float W = 620.0f, H = 500.0f, X = (g_uiW - W) * 0.5f, Y = (720.0f - H) * 0.5f;
-            Rect(0.0f, 0.0f, g_uiW, 720.0f, TIME::IS_GAME_PAUSED() ? _rgba(0, 0, 0, 225) : kDim);   // M3.93: darker over the game's pause menu
-            Rect(X + 4.0f, Y + 6.0f, W, H, _rgba(0, 0, 0, 90));          // soft shadow
-            Rect(X, Y, W, H, kPanel);
-            Rect(X, Y, W, 64.0f, kHeader);
-            Rect(X, Y, W, 3.0f, kAccent);
-            Frame(X, Y, W, H, kLine);
-
-            // header: title, version, status chip, close button
-            Text(X + 28.0f, Y + 18.0f, 1.05f, kText, "CO-OP");
-            const float tw = Size("CO-OP", 1.05f).x;
-            Text(X + 28.0f + tw + 10.0f, Y + 27.0f, 0.6f, kFaint, coop::version::kName);
+            // M3.138: full screen like the game's own menus: dark towards the left, the pages as a
+            // list down the left side, the open page next to it, the keys at the bottom.
             {
-                uint32_t sc = kOff;
-                const char* s = MenuStatusText(sc);
-                const char* chip = sc == kOk ? "CONNECTED" : sc == kWait ? (net::session::IsHost() ? "HOSTING" : "WAITING") : "OFFLINE";
-                const float cw = Size(chip, 0.58f).x + 30.0f, cx = X + W - 60.0f - cw;
-                Rect(cx, Y + 20.0f, cw, 24.0f, _rgba(255, 255, 255, 12));
-                Rect(cx + 10.0f, Y + 29.0f, 7.0f, 7.0f, sc);
-                Text(cx + 22.0f, Y + 25.0f, 0.58f, sc, chip);
-                (void)s;
+                static ULONGLONG s_last = 0;
+                static float s_open = 0.0f;
+                const ULONGLONG now = GetTickCount64();
+                if (now - s_last > 250) s_open = 0.0f;             // just opened
+                g_dt = (std::min)((now - s_last) / 1000.0f, 0.1f);
+                s_last = now;
+                s_open = (std::min)(s_open + g_dt / 0.18f, 1.0f);
+                g_fade = s_open;
             }
-            if (Button(X + W - 46.0f, Y + 18.0f, 28.0f, 28.0f, "x", 0)) g_menuPending = [] { CloseMenu(); };
+            const bool overPause = TIME::IS_GAME_PAUSED();         // (the game's pause menu is under ours)
+            Rect(0.0f, 0.0f, g_uiW, 720.0f, _rgba(0, 0, 0, overPause ? 226 : 120));
+            for (int i = 0; i < 128; ++i)                          // (32 steps showed as stripes)
+                Rect(g_uiW * i / 128.0f, 0.0f, g_uiW / 128.0f, 720.0f, _rgba(0, 0, 0, static_cast<uint32_t>(190.0f * (1.0f - i / 128.0f))));
 
-            // tabs
+            const float X = g_uiW * 0.075f, navW = 210.0f, cx = X + navW + 56.0f, cw = (std::min)(600.0f, g_uiW - cx - X), top = 176.0f;
+            Text(X, 74.0f, 1.9f, kText, "CO-OP");
+            Text(X + 2.0f, 74.0f + Size("CO-OP", 1.9f).y + 4.0f, 0.6f, kFaint, coop::version::kName);
+
             const char* tabs[3] = { "Session", "Settings", "About" };
-            float tx = X + 28.0f;
             for (int i = 0; i < 3; ++i) {
-                const vec2 ts = Size(tabs[i], 0.68f);
-                const bool hov = Hover(tx - 8.0f, Y + 72.0f, ts.x + 16.0f, 34.0f);
-                Text(tx, Y + 80.0f, 0.68f, i == g_menuTab ? kText : (hov ? _rgba(200, 205, 212, 255) : kSub), tabs[i]);
-                if (i == g_menuTab) Rect(tx, Y + 104.0f, ts.x, 2.0f, kAccent);
-                if (hov && g_mClick && i != g_menuTab) { g_menuTab = i; g_menuJoinList = false; g_browsing = false; AUDIO::PLAY_SOUND(SID("sfx-change")); }
-                tx += ts.x + 34.0f;
+                const float ty = top + i * 50.0f;
+                const bool sel = i == g_menuTab, hov = Hover(X, ty, navW, 44.0f);
+                const float e = Ease(X, ty, sel);
+                if (hov && !sel) Rect(X, ty, navW, 44.0f, _rgba(255, 255, 255, 24));
+                if (e > 0.01f) { Rect(X, ty, navW, 44.0f, Mix(kBar & 0x00FFFFFFu, kBar, e)); Rect(X, ty, 3.0f, 44.0f, Mix(kEdge & 0x00FFFFFFu, kEdge, e)); }
+                const vec2 ts = Size(tabs[i], 0.86f);
+                Text(X + 18.0f, ty + (44.0f - ts.y) * 0.5f, 0.86f, Mix(hov ? kText : kSub, kInk, e), tabs[i]);
+                if (hov && g_mClick && !sel) { g_menuTab = i; g_menuJoinList = false; g_browsing = false; AUDIO::PLAY_SOUND(SID("sfx-change")); }
             }
-            Rect(X, Y + 106.0f, W, 1.0f, kLine);
+            Rect(cx - 28.0f, top, 1.0f, 440.0f, kLine);
+            if (g_menuTab == 0) {
+                const bool was = g_searching;
+                if (s_mt && GetTickCount64() - s_mt > 22000 && GetTickCount64() - s_mt < 27000) g_searching = true;   // (self-test: only how it looks)
+                DrawMenuSession(cx, top, cw);
+                g_searching = was;
+            }
+            else if (g_menuTab == 1) DrawMenuSettings(cx, top, cw);
+            else DrawMenuAbout(cx, top, cw);
 
-            // page
-            const float cx = X + 28.0f, cy = Y + 128.0f, cw = W - 56.0f;
-            if (g_menuTab == 0) DrawMenuSession(cx, cy, cw);
-            else if (g_menuTab == 1) DrawMenuSettings(cx, cy, cw);
-            else DrawMenuAbout(cx, cy, cw);
-
-            // footer
-            Rect(X, Y + H - 40.0f, W, 1.0f, kLine);
-            Text(X + 28.0f, Y + H - 28.0f, 0.58f, kFaint, "Insert or Esc closes this menu");
-            Text(X + W - 28.0f - Size("Settings are saved to tlou2-coop.ini", 0.58f).x, Y + H - 28.0f, 0.58f, kFaint, "Settings are saved to tlou2-coop.ini");
+            Rect(X, 652.0f, g_uiW - X * 2.0f, 1.0f, kLine);
+            {
+                float kx = X;
+                kx += Key(kx, 664.0f, "Click", "Select") + 28.0f;
+                Key(kx, 664.0f, "Esc", "Close");
+                if (g_menuTab == 1) {
+                    const char* n = "Saved to tlou2-coop.ini";
+                    Text(g_uiW - X - Size(n, 0.6f).x, 664.0f + (22.0f - Size(n, 0.6f).y) * 0.5f, 0.6f, kFaint, n);
+                }
+            }
 
             Pointer(g_mx, g_my);
+            g_fade = 1.0f;                                         // (toasts and hints draw with the same helpers)
 
             if (g_menuPending) { auto f = std::move(g_menuPending); g_menuPending = nullptr; f(); }
         }
