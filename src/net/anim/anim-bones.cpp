@@ -33,8 +33,8 @@ namespace {
     uintptr_t SkeletonOf(uintptr_t obj)
     {
         const uintptr_t ad = San(obj) ? Rd<uintptr_t>(obj + 0x1C0) : 0;
-        const uintptr_t skel = San(ad) ? Rd<uintptr_t>(ad + 0x28) : 0;
-        return San(skel) ? skel : 0;
+        const uintptr_t skel = San(ad) && !(ad & 7) ? Rd<uintptr_t>(ad + 0x28) : 0;
+        return San(skel) && !(skel & 7) ? skel : 0;       // (an odd address = the object was moved or freed meanwhile)
     }
 
     const std::vector<uint32_t>* Names(uintptr_t obj, uint32_t* id)
@@ -139,6 +139,22 @@ void NetBonesTick(float dt)
 }
 
 void NetBonesLoopback(bool on) { g_loopback = on; }
+
+// Self-test: the pointers of the M3.138 crash (an enemy's object replaced under us), and one that
+// looks fine but is not mapped. Returning at all is the pass.
+bool NetBonesBadPointerTest()
+{
+    alignas(16) static uint8_t obj[0x200] = {}, ad[0x40] = {};
+    *reinterpret_cast<uintptr_t*>(obj + 0x1C0) = reinterpret_cast<uintptr_t>(ad);
+    bool ok = true;
+    for (const uintptr_t bad : { uintptr_t(0x296469), uintptr_t(0x296468), uintptr_t(0x7FFFFFFF0000) }) {
+        *reinterpret_cast<uintptr_t*>(ad + 0x28) = bad;
+        if (NetPoseSkeleton(reinterpret_cast<uintptr_t>(obj))) ok = false;
+        uint32_t v = 0;
+        if (SafeRW(bad, &v, sizeof v, false)) ok = false;
+    }
+    return ok;
+}
 
 // A new session: the names must go out again. What we know of the partner's skeletons stays (the
 // ids and joints are the game's own, the same on every PC).

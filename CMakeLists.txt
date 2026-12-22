@@ -154,7 +154,10 @@ target_compile_definitions(tlou-ii-mp PRIVATE
     $<$<CONFIG:TO1Debug>:TO1_DEBUG>
     $<$<CONFIG:TO1Release>:TO1_RELEASE>)
 
+# /EHa, not CMake's default /EHsc: with /EHsc clang-cl drops a __try around plain memory reads, so none
+# of the mod's "skip it when the pointer is bad" guards did anything (M3.138 crash in anim-bones.cpp).
 target_compile_options(tlou-ii-mp PRIVATE
+    $<$<COMPILE_LANGUAGE:CXX>:/EHa>
     $<$<CONFIG:TO1Debug>:/Od>
     -fno-strict-aliasing
     /GR-

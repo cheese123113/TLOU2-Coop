@@ -67,6 +67,7 @@ void     NetResetPostAnimLog();
 // M3.137: bones by name (anim-bones.cpp). from[j] = the sender's joint for our joint j, -1 = none.
 struct NetPoseMap { int n = 0; int same = 0; int16_t from[256] = {}; };
 uint32_t NetPoseSkeleton(uintptr_t obj);                                               // sender: the object's skeleton id; its joint names go out by themselves
+bool     NetBonesBadPointerTest();                                                     // self-test: reads through bad pointers must be skipped, not crash
 bool     NetPoseMapFor(uint32_t theirSkel, uintptr_t obj, const NetPoseMap** out);     // receiver: false = cannot pose this body (yet); null map = same skeleton / unknown
 void     NetOnBones(const uint8_t* data, size_t size);
 void     NetBonesTick(float dt);

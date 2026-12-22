@@ -1716,7 +1716,7 @@ namespace coop::enemies {
         float      g_crLast[kStreams] = {};
         int        g_crLists[kStreams] = {};
 
-        void SendCombatPose(StringId64 npc, uintptr_t obj, uint32_t seq, int n, const float* t0, const float (*q)[4])
+        void SendCombatPose(StringId64 npc, uint32_t seq, int n, const float* t0, const float (*q)[4])
         {
             static CoopVictimPosePayload pkt;
             pkt.npc = MapOut(npc);
@@ -1725,7 +1725,9 @@ namespace coop::enemies {
             pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
             pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
             pkt.count = static_cast<uint16_t>(n);
-            pkt.skelId = NetPoseSkeleton(obj);             // M3.137
+            // M3.139: the object looked up now. It was the one the channel captures, refreshed twice a
+            // second -- the game replaces an enemy's object more often than that (M3.138 crash).
+            pkt.skelId = NetPoseSkeleton(static_cast<uintptr_t>(DcManager::LookupObject(npc)));
             memcpy(pkt.t0, t0, sizeof pkt.t0);
             for (int j = 0; j < n; ++j) pkt.q[j] = PackPoseQuat(q[j]);
             net::session::SendCoopCombatPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n);
@@ -1755,7 +1757,7 @@ namespace coop::enemies {
             float t0[3];
             int n = 0;
             if (!NetGetCombatPose(0, &n, t0, q)) return;
-            SendCombatPose(s_npc, obj, ++s_seq, n, t0, q);
+            SendCombatPose(s_npc, ++s_seq, n, t0, q);
         }
 
         bool IsCombatReplayed(StringId64 npc)
@@ -1890,7 +1892,7 @@ namespace coop::enemies {
                 float t0[3];
                 int n = 0;
                 if (!NetGetCombatPose(k, &n, t0, q)) continue;
-                SendCombatPose(g_csNpc[k], g_csObj[k], ++g_csSeq[k], n, t0, q);
+                SendCombatPose(g_csNpc[k], ++g_csSeq[k], n, t0, q);
             }
         }
 

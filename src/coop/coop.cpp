@@ -1986,6 +1986,8 @@ namespace coop {
             g_testBlockSaves = true;
             if (s_step == 5) {                             // M3.137: the enemy sync, one enemy leading another
                 if (!g_hooksOn) { net::hooks::InstallCoopHooks(); g_hooksOn = true; }   // the body guards (else only with a session)
+                static bool s_badTested = false;
+                if (!s_badTested) { s_badTested = true; TO1_LOG("[test] reading through bad pointers: %s\n", NetBonesBadPointerTest() ? "skipped, no crash" : "FAILED (something was read)"); }
                 static float s_log = 0.0f, s_push = 0.0f;
                 if (g_clock >= s_push) {                   // Hunted: does the spawn timer obey?
                     s_push = g_clock + 1.0f;
