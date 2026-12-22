@@ -2013,6 +2013,9 @@ namespace net::replication {
         case NEVT_COOP_NRRUN:
             coop::OnNrRun(senderSlot, data, size);
             break;
+        case NEVT_COOP_SHADERS:
+            coop::OnShaders(senderSlot, data, size);
+            break;
         case NEVT_COOP_STEALTH:
             coop::enemies::OnStealth(senderSlot, data, size);
             break;

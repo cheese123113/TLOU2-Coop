@@ -507,8 +507,10 @@ namespace coop::enemies {
         // player, bit2 with the partner's copy.
         std::unordered_map<StringId64, uint8_t> g_fight;
         std::unordered_map<StringId64, float> g_firstSeen;     // when each living enemy was first seen here
+        StringId64 g_testMate = 0;                         // self-test: this character stands in for the partner's copy
         StringId64 PartnerCopy()
         {
+            if (g_testMate) return g_testMate;
             for (NetPlayer& p : NetPlayers::Remotes()) if (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) return p.npcSid;
             return 0;
         }
@@ -830,6 +832,66 @@ namespace coop::enemies {
                 TO1_LOG("[enemies] %016llX fights %s in the host's game -> prefers %s here (#%d)\n", static_cast<unsigned long long>(npc),
                     f.hostFight == 1 ? "the host" : f.hostFight == 2 ? "us" : "nobody",
                     want == SID("player") ? "us" : want ? "the host's character" : "nobody", s_logs);
+        }
+
+        // M3.140: an enemy the partner is in a melee with fights the partner here too. It kept attacking
+        // us (M3.138 test, 83C431D1F701BE21: three punches from the friend, target still the host):
+        // only the guest's game followed the other one's targets, and the partner's hits are replayed
+        // as OUR hits (enemies ignore hits from the copy), which makes us the attacker each time.
+        // npc-force-target pins it (prefer is only a hint) and 0 lets go; an open swing at us is
+        // stopped. Our own hit frees it at once.
+        std::unordered_map<StringId64, float> g_mateMeleeAt;   // the partner's newest melee contact with it
+        struct MateFight { float since = 0.0f, nextForce = 0.0f; StringId64 mate = 0; int frames = 0, onUs = 0, onMate = 0, stopped = 0; };
+        std::unordered_map<StringId64, MateFight> g_mateFights;
+        constexpr float kMateMeleeSec = 3.0f;
+        int g_mateMode = 3;                                // self-test: 0 nothing, 1 prefer, 2 force, 3 force + stop the swing
+
+        void MateMelee(StringId64 npc) { if (npc) g_mateMeleeAt[npc] = g_clock; }
+
+        void TickMateFights()
+        {
+            const StringId64 mate = PartnerCopy();
+            for (auto& [npc, at] : g_mateMeleeAt) {
+                if (g_clock - at > kMateMeleeSec || g_mateFights.count(npc)) continue;
+                MateFight m; m.since = g_clock;
+                g_mateFights.emplace(npc, m);
+            }
+            for (auto it = g_mateFights.begin(); it != g_mateFights.end();) {
+                const StringId64 npc = it->first;
+                MateFight& m = it->second;
+                const auto at = g_mateMeleeAt.find(npc);
+                const auto ours = g_localHitAt.find(npc);
+                const bool exists = ENTITY::DOES_EXIST(npc) && !IsDead(npc);
+                const char* over = !exists ? "gone or dead" : !mate ? "no partner here"
+                    : at == g_mateMeleeAt.end() || g_clock - at->second > kMateMeleeSec ? "their melee ended"
+                    : ours != g_localHitAt.end() && ours->second > at->second ? "we hit it" : nullptr;
+                if (over) {
+                    if (exists && g_mateMode >= 2) DC::Call<"npc-force-target">(npc, 0ull);
+                    if (exists && g_mateMode == 1) DC::Call<"npc-prefer-target">(npc, 0ull);
+                    static int s_logs = 0;
+                    if (++s_logs <= 60 || s_logs % 50 == 0)
+                        TO1_LOG("[mate-melee] %016llX: over (%s) after %.1f s | its target: the friend %d, us %d of %d frames | %d swings at us stopped\n",
+                            static_cast<unsigned long long>(npc), over, g_clock - m.since, m.onMate, m.onUs, m.frames, m.stopped);
+                    if (at != g_mateMeleeAt.end()) g_mateMeleeAt.erase(at);
+                    it = g_mateFights.erase(it);
+                    continue;
+                }
+                const uint64_t tgt = DC::Call<"npc-get-target-entity-object">(npc);
+                ++m.frames;
+                if (tgt == SID("player")) ++m.onUs; else if (tgt == mate) ++m.onMate;
+                if (m.mate != mate || g_clock >= m.nextForce) {
+                    m.mate = mate; m.nextForce = g_clock + 0.5f;
+                    if (g_mateMode >= 2) DC::Call<"npc-force-target">(npc, mate);
+                    else if (g_mateMode == 1) DC::Call<"npc-prefer-target">(npc, mate);
+                    // (never out of a grab or a finisher: those are played by both characters)
+                    if (g_mateMode == 3 && (DC::Call<"character-in-unsynced-melee-attack-as-attacker?">(npc) & 0xFF) &&
+                        (DC::Call<"character-in-melee-attack-of-other-character?">(npc, SID("player")) & 0xFF)) {
+                        DC::Call<"npc-abort-melee-action">(npc);
+                        ++m.stopped;
+                    }
+                }
+                ++it;
+            }
         }
 
         // True = posed and placed from the host this frame.
@@ -1670,6 +1732,7 @@ namespace coop::enemies {
         if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n) return;
         for (float f : pkt.pos) if (!std::isfinite(f)) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsPuppet(pkt.npc) || IsDead(pkt.npc)) return;
+        MateMelee(pkt.npc);                                // M3.140: an execution, or it holds the partner
         const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(pkt.npc));
         uintptr_t ac = 0;
         if (obj) { __try { ac = *reinterpret_cast<const uintptr_t*>(obj + 0x1B8); } __except (EXCEPTION_EXECUTE_HANDLER) { ac = 0; } }
@@ -2021,7 +2084,7 @@ namespace coop::enemies {
         g_nextReconcile = 0.0f;
         g_nrIn.clear(); g_nrOut.clear(); g_hostOnlySince.clear();   // M3.134: pairs of the last encounter
         g_nrDone.clear(); g_hostSeen.clear(); g_settled.clear(); g_firstSeen.clear(); g_fight.clear(); g_localHitAt.clear();   // M3.137
-        g_hostMeleeAt.clear(); NetBonesReset();
+        g_hostMeleeAt.clear(); g_mateMeleeAt.clear(); g_mateFights.clear(); NetBonesReset();
         for (int k = 0; k < kStreams; ++k) net::hooks::SetGuardedLedEnemy(k, 0);
     }
 
@@ -2069,6 +2132,59 @@ namespace coop::enemies {
     {
         __try { return *reinterpret_cast<const float*>(*reinterpret_cast<const uintptr_t*>(*reinterpret_cast<const uintptr_t*>(obj + 0x1C0) + 0xE0) + 36); }
         __except (EXCEPTION_EXECUTE_HANDLER) { return -1.0f; }
+    }
+
+    // Self-test of the above, alone in an encounter: `mate` = a copy of us standing next to us, hit
+    // reports from "the partner" for every enemy near us, the four ways in turn.
+    bool SelfTestMateTick(float dt, StringId64 mate)
+    {
+        if (!(dt > 0.0f) || dt > 1.0f) return false;
+        g_clock += dt;
+        static float s_start = -1.0f, s_nextHit = 0.0f;
+        static int s_mode = -1;
+        struct St { int frames, us, mate, none, swing, swings; } static s_st[4] = {};
+        static std::unordered_map<StringId64, bool> s_in;
+        g_testMate = mate;
+        ScanFights();
+        std::vector<StringId64> v;
+        for (StringId64 n : FEDRA::GET_ALL_ENEMIES())
+            if (n && n != mate && !IsPuppet(n) && ENTITY::DOES_EXIST(n) && !IsDead(n) && (DC::Call<"npc-in-combat?">(n) & 0xFF)) v.push_back(n);
+        if (s_start < 0.0f) { if (v.empty()) return false; s_start = g_clock; TO1_LOG("[test] mate: %zu enemies in combat, copy %016llX\n", v.size(), static_cast<unsigned long long>(mate)); }
+        const float el = g_clock - s_start;
+        const int mode = static_cast<int>(el / 5.0f) % 4;
+        if (mode != s_mode) {
+            for (StringId64 n : v) { DC::Call<"npc-force-target">(n, 0ull); DC::Call<"npc-prefer-target">(n, 0ull); }
+            g_mateFights.clear(); g_mateMeleeAt.clear();
+            s_mode = g_mateMode = mode; s_nextHit = 0.0f;
+        }
+        if (g_clock >= s_nextHit) {                       // "the partner" punches them, as OnEvent does it
+            s_nextHit = g_clock + 1.5f;
+            for (StringId64 n : v) {
+                const float h = ENTITY::GET_HEALTH(n);
+                if (h > 5.0f) ApplyHitWithReaction(n, h, static_cast<uintptr_t>(DcManager::LookupObject(mate)), "test");
+                if (!IsDead(n)) MateMelee(n);
+            }
+        }
+        TickMateFights();
+        for (StringId64 n : v) {
+            if (std::fmod(el, 5.0f) < 0.5f) break;         // (switching over)
+            St& s = s_st[mode];
+            const uint64_t tgt = DC::Call<"npc-get-target-entity-object">(n);
+            ++s.frames;
+            if (tgt == SID("player")) ++s.us; else if (tgt == mate) ++s.mate; else ++s.none;
+            const bool in = (DC::Call<"character-in-melee-attack-as-attacker?">(n) & 0xFF) && (DC::Call<"character-in-melee-attack-of-other-character?">(n, SID("player")) & 0xFF);
+            if (in) { ++s.swing; if (!s_in[n]) ++s.swings; }
+            s_in[n] = in;
+        }
+        if (el < 80.0f) return false;
+        static const char* names[4] = { "nothing (M3.139)", "prefer", "force", "force + stop the swing" };
+        for (int i = 0; i < 4; ++i)
+            TO1_LOG("[test] mate %s: %d enemy-frames, target us %.0f%%, the friend %.0f%%, other %.0f%% | swinging at us %.1f%%, %d swings begun\n", names[i], s_st[i].frames,
+                100.0f * s_st[i].us / (std::max)(1, s_st[i].frames), 100.0f * s_st[i].mate / (std::max)(1, s_st[i].frames), 100.0f * s_st[i].none / (std::max)(1, s_st[i].frames),
+                100.0f * s_st[i].swing / (std::max)(1, s_st[i].frames), s_st[i].swings);
+        for (StringId64 n : v) DC::Call<"npc-force-target">(n, 0ull);
+        g_mateMode = 3; g_testMate = 0;
+        return true;
     }
 
     bool SelfTestTick(float dt)
@@ -2203,6 +2319,7 @@ namespace coop::enemies {
         TickGrabDetect();       // M3.79: an enemy grabbing us -> its pose to the partner
         TickVictimPose();
         TickRxVictimPose();
+        TickMateFights();                                  // M3.140
         TickCombatStream();
         TickRxCombat();
         TickDamage(dt);
@@ -2285,6 +2402,7 @@ namespace coop::enemies {
         const size_t need = kCoopEnemyAnimHeader + (pkt.bits + 7u) / 8u;
         if (!pkt.npc || !pkt.bits || size < need) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
+        MateMelee(pkt.npc);                                // M3.140
         if (coop::LocalEnemyAi() && coop::EnemyAnimOn() && StreamOf(pkt.npc) >= 0) {   // M3.137: its pose is streamed, on any body
             g_hostMeleeAt[pkt.npc] = g_clock;
             return;

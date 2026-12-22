@@ -66,7 +66,7 @@ namespace coop {
             bool cutscenePull = true;           // M3.99 cutscene_pull=0: a cutscene the friend starts does not move us there
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
             bool menuTest = false;             // test only: menu_selftest=1 opens the co-op menu on the main menu and steps through its pages
-            int nrSelfTest = 0;                 // test only: nr_selftest=1 (M3.135, TickNrSelfTest), 2 = only the encounter + enemy test
+            int nrSelfTest = 0;                 // test only: nr_selftest=1 (M3.135, TickNrSelfTest), 2 = only the encounter + enemy test, 3 = who enemies fight, 4 = the shader waiting
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
         Config g_cfg;
@@ -926,6 +926,8 @@ namespace coop {
         int   g_guestOwnDifficulty = -1;               // our difficulty before matching the host's
         float g_nextBeacon = 0.0f;
         void Flash(const char* msg);
+        extern char  g_flash[160];
+        extern float g_flashUntil;
         void BeginSteamSearch();
         bool     g_searching = false;                      // F8: looking for a hosting friend (Steam friend lobby, below)
         uint64_t g_joinTarget = 0;                         // M3.85: StartSession(Join) joins this friend directly
@@ -1498,6 +1500,99 @@ namespace coop {
             Flash("Your friend finished the encounter");
         }
 
+        // ---------------------------------------------------------------- shader building (M3.140)
+        // "make the players wait for each other if one needs to compile shaders". The PC version builds
+        // them while it starts and in its loading screens ("Compiling PSOs (%d pending)", 0x347B83);
+        // ShadersPending is that number. (Not PsoPreLoading::GetStatus / 0xFF49E0, the count behind the
+        // main menu's warning: that system is off on PC, its numbers stay empty.) Each game tells the
+        // other its count. Ours unfinished on the main menu: we do not join yet (ShadersHoldJoin). The
+        // friend's unfinished on their menu / loading screen while we are in the game: our game is
+        // paused until they are done (TickShaderHold).
+        int ShadersPending()
+        {
+            const uintptr_t builder = g_base + 0x46ADD00 + 0x3C10;
+            for (const uintptr_t off : { 0x40F8ull, 0x4100ull, 0x4108ull })
+                if (!*reinterpret_cast<const uintptr_t*>(builder + off)) return -1;      // not set up yet
+            const int64_t n = reinterpret_cast<int64_t(__fastcall*)(uintptr_t)>(g_base + 0x1586830)(builder);
+            return n < 0 ? 0 : n > 10000000 ? -1 : static_cast<int>(n);
+        }
+        struct ShaderSide {
+            int   pending = -1, total = 0;
+            bool  inGame = false;
+            float at = -100.0f, since = -1.0f, movedAt = 0.0f, busyAt = -100.0f;   // last report, building since, count last changed, last not 0
+            static constexpr float kQuiet = 2.5f;          // (done = nothing left for this long: the count touches 0 between batches)
+            void Set(int p, int t, bool game)
+            {
+                at = g_clock;
+                if (p != pending) movedAt = g_clock;
+                if (p > 0) { if (since < 0.0f) since = g_clock; busyAt = g_clock; }
+                else if (g_clock - busyAt > kQuiet) since = -1.0f;
+                pending = p; total = t; inGame = game;
+            }
+            // (2 s: the count blinks up for a moment while the game starts; 120 s without one shader
+            // finished: it is stuck or paused, nobody waits for that; 15 s without a report: unknown)
+            bool Building() const
+            {
+                return since >= 0.0f && busyAt - since > 2.0f && g_clock - movedAt < 120.0f && g_clock - at < 15.0f;
+            }
+            int Percent() const { return total > 0 ? (std::max)(0, (std::min)(99, static_cast<int>(100.0f * (1.0f - static_cast<float>(pending) / static_cast<float>(total))))) : 0; }
+        };
+        ShaderSide g_shOwn, g_shFriend;
+        bool g_shTestOwn = false;                          // nr_selftest=4: the numbers are made up
+        int  g_shTestFriend = 0;                           // 1 = a made-up friend builds shaders, 2 = done
+
+        // Keeps one progress line on screen; any other message is left alone for its 5 s.
+        void ShaderNote(const char* text)
+        {
+            static float s_next = 0.0f;
+            if (g_clock < s_next) return;
+            s_next = g_clock + 1.0f;
+            if (g_flash[0] && g_clock < g_flashUntil && !strstr(g_flash, "shaders")) return;
+            Flash(text);
+        }
+
+        void TickShaders()
+        {
+            static float s_next = 0.0f;
+            if (g_clock < s_next && s_next - g_clock < 2.0f) return;
+            s_next = g_clock + 1.0f;
+            const bool inGame = ENTITY::DOES_EXIST(SID("player"));
+            if (!g_shTestOwn) {
+                const int p = ShadersPending();
+                static int s_peak = 0, s_lastP = -2; static float s_logAt = -100.0f, s_busyAt = -100.0f;
+                if (p > 0) { s_peak = (std::max)(s_peak, p); s_busyAt = g_clock; }
+                else if (g_clock - s_busyAt > ShaderSide::kQuiet) s_peak = 0;
+                const int t = s_peak;
+                if (p != s_lastP && (p < 0 || s_lastP < 0 || (p == 0) != (s_lastP == 0) || g_clock - s_logAt > 5.0f)) {
+                    static int s_logs = 0;
+                    if (++s_logs <= 200) TO1_LOG("[shaders] ours: %d left of %d%s\n", p, t, inGame ? ", in the game" : "");
+                    s_lastP = p; s_logAt = g_clock;
+                }
+                g_shOwn.Set(p, t, inGame);
+            }
+            if (net::session::IsRunning() && net::session::IsConnected()) {
+                CoopShadersEvent e{ g_shOwn.pending, g_shOwn.total, static_cast<uint8_t>(inGame ? 1 : 0) };
+                net::session::SendEvent(NEVT_COOP_SHADERS, e);
+            }
+            else if (!g_shTestFriend) g_shFriend = ShaderSide{};
+        }
+
+        // Joined player on the main menu with shaders left to build: not into the host's game yet.
+        bool ShadersHoldJoin()
+        {
+            static bool s_held = false;
+            const bool hold = g_shOwn.Building() && !ENTITY::DOES_EXIST(SID("player")) && MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main);
+            if (hold != s_held) {
+                s_held = hold;
+                TO1_LOG("[shaders] %s\n", hold ? "ours are not finished -> we join when they are" : "ours are finished (or stuck) -> joining now");
+            }
+            if (!hold) return false;
+            char m[128];
+            snprintf(m, sizeof(m), "Building shaders: %d%% - you join your friend when it is done", g_shOwn.Percent());
+            ShaderNote(m);
+            return true;
+        }
+
         void TickWhereHost()
         {
             if (!net::session::IsHost()) return;
@@ -1953,6 +2048,7 @@ namespace coop {
             }
         }
 
+        StringId64 TestMate();                             // the F10 copy, but one that enemies see (below)
         // ---------------------------------------------------------------- nr_selftest (testing, M3.135)
         // nr_selftest=1 in tlou2-coop.ini: on the main menu, alone, the No Return joining code runs
         // against a made-up host: (1) a run starts from the menu, (2) the host's seed changes -> the
@@ -1978,7 +2074,7 @@ namespace coop {
         void TickNrSelfTest()
         {
             if (!g_cfg.nrSelfTest || net::session::IsRunning()) return;
-            static int s_step = g_cfg.nrSelfTest == 2 ? 3 : 0;          // 2 = straight to the encounter and the enemy test
+            static int s_step = g_cfg.nrSelfTest >= 2 ? 3 : 0;          // 2 = straight to the encounter and the enemy test
             static float s_okSince = -1.0f;
             static uintptr_t s_proc = 0;
             constexpr uint32_t kSeeds[] = { 0x2F9015E0, 0x2F901638, 0x2F9015E0, 0x2F9015E0 };
@@ -2000,6 +2096,23 @@ namespace coop {
                         TO1_LOG("[test] encounter mode %d phase %d wave %d countdown %d, next enemy in %d s, alive %d\n", me.mode, me.phase, me.wave, me.count, left,
                             static_cast<int>(FEDRA::GET_ALL_ENEMIES().size()));   // (wave-manager-get-npc-alive-count is a script function: DC::Call on it crashes)
                     }
+                }
+                if (g_cfg.nrSelfTest == 4) {               // M3.140: the shader waiting
+                    if (!g_shTestFriend) g_shTestFriend = 1;
+                    if (g_shTestFriend == 2) { s_step = 6; TO1_LOG("[test] nr_selftest: enemy test done\n"); }
+                    return;
+                }
+                if (g_cfg.nrSelfTest == 3) {
+                    static StringId64 s_mate = 0;
+                    static float s_mateAt = 0.0f;
+                    if (!s_mate) {
+                        if (FEDRA::GET_ALL_ENEMIES().empty() || g_clock < s_mateAt) return;
+                        s_mateAt = g_clock + 2.0f;
+                        s_mate = TestMate();
+                        return;
+                    }
+                    if (coop::enemies::SelfTestMateTick(TIME::GET_DELTA_TIME(), s_mate)) { s_step = 6; TO1_LOG("[test] nr_selftest: enemy test done\n"); Flash("enemy test done"); }
+                    return;
                 }
                 if (coop::enemies::SelfTestTick(TIME::GET_DELTA_TIME())) { s_step = 6; TO1_LOG("[test] nr_selftest: enemy test done\n"); Flash("enemy test done"); }
                 return;
@@ -2036,6 +2149,13 @@ namespace coop {
                         e.fieldType[k] = b.type; e.field[k] = b.v;
                     }
             }
+            if (g_cfg.nrSelfTest == 4 && !proc) {          // M3.140: our own shaders "take" 12 s of the main menu
+                static float s_t0 = -1.0f;
+                if (s_t0 < 0.0f && MENU2::GET_TOP_PAGE_IN_STACK(MenuStack::main) && g_shOwn.at > 0.0f) s_t0 = g_clock;
+                g_shTestOwn = s_t0 >= 0.0f && g_clock - s_t0 < 12.0f;
+                if (g_shTestOwn) { g_shOwn.Set(900 - static_cast<int>((g_clock - s_t0) * 70.0f), 900, false); if (!ShadersHoldJoin()) return; }
+                if (ShadersHoldJoin()) return;
+            }
             TickWhereNoReturn(proc != 0, haveTask, cur);
             const bool ok = s_step == 3
                 ? rogue && state == SID("encounter") && cur.node != SID("t2r-hub-proto")
@@ -2055,6 +2175,7 @@ namespace coop {
         void TickWhereClient()
         {
             if (!g_where.have || net::session::IsHost() || !net::session::IsRunning()) return;
+            if (ShadersHoldJoin()) return;                 // M3.140
             const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
             const bool hasPlayer = proc != 0;
             // The lookup can hand out a different process pointer for the SAME player (no death,
@@ -3603,6 +3724,17 @@ namespace coop {
             TO1_LOG("[coop] F10: test puppet spawned %016llX\n", static_cast<unsigned long long>(npc)); Flash("F10: test puppet spawned 3 m ahead (F10 again removes it)");
         }
 
+        // nr_selftest=3: the F10 copy, but seen by enemies like a real partner's copy (NetPlayer::Spawn)
+        StringId64 TestMate()
+        {
+            if (!g_testPuppet) ToggleTestPuppet();
+            if (!g_testPuppet) return 0;
+            DC::Call<"npc-set-ignore">(g_testPuppet, 0ull);
+            DC::Call<"set-object-invisible-to-ai">(g_testPuppet, 0ull);
+            NPC::SET_FACTION_ID(g_testPuppet, Faction::Player);
+            return g_testPuppet;
+        }
+
         // ---------------------------------------------------------------- F11: npc-move-to sweep
         // npc-move-to(npc, location, int32, int32, symbol, bool, bool, symbol) -- the argument
         // types come from the engine's readers, their meaning does not. F11 runs every variant
@@ -4473,6 +4605,61 @@ namespace coop {
 
         // M3.85: short notices (Flash) as a toast at the top centre, fading out at the end; an
         // update that is available is announced once this way (the status line used to say it).
+        // M3.140: the friend still builds shaders on their main menu and we are in the game already ->
+        // the game's own pause (as above) until they are done. Esc plays on without them.
+        void TickShaderHold()
+        {
+            enum class Hold { None, Requesting, Holding, Releasing };
+            static Hold  s_hold = Hold::None;
+            static float s_at = 0.0f, s_retryAt = 0.0f, s_heldAt = 0.0f;
+            static bool  s_skip = false, s_wasBuilding = false;
+            static int   s_presses = 0;
+            const bool paused = TIME::IS_GAME_PAUSED();
+            const bool inGame = ENTITY::DOES_EXIST(SID("player"));
+            const bool building = g_shFriend.Building() && !g_shFriend.inGame;
+            const float s = g_clock - s_at;
+            if (building != s_wasBuilding) {
+                s_wasBuilding = building;
+                TO1_LOG("[shaders] the friend's: %d of %d left -> %s\n", g_shFriend.pending, g_shFriend.total, building ? "we wait for them" : "no more waiting");
+                if (!building) s_skip = false;
+            }
+            char m[128];
+            if (building) snprintf(m, sizeof(m), s_hold == Hold::Holding ? "Your friend is building shaders: %d%% - waiting for them (Esc plays on)"
+                : "Your friend is building shaders: %d%%", g_shFriend.Percent());
+            switch (s_hold) {
+            case Hold::None:
+                if (!building) break;
+                ShaderNote(m);
+                if (!inGame || paused || s_skip || g_cutHoldActive || g_clock < s_retryAt || g_menuOpen.load() || g_menuPause != MenuPause::None) break;
+                s_hold = Hold::Requesting; s_at = g_clock;
+                g_injectPauseOnce.store(true);
+                break;
+            case Hold::Requesting:
+                if (paused) { s_hold = Hold::Holding; s_at = s_heldAt = g_clock; TO1_LOG("[shaders] our game is paused until they are done\n"); }
+                else if (s > 1.5f) { s_hold = Hold::None; g_injectPauseOnce.store(false); s_retryAt = g_clock + 3.0f; }   // (loading, a cutscene: again soon)
+                break;
+            case Hold::Holding:
+                if (!paused) { s_hold = Hold::None; s_skip = building; TO1_LOG("[shaders] unpaused (by you) -> playing on without waiting\n"); break; }
+                if (building) { ShaderNote(m); break; }
+                TO1_LOG("[shaders] waited %.0f s -> going on\n", g_clock - s_heldAt);
+                Flash("Your friend is ready");
+                s_hold = Hold::Releasing; s_at = g_clock; s_presses = 0;
+                break;
+            case Hold::Releasing:
+                if (!paused) { TO1_LOG("[shaders] our game goes on\n"); s_hold = Hold::None; }
+                else if ((s_presses == 0 && s > 0.05f) || (s_presses == 1 && s > 1.2f)) { g_injectPause.store(2); ++s_presses; }
+                else if (s > 2.5f) { TO1_LOG("[shaders] still paused, Esc resumes\n"); Flash("Your friend is ready - press Esc to go on"); s_hold = Hold::None; }
+                break;
+            }
+            // nr_selftest=4: a made-up friend finishes 1200 shaders in 14 s
+            if (g_shTestFriend == 1) {
+                static float s_t0 = -1.0f, s_n = 0.0f;
+                if (s_t0 < 0.0f) s_t0 = g_clock;
+                if (g_clock >= s_n) { s_n = g_clock + 0.5f; g_shFriend.Set((std::max)(0, 1200 - static_cast<int>((g_clock - s_t0) * 86.0f)), 1200, false); }
+                if (g_clock - s_t0 > 22.0f) { g_shTestFriend = 2; TO1_LOG("[test] shaders: end, game %s, hold %d\n", paused ? "STILL PAUSED" : "running", static_cast<int>(s_hold)); }
+            }
+        }
+
         void DrawToast()
         {
             static bool s_toldUpdate = false;
@@ -5360,6 +5547,7 @@ namespace coop {
         TickMoveSweep();
         LobbyTick();
         coop::world::Tick(TIME::GET_DELTA_TIME());
+        TickShaders();          // M3.140
         TickWhereHost();
         TickNrSelfTest();
         TickWhereClient();
@@ -5369,6 +5557,7 @@ namespace coop {
         TickIgcLog();
         SendPart(false);        // M3.105: our chapter part + cutscene -> the partner
         TickCutsceneHold();     // M3.105: a cutscene waits at its start for the partner
+        TickShaderHold();       // M3.140: the game waits while the partner builds shaders
         TickGodMode();
         TickPendingHurts();
         TickPlacedItems();
@@ -5581,6 +5770,15 @@ namespace coop {
     bool NoReturnCoop()
     {
         return !net::session::IsHost() && net::session::IsRunning() && g_where.have && (g_where.w.flags & kCoopWhereNoReturn) != 0;
+    }
+
+    void OnShaders(uint8_t senderSlot, const uint8_t* data, uint8_t size)
+    {
+        (void)senderSlot;
+        if (size < sizeof(CoopShadersEvent)) return;
+        CoopShadersEvent e;
+        memcpy(&e, data, sizeof(e));
+        g_shFriend.Set(e.pending, e.total, e.inGame != 0);
     }
 
     void OnNrRun(uint8_t senderSlot, const uint8_t* data, uint8_t size)

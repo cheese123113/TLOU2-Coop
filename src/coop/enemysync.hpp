@@ -41,6 +41,7 @@ namespace coop::enemies {
     bool LocalGrabActive();                                // M3.79: an enemy has us in a grab (its pose is being streamed)
     StringId64 EnemyByProcessId(uint32_t pid);             // host: the enemy with this process id (0 = not known)                              // a melee reaction / finisher is being sent or replayed right now
     bool HostEnemyLead(int* lead);                         // M3.137, joined player: living enemies on the host minus ours
+    bool SelfTestMateTick(float dt, StringId64 mate);      // nr_selftest=3: who enemies fight while the partner punches them
     bool SelfTestTick(float dt);                           // nr_selftest=1: true = finished
     void Reset();                                          // session start / end
 

@@ -39,6 +39,8 @@ namespace coop {
     void OnRide(uint8_t senderSlot, const uint8_t* data, uint8_t size);
     // M3.123 NEVT_COOP_NRRUN: the host's No Return run (seed, character).
     void OnNrRun(uint8_t senderSlot, const uint8_t* data, uint8_t size);
+    // M3.140 NEVT_COOP_SHADERS: how many shaders the partner's game still has to build.
+    void OnShaders(uint8_t senderSlot, const uint8_t* data, uint8_t size);
     // M3.120: called where the partner's copy is placed each frame. While the partner rides a
     // vehicle that exists here too, pos / rot become its spot in our vehicle (returns true).
     bool RidePlacement(int slot, StringId64 npc, Vector3& pos, Quaternion& rot);

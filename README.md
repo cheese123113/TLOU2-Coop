@@ -156,6 +156,13 @@ A missing `enemies` line counts as `local`.
   checkpoint once the host is through (since M3.121, testing).
 - **Thrown molotovs and bombs:** not thrown again on the other player's screen (a replayed molotov
   froze the game in M3.121); the damage they do still syncs. Bricks and bottles are still shown.
+- **Melee targets:** an enemy that one player is punching, finishing or being held by fights that
+  player in both games, and stops swinging at the other one. Your own hit on it frees it again
+  (since M3.140, testing).
+- **Shader building:** a joined player whose game is still building shaders on the main menu joins
+  when it is done. If one player is already in the game while the other's builds shaders on the main
+  menu or a loading screen, their game pauses with a progress message until those are done; Esc plays
+  on without waiting (since M3.140, testing).
 - **No Return (early, testing since M3.123):** when the host plays No Return, the joined player gets
   the host's run (same seed). Press join on the main menu and you are loaded into the host's hideout,
   with the host's character (since M3.136). A joined player already in the hideout with a run where

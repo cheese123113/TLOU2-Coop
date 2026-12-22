@@ -10,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 79;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT, 72 CoopCutsceneEvent.late + NEVT_COOP_OBJMOVE, 73 NEVT_COOP_CUTSKIP, 74 CoopObjMoveEvent.home, 75 NEVT_COOP_RIDE, 76 kCoopWhereNoReturn + NEVT_COOP_NRRUN, 77 CoopNrRunEvent.pickTask / trapdoor values, 78 CoopNrRunEvent: the picked encounter, run progress, wave countdown, 79 CoopBones + skelId in the pose packets, CoopEnemyState.flags fight bits
+constexpr uint16_t kProtocolVersion = 80;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT, 72 CoopCutsceneEvent.late + NEVT_COOP_OBJMOVE, 73 NEVT_COOP_CUTSKIP, 74 CoopObjMoveEvent.home, 75 NEVT_COOP_RIDE, 76 kCoopWhereNoReturn + NEVT_COOP_NRRUN, 77 CoopNrRunEvent.pickTask / trapdoor values, 78 CoopNrRunEvent: the picked encounter, run progress, wave countdown, 79 CoopBones + skelId in the pose packets, CoopEnemyState.flags fight bits, 80 NEVT_COOP_SHADERS
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -192,7 +192,11 @@ enum NetEventType : uint8_t {
     NEVT_COOP_CUTSKIP,       // NetSid64              -- co-op: both ways, our player skipped this cutscene
     NEVT_COOP_RIDE,          // CoopRideEvent         -- co-op: both ways, 15/s while our player rides a vehicle / a rail mover moves
     NEVT_COOP_NRRUN,         // CoopNrRunEvent        -- co-op: host -> partner, twice a second in No Return: the host's run
+    NEVT_COOP_SHADERS,       // CoopShadersEvent      -- co-op: both ways, once a second: shaders our game still has to build
 };
+
+// M3.140: the game's own count (the one behind its "shaders not finished" warning).
+struct CoopShadersEvent { int32_t pending; int32_t total; uint8_t inGame; };   // pending -1 = not known yet
 
 // M3.99 (cutscene step 3): a cutscene started in the sender's game. `cin` = the cinematic's
 // name id (its process name, e.g. cin-nor-nora-confrontation-1), `node` = the sender's chapter
