@@ -57,6 +57,7 @@ namespace coop {
     bool ShareLog();                   // share_log (default on): stream our log to the partner
     // enemies=local (M3.78), and we are the joined player: our enemies keep their own AI (only
     // deaths / health shared, a hidden pull toward the host enemy's spot), no hits from the host's game.
+    bool EnemyAnimOn();   // M3.137: enemy_anim=1
     bool LocalEnemyAi();
     // M3.125: we are the joined player and the host plays No Return (enemy pairing by position).
     bool NoReturnCoop();

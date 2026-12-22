@@ -20,6 +20,7 @@ namespace net::session {
     void SendCoopLog(bool ack, uint8_t targetSlot, const void* payload, size_t len);
     void SendCoopPose(const void* payload, size_t len);
     void SendCoopVictimPose(const void* payload, size_t len);
+    void SendCoopBones(const void* payload, size_t len);     // co-op, both ways: joint names of a streamed skeleton
     void SendCoopCombatAnim(const void* payload, size_t len);
     void SendCoopCombatPose(const void* payload, size_t len);   // co-op host: an enemy-in-combat's pose   // co-op host: the animation of the enemy fighting the partner   // co-op: our execution victim's pose to every partner   // co-op: our finished pose to every partner (executions)   // co-op: log sharing chunk / confirmation // co-op: both ways, an enemy's melee reaction animation
 

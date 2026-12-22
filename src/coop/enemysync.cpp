@@ -38,6 +38,21 @@ namespace coop::enemies {
             return false;
         }
 
+        float g_clock = 0.0f;                              // seconds, advanced by Tick (also followers)
+        std::unordered_map<StringId64, float> g_localHitAt;    // when our player last hurt it
+
+        // M3.137: an enemy's place is worked out from its running animations every frame (exe+1D59650,
+        // net-hooks' hk_UpdateRootLocator), so set-object-locator alone did not hold: self-test, methods
+        // swapped every second on one enemy in a fight, ~700 frames each, distance from where it was put
+        // a frame earlier: set-object-locator 1.4 m, with its animations' anchors moved along 0.6-1.3 m,
+        // npc-teleport-to 0.008 m. An enemy that shows the host's animation gets the partner copy's
+        // body guard instead (that step is skipped) and one teleport when its own AI takes over again.
+        void HandBack(StringId64 npc)
+        {
+            const Transform t = LOCATOR::GET_TRANSFORM(npc);
+            DC::Call<"npc-teleport-to">(npc, MEMORY::ALLOC_BOUND_FRAME(t.Position, t.Rotation));
+        }
+
         // ------------------------------------------------------------------ damage / deaths
         // What this machine last knew about each enemy, so only real changes are sent and a
         // change received from the partner is not echoed back as our own.
@@ -63,18 +78,30 @@ namespace coop::enemies {
         {
             if (g_nrIn.empty()) return hostNpc;
             const auto it = g_nrIn.find(hostNpc);
-            return it != g_nrIn.end() ? it->second : hostNpc;
+            if (it != g_nrIn.end()) return it->second;
+            // M3.137: our enemy of that name stands for ANOTHER host enemy: not this one (two host
+            // enemies drove one copy, and a kill of the one killed the other's)
+            return g_nrOut.count(hostNpc) ? 0 : hostNpc;
         }
         StringId64 MapOut(StringId64 ours)
         {
             if (g_nrOut.empty()) return ours;
             const auto it = g_nrOut.find(ours);
-            return it != g_nrOut.end() ? it->second : ours;
+            if (it != g_nrOut.end()) return it->second;
+            // M3.137: the host's enemy of this name is another one here: this one has no name there
+            return g_nrIn.count(ours) ? 0 : ours;
         }
+        // M3.137: a host enemy whose partner just died here is dead there a moment later: it gets no
+        // new partner meanwhile (its kill, arriving late, then killed that one too).
+        std::unordered_map<StringId64, float> g_nrDone;
+        std::unordered_map<StringId64, float> g_hostSeen;      // when each host enemy was last listed alive
 
         void FlushDamage(std::vector<CoopEnemyEntry>& out)
         {
-            for (CoopEnemyEntry& e : out) e.npc = MapOut(e.npc);   // M3.125
+            for (CoopEnemyEntry& e : out) {
+                e.npc = MapOut(e.npc);                             // M3.125
+                if (e.dead && e.npc) g_nrDone[e.npc] = g_clock;    // M3.137
+            }
             size_t i = 0;
             while (i < out.size()) {
                 const size_t n = (std::min)(out.size() - i, static_cast<size_t>(kCoopEnemyPerEvent));
@@ -125,7 +152,6 @@ namespace coop::enemies {
         // replayed through the engine's own damage path, from the partner's character, so the
         // enemy plays a real hit reaction and turns on them; then the exact health is set.
         std::array<float, kMaxNetPlayers> g_lastPartnerShot{};   // per slot, g_clock
-        float g_clock = 0.0f;                              // seconds, advanced by Tick (also followers)
         constexpr float kShotWindow = 0.75f;               // a hit this soon after a shot was the shot
 
         uintptr_t PuppetOf(uint8_t slot)
@@ -428,6 +454,7 @@ namespace coop::enemies {
                 if (newlyDead && KillReportHeld(npc)) continue;   // its finisher death is still streaming
                 const bool hurt = !dead && k.health >= 0.0f && h < k.health - 0.01f;
                 if (newlyDead || hurt) {
+                    g_localHitAt[npc] = g_clock;                       // M3.137
                     changes.push_back({ npc, h, static_cast<uint8_t>(dead ? 1 : 0) });
                     TO1_LOG("[enemies] local %s %016llX: %.1f -> %.1f\n", newlyDead ? "kill" : "hit",
                         static_cast<unsigned long long>(npc), k.health, h);
@@ -476,8 +503,43 @@ namespace coop::enemies {
             return armed;
         }
 
+        // M3.137: who each enemy here is fighting (5 times a second). bit0 in combat, bit1 with our
+        // player, bit2 with the partner's copy.
+        std::unordered_map<StringId64, uint8_t> g_fight;
+        std::unordered_map<StringId64, float> g_firstSeen;     // when each living enemy was first seen here
+        StringId64 PartnerCopy()
+        {
+            for (NetPlayer& p : NetPlayers::Remotes()) if (p.spawned && p.npcSid && ENTITY::DOES_EXIST(p.npcSid)) return p.npcSid;
+            return 0;
+        }
+        void ScanFights()
+        {
+            static float s_next = 0.0f;
+            if (g_clock < s_next && s_next - g_clock < 1.0f) return;
+            s_next = g_clock + 0.2f;
+            const StringId64 mate = PartnerCopy();
+            g_fight.clear();
+            std::unordered_map<StringId64, float> seen;
+            for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
+                if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
+                const auto fs = g_firstSeen.find(npc);
+                seen[npc] = fs != g_firstSeen.end() ? fs->second : g_clock;
+                uint8_t f = 0;
+                if (DC::Call<"npc-in-combat?">(npc) & 0xFF) {
+                    f = 1;
+                    const uint64_t tgt = DC::Call<"npc-get-target-entity-object">(npc);
+                    if (tgt == SID("player")) f |= 2;
+                    else if (mate && tgt == mate) f |= 4;
+                }
+                g_fight[npc] = f;
+            }
+            g_firstSeen.swap(seen);
+        }
+        uint8_t FightOf(StringId64 npc) { const auto it = g_fight.find(npc); return it != g_fight.end() ? it->second : 0; }
+
         void TickHostPositions(float dt)
         {
+            ScanFights();
             g_posAccum += dt;
             if (g_posAccum < kPositionInterval) return;
             g_posAccum = 0.0f;
@@ -495,6 +557,7 @@ namespace coop::enemies {
                 s.yaw = YawOf(t.Rotation);
                 s.flags = IsDead(npc) ? 1 : 0;
                 if (!(s.flags & 1) && WeaponInHand(npc)) s.flags |= 2;   // M3.76: bit1 = gun in hand
+                if (const uint8_t fight = FightOf(npc)) s.flags |= static_cast<uint8_t>(((fight & 2) ? 4 : 0) | 8);   // M3.137
                 const float dx = t.Position.x - me.x, dy = t.Position.y - me.y, dz = t.Position.z - me.z;
                 items.push_back({ dx * dx + dy * dy + dz * dz, s });
             }
@@ -531,7 +594,16 @@ namespace coop::enemies {
             float prevPos[3] = {};                         // our copy's position last frame
             bool  havePrev = false;
             float localSpeed = 0.0f;                       // our copy's own speed (horizontal), smoothed
-            uintptr_t settledProc = 0;                     // M3.132: the game object last put at the host's spot
+            // M3.137: the host's animation on our copy while it fights the host (TickLed)
+            uint8_t hostFight = 0;                         // 0 not fighting, 1 fights the host, 2 fights somebody else (us)
+            bool  led = false;
+            float ledBlockedAt = -100.0f;                  // the last moment it had to be left to its own AI
+            float ledPos[3] = {}, ledYaw = 0.0f;
+            const char* ledWhy = "";
+            int   ledK = -1;
+            bool  catchUp = false;                         // too far off on screen: led until it is back
+            StringId64 prefer = 0;                         // the target we asked its AI to prefer
+            float preferAt = -100.0f;
         };
         std::unordered_map<StringId64, Follower> g_followers;
         constexpr float kFollowerTimeout = 3.0f;           // not in the host's list for 3 s -> leave it alone
@@ -726,6 +798,106 @@ namespace coop::enemies {
             return d < 2.0f || (d < 80.0f && (v[0] * fw[0] + v[1] * fw[1] + v[2] * fw[2]) / d > 0.45f);
         }
 
+        std::unordered_map<StringId64, float> g_settled;       // M3.137: the life (first seen at) already put at the host's spot
+
+        // M3.137 (user: "work more on enemy syncing", "also work on animation sync"). With their own AI
+        // the copies fight and move by themselves, so an enemy fighting the HOST did something else on
+        // the joined player's screen. The host streams the finished pose of the enemies near / on the
+        // screen of the joined player anyway (TickCombatStream), so now:
+        //  - it does not fight our player (the host's enemy fights the host, or nobody): our copy shows
+        //    the host's pose at the host's place. Its own AI goes on underneath;
+        //  - it fights our player, stands close to us, is in a melee with us, or we just hit it: its own
+        //    AI and animation, at once (faded over 0.18 s), only pulled to the host's spot as before;
+        //  - both games' enemies prefer the same target (npc-prefer-target), as decided by the host's.
+        constexpr float kLedNear = 2.5f, kLedNearOut = 3.5f, kLedAfterHit = 2.0f, kLedWait = 0.4f;
+        int g_ledFrames = 0;
+        bool g_testForce = false;                              // self-test only
+        std::unordered_map<StringId64, float> g_hostMeleeAt;   // the host's melee is hitting it (OnEnemyAnim)
+
+        int StreamOf(StringId64 npc);              // combat animation streaming (below)
+        float StreamAge(int k);
+
+        void TickPrefer(StringId64 npc, Follower& f)
+        {
+            const StringId64 want = f.hostFight == 1 ? PartnerCopy() : (f.hostFight == 2 ? SID("player") : 0);
+            if (want == f.prefer && (!want || g_clock - f.preferAt < 3.0f)) return;
+            if (g_clock - f.preferAt < 0.5f) return;
+            const bool changed = want != f.prefer;
+            f.prefer = want; f.preferAt = g_clock;
+            DC::Call<"npc-prefer-target">(npc, want);
+            static int s_logs = 0;
+            if (changed && (++s_logs <= 30 || s_logs % 100 == 0))
+                TO1_LOG("[enemies] %016llX fights %s in the host's game -> prefers %s here (#%d)\n", static_cast<unsigned long long>(npc),
+                    f.hostFight == 1 ? "the host" : f.hostFight == 2 ? "us" : "nobody",
+                    want == SID("player") ? "us" : want ? "the host's character" : "nobody", s_logs);
+        }
+
+        // True = posed and placed from the host this frame.
+        bool TickLed(StringId64 npc, Follower& f, float dt)
+        {
+            const int k = StreamOf(npc);
+            const Transform t = LOCATOR::GET_TRANSFORM(npc);
+            const Vector3 me = LOCATOR::GET_TRANSFORM(SID("player")).Position;
+            const float mx = t.Position.x - me.x, my = t.Position.y - me.y, mz = t.Position.z - me.z;
+            const float nearR = f.led ? kLedNear : kLedNearOut;
+            const auto hit = g_localHitAt.find(npc);
+            const uint8_t fight = FightOf(npc);
+            const char* why = nullptr;
+            // the host is punching it: that reaction is worth seeing whoever it fights
+            const float gapX = t.Position.x - f.targetPos[0], gapZ = t.Position.z - f.targetPos[2], gap2 = gapX * gapX + gapZ * gapZ;
+            if (gap2 > 2.0f * 2.0f) f.catchUp = true;
+            else if (gap2 < 0.4f * 0.4f) f.catchUp = false;
+            const auto pm = g_hostMeleeAt.find(npc);
+            const bool hostMelee = pm != g_hostMeleeAt.end() && g_clock - pm->second < 0.4f;
+            if (!coop::EnemyAnimOn()) why = "off in the settings file";
+            else if (k < 0 || StreamAge(k) > 0.5f) why = "no stream";
+            else if (npc == g_txAnimNpc || npc == g_vpNpc || (DC::Call<"character-in-melee-attack-of-other-character?">(SID("player"), npc) & 0xFF)) why = "in a melee with us";
+            else if (IsRagdolling(npc)) why = "limp";
+            else if (hostMelee) why = nullptr;
+            else if (f.catchUp && !(mx * mx + mz * mz < nearR * nearR && std::fabs(my) < 2.0f) &&
+                     (hit == g_localHitAt.end() || g_clock - hit->second >= kLedAfterHit)) why = nullptr;
+            else if (f.hostFight == 2) why = "fights us";
+            else if (f.hostFight == 0 && (fight & 2)) why = "only fights us here";
+            else if (mx * mx + mz * mz < nearR * nearR && std::fabs(my) < 2.0f) why = "close to us";
+            else if (hit != g_localHitAt.end() && g_clock - hit->second < kLedAfterHit) why = "we hit it";
+            if (g_testForce && why && k >= 0 && StreamAge(k) <= 0.5f && f.hostFight == 1) why = nullptr;
+            if (why) f.ledBlockedAt = g_clock;
+            const bool led = !why && (hostMelee || g_clock - f.ledBlockedAt >= kLedWait);
+            if (led != f.led) {
+                f.led = led;
+                if (led) f.ledK = k;
+                else {
+                    net::hooks::SetGuardedLedEnemy(f.ledK, 0);
+                    if (npc != g_txAnimNpc && npc != g_vpNpc && !IsRagdolling(npc) && !(DC::Call<"character-in-melee-attack?">(npc) & 0xFF)) HandBack(npc);
+                }
+                f.lastCmdAt = g_clock;
+                f.havePrev = false;
+                f.ledPos[0] = t.Position.x; f.ledPos[1] = t.Position.y; f.ledPos[2] = t.Position.z;
+                f.ledYaw = YawOf(t.Rotation);
+                static int s_logs = 0;
+                if (++s_logs <= 60 || s_logs % 100 == 0)
+                    TO1_LOG("[led] %016llX: %s (#%d)\n", static_cast<unsigned long long>(npc),
+                        led ? "shows the host's animation" : why ? why : "waiting", s_logs);
+            }
+            if (k >= 0) NetSetCombatPoseShown(k, led);
+            f.ledWhy = why ? why : "";
+            if (!led) return false;                        // (fades out from the last place)
+            const float fdt = dt > 0.0f ? dt : 1.0f / 60.0f;
+            // From where WE last put it, not from where its own AI walked it since: its AI does not
+            // show. The same small delay as the pose (one 15 Hz update).
+            const float off = Dist3(f.ledPos, f.targetPos);
+            const float a = 1.0f - std::exp(-12.0f * fdt);
+            g_driftSum += off; ++g_driftN; ++g_ledFrames;
+            if (off > g_driftMax) g_driftMax = off;
+            if (off > kTeleportDistance) memcpy(f.ledPos, f.targetPos, sizeof f.ledPos);
+            else if (off > kGlideDistance) StepToward(f.ledPos, f.targetPos, (std::max)(f.hostSpeed * 1.5f, 8.0f) * fdt);
+            else for (int i = 0; i < 3; ++i) f.ledPos[i] += (f.targetPos[i] - f.ledPos[i]) * a;
+            f.ledYaw = WrapAngle(f.ledYaw + WrapAngle(f.targetYaw - f.ledYaw) * a);
+            net::hooks::SetGuardedLedEnemy(k, static_cast<uintptr_t>(DcManager::LookupObject(npc)));
+            LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ f.ledPos[0], f.ledPos[1], f.ledPos[2] }, YawQuat(f.ledYaw)));
+            return true;
+        }
+
         void TickLocalPull(StringId64 npc, Follower& f, float dt)
         {
             const float fdt = dt > 0.0f ? dt : 1.0f / 60.0f;
@@ -753,10 +925,16 @@ namespace coop::enemies {
             // appeared here (a new game object for this name) is put at the host enemy's spot at
             // once, on screen or not -- it only just spawned.
             if (coop::NoReturnCoop()) {
-                const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(npc));
-                if (proc && proc != f.settledProc) {
-                    f.settledProc = proc;
-                    if (err > kHiddenSnap && !(DC::Call<"character-in-melee-attack?">(npc) & 0xFF)) {
+                // M3.137: once per life of the enemy (known by when it was first seen here). It went by
+                // the game object, which the lookup swaps now and then: enemies jumped 1.5-3 m on
+                // screen in the middle of a fight (M3.134 test, #7 #9 #10 #11 #12).
+                const auto fs = g_firstSeen.find(npc);
+                const float born = fs != g_firstSeen.end() ? fs->second : -1.0f;   // (-1: seen by the next scan)
+                float& settled = g_settled.try_emplace(npc, -1.0f).first->second;
+                if (born >= 0.0f && settled != born) {
+                    settled = born;
+                    const bool fresh = g_clock - born < 3.0f || !CameraSees(cur);
+                    if (fresh && err > kHiddenSnap && !(DC::Call<"character-in-melee-attack?">(npc) & 0xFF)) {
                         f.lastCmdAt = g_clock;
                         DC::Call<"npc-teleport-to">(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ goal[0], goal[1], goal[2] }, YawQuat(f.targetYaw)));
                         f.havePrev = false;
@@ -791,7 +969,7 @@ namespace coop::enemies {
             const float step = (std::min)(errH, rate * fdt);
             cur[0] += hx / errH * step;
             cur[2] += hz / errH * step;
-            LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ cur[0], cur[1], cur[2] }, t.Rotation));
+            LOCATOR::SET_OBJECT_LOCATOR(npc, MEMORY::ALLOC_BOUND_FRAME(Vector3{ cur[0], cur[1], cur[2] }, t.Rotation));   // (holds in some animations only: TickLed catches up the rest)
             memcpy(f.prevPos, cur, sizeof(cur));                 // our own slide is not its pace
             ++g_nudgeFrames;
         }
@@ -801,21 +979,27 @@ namespace coop::enemies {
             if (g_clock < g_nextDriftLog) return;
             g_nextDriftLog = g_clock + 10.0f;
             if (!g_driftN) return;
-            TO1_LOG("[sync] last 10 s: enemies %.1f m from the host's on average, %.1f m at most | slid %d frames, moved off screen %d, moved far %d\n",
-                g_driftSum / g_driftN, g_driftMax, g_nudgeFrames, g_hiddenMoves, g_farMoves);
+            TO1_LOG("[sync] last 10 s: enemies %.1f m from the host's on average, %.1f m at most | slid %d frames, moved off screen %d, moved far %d | the host's animation %d of %d frames\n",
+                g_driftSum / g_driftN, g_driftMax, g_nudgeFrames, g_hiddenMoves, g_farMoves, g_ledFrames, g_driftN);
+            g_ledFrames = 0;
             g_driftSum = g_driftMax = 0.0f;
             g_driftN = g_nudgeFrames = g_hiddenMoves = g_farMoves = 0;
         }
 
         void TickFollowers(float dt)
         {
+            ScanFights();
             for (auto it = g_followers.begin(); it != g_followers.end();) {
                 const StringId64 npc = it->first;
                 Follower& f = it->second;
                 if (!ENTITY::DOES_EXIST(npc) || g_clock - f.lastSeen > kFollowerTimeout) { it = g_followers.erase(it); continue; }
                 if (IsDead(npc) || !f.haveTarget) { ++it; continue; }    // a corpse ragdolls on its own
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) { ++it; continue; }   // playing the partner's melee stream / posed by it
-                if (coop::LocalEnemyAi()) { TickLocalPull(npc, f, dt); ++it; continue; }   // M3.78: own AI, only pulled
+                if (coop::LocalEnemyAi()) {                                    // M3.78: own AI, only pulled
+                    TickPrefer(npc, f);                                          // M3.137
+                    if (!TickLed(npc, f, dt)) TickLocalPull(npc, f, dt);
+                    ++it; continue;
+                }
 
                 // A checkpoint load (joining, the host restarting) replaces every enemy with a fresh
                 // one of the same name, often after we already took the old one over: M3.69 test,
@@ -968,14 +1152,22 @@ namespace coop::enemies {
 
         void PairNoReturnEnemies()
         {
-            for (auto it = g_nrIn.begin(); it != g_nrIn.end();) {     // pairs whose enemy died / went here
-                if (!ENTITY::DOES_EXIST(it->second) || IsDead(it->second)) { g_nrOut.erase(it->second); it = g_nrIn.erase(it); }
+            for (auto& [hn, pos] : g_alive.enemies) g_hostSeen[hn] = g_clock;
+            for (auto it = g_nrIn.begin(); it != g_nrIn.end();) {     // pairs whose enemy died / went here, or on the host
+                const auto hs = g_hostSeen.find(it->first);
+                const bool deadHere = !ENTITY::DOES_EXIST(it->second) || IsDead(it->second);
+                if (deadHere || hs == g_hostSeen.end() || g_clock - hs->second > 3.0f) {
+                    if (deadHere) g_nrDone[it->first] = g_clock;
+                    g_nrOut.erase(it->second); it = g_nrIn.erase(it);
+                }
                 else ++it;
             }
             std::vector<StringId64> locals;                // ours: not named like a host enemy, not paired
             for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
-                if (g_alive.enemies.count(npc) || g_nrOut.count(npc)) continue;
+                if ((g_alive.enemies.count(npc) && !g_nrIn.count(npc)) || g_nrOut.count(npc)) continue;
+                const auto hs = g_hostSeen.find(npc);
+                if (hs != g_hostSeen.end() && g_clock - hs->second < 3.0f) continue;   // the host just killed it: its kill is on the way
                 locals.push_back(npc);
             }
             // M3.131 (M3.130 test: the two games' waves spawned at different spots, 5-30 m apart, so
@@ -991,12 +1183,15 @@ namespace coop::enemies {
             std::vector<Vector3> localPos(locals.size());
             for (size_t i = 0; i < locals.size(); ++i) localPos[i] = LOCATOR::GET_TRANSFORM(locals[i]).Position;
             for (auto& [hn, pos] : g_alive.enemies) {
-                if (ENTITY::DOES_EXIST(hn)) { ++byName; continue; }
                 if (g_nrIn.count(hn)) { ++paired; continue; }
+                if (ENTITY::DOES_EXIST(hn) && !IsDead(hn) && !g_nrOut.count(hn)) { ++byName; continue; }
+                const auto dn = g_nrDone.find(hn);
+                if (dn != g_nrDone.end() && g_clock - dn->second < 5.0f) continue;
                 openHost.push_back(hn);
                 for (size_t i = 0; i < locals.size(); ++i) {
                     const float dx = localPos[i].x - pos[0], dy = localPos[i].y - pos[1], dz = localPos[i].z - pos[2];
                     const float d2 = dx * dx + dy * dy + dz * dz;
+                    if (IsDog(hn) != IsDog(locals[i])) continue;      // M3.137: a dog is no person
                     if (d2 <= kPairMax * kPairMax) cands.push_back({ d2, hn, i });
                 }
             }
@@ -1042,7 +1237,7 @@ namespace coop::enemies {
             if (sceneHold) g_missingSince.clear();
             for (StringId64 npc : (complete && !sceneHold) ? FEDRA::GET_ALL_ENEMIES() : std::vector<StringId64>{}) {
                 if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
-                if (g_alive.enemies.count(npc) || g_alive.enemies.count(MapOut(npc))) { g_missingSince.erase(npc); continue; }
+                if (const StringId64 hostName = MapOut(npc); hostName && g_alive.enemies.count(hostName)) { g_missingSince.erase(npc); continue; }
                 if (npc == g_rxAnimNpc || npc == g_rvNpc) continue;   // mid-execution: the host's kill report follows its stream
                 auto ms = g_missingSince.try_emplace(npc, g_alive.at).first;
                 if (g_alive.at - ms->second < removeAfter) continue;  // not missing long enough yet
@@ -1432,6 +1627,7 @@ namespace coop::enemies {
             pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
             pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
             pkt.count = static_cast<uint16_t>(n);
+            pkt.skelId = NetPoseSkeleton(static_cast<uintptr_t>(DcManager::LookupObject(npc)));   // M3.137
             memcpy(pkt.t0, t0, sizeof t0);
             for (int j = 0; j < n; ++j) pkt.q[j] = PackPoseQuat(q[j]);
             net::session::SendCoopVictimPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n);
@@ -1459,7 +1655,7 @@ namespace coop::enemies {
             const float* P = rel ? pp : g_rvPos;
             const float* R = rel ? pr : g_rvRot;
             LOCATOR::SET_OBJECT_LOCATOR(g_rvNpc, MEMORY::ALLOC_BOUND_FRAME(
-                Vector3{ P[0], P[1], P[2] }, Quaternion{ R[0], R[1], R[2], R[3] }));
+                Vector3{ P[0], P[1], P[2] }, Quaternion{ R[0], R[1], R[2], R[3] }));   // (holds: the guard above)
         }
     }
 
@@ -1487,7 +1683,8 @@ namespace coop::enemies {
         }
         static float q[kCoopPoseJoints][4];
         for (int j = 0; j < n; ++j) UnpackPoseQuat(pkt.q[j], q[j]);
-        NetSetRemoteVictimPose(ac, n, pkt.t0, q);
+        const NetPoseMap* map = nullptr;
+        if (NetPoseMapFor(pkt.skelId, obj, &map)) NetSetRemoteVictimPose(ac, n, pkt.t0, q, map);   // M3.137
         memcpy(g_rvPos, pkt.pos, sizeof g_rvPos);
         memcpy(g_rvRot, pkt.rot, sizeof g_rvRot);
         g_rvLast = g_clock;
@@ -1519,6 +1716,48 @@ namespace coop::enemies {
         float      g_crLast[kStreams] = {};
         int        g_crLists[kStreams] = {};
 
+        void SendCombatPose(StringId64 npc, uintptr_t obj, uint32_t seq, int n, const float* t0, const float (*q)[4])
+        {
+            static CoopVictimPosePayload pkt;
+            pkt.npc = MapOut(npc);
+            pkt.seq = seq;
+            const Transform t = LOCATOR::GET_TRANSFORM(npc);
+            pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
+            pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
+            pkt.count = static_cast<uint16_t>(n);
+            pkt.skelId = NetPoseSkeleton(obj);             // M3.137
+            memcpy(pkt.t0, t0, sizeof pkt.t0);
+            for (int j = 0; j < n; ++j) pkt.q[j] = PackPoseQuat(q[j]);
+            net::session::SendCoopCombatPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n);
+        }
+
+        int StreamOf(StringId64 npc)
+        {
+            for (int i = 0; i < kStreams; ++i) if (npc && g_crNpc[i] == npc) return i;
+            return -1;
+        }
+        float StreamAge(int k) { return g_clock - g_crLast[k]; }
+
+        // M3.137, joined player: the enemy our melee is hitting is posed on the host's screen from here
+        // (its reaction was sent as an animation list, which another body refuses).
+        void TickMeleePose()
+        {
+            if (net::session::IsHost() || !net::session::IsConnected()) return;
+            static StringId64 s_npc = 0;
+            static uintptr_t s_obj = 0;
+            static float s_next = 0.0f;
+            static uint32_t s_seq = 0;
+            const uintptr_t obj = g_txAnimNpc && !IsDead(g_txAnimNpc) ? static_cast<uintptr_t>(DcManager::LookupObject(g_txAnimNpc)) : 0;
+            if (obj != s_obj) { s_obj = obj; s_npc = obj ? g_txAnimNpc : 0; NetSetCombatPoseObj(0, obj); return; }
+            if (!obj || g_clock < s_next) return;
+            s_next = g_clock + 1.0f / 20.0f;
+            static float q[kCoopPoseJoints][4];
+            float t0[3];
+            int n = 0;
+            if (!NetGetCombatPose(0, &n, t0, q)) return;
+            SendCombatPose(s_npc, obj, ++s_seq, n, t0, q);
+        }
+
         bool IsCombatReplayed(StringId64 npc)
         {
             if (!npc) return false;
@@ -1528,7 +1767,8 @@ namespace coop::enemies {
 
         void TickCombatStream()
         {
-            if (!net::session::IsHost() || !net::session::IsConnected()) {
+            if (!net::session::IsHost()) { TickMeleePose(); return; }
+            if (!net::session::IsConnected()) {
                 for (int k = 0; k < kStreams; ++k) if (g_csNpc[k]) { NetSetCombatPoseObj(k, 0); g_csNpc[k] = 0; }
                 return;
             }
@@ -1597,7 +1837,7 @@ namespace coop::enemies {
                     if (seen) g_csOffSince[k] = -1.0f;
                     else if (g_csOffSince[k] < 0.0f) g_csOffSince[k] = g_clock;
                     const float keep = seen ? kViewKeepRange : kKeepRange;
-                    if (!mate || !ENTITY::DOES_EXIST(n) || IsDead(n) || n == g_txAnimNpc || n == g_vpNpc || dist2(n) > keep * keep) {
+                    if (!mate || !ENTITY::DOES_EXIST(n) || IsDead(n) || n == g_vpNpc || dist2(n) > keep * keep) {
                         NetSetCombatPoseObj(k, 0);
                         g_csNpc[k] = 0;
                     }
@@ -1607,7 +1847,7 @@ namespace coop::enemies {
                     std::vector<std::pair<float, StringId64>> cands;
                     for (StringId64 npc : FEDRA::GET_ALL_ENEMIES()) {
                         if (!npc || IsPuppet(npc) || !ENTITY::DOES_EXIST(npc) || IsDead(npc)) continue;
-                        if (npc == g_txAnimNpc || npc == g_vpNpc) continue;
+                        if (npc == g_vpNpc) continue;
                         bool taken = false;
                         for (StringId64 n : g_csNpc) if (n == npc) taken = true;
                         if (taken) continue;
@@ -1650,16 +1890,7 @@ namespace coop::enemies {
                 float t0[3];
                 int n = 0;
                 if (!NetGetCombatPose(k, &n, t0, q)) continue;
-                static CoopVictimPosePayload pkt;
-                pkt.npc = MapOut(g_csNpc[k]);
-                pkt.seq = ++g_csSeq[k];
-                const Transform t = LOCATOR::GET_TRANSFORM(g_csNpc[k]);
-                pkt.pos[0] = t.Position.x; pkt.pos[1] = t.Position.y; pkt.pos[2] = t.Position.z;
-                pkt.rot[0] = t.Rotation.x; pkt.rot[1] = t.Rotation.y; pkt.rot[2] = t.Rotation.z; pkt.rot[3] = t.Rotation.w;
-                pkt.count = static_cast<uint16_t>(n);
-                memcpy(pkt.t0, t0, sizeof t0);
-                for (int j = 0; j < n; ++j) pkt.q[j] = PackPoseQuat(q[j]);
-                net::session::SendCoopCombatPose(&pkt, offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n);
+                SendCombatPose(g_csNpc[k], g_csObj[k], ++g_csSeq[k], n, t0, q);
             }
         }
 
@@ -1667,6 +1898,7 @@ namespace coop::enemies {
         {
             if (!g_crNpc[k]) return;
             NetClearRemoteCombatPose(k);
+            net::hooks::SetGuardedLedEnemy(k, 0);
             long skip[3];
             NetTakeCombatPoseSkips(k, skip);
             TO1_LOG("[combat-pose] stream %d: stop posing %016llX%s (%s, %d poses, %ld frames written, skipped: %ld stale, %ld torn, %ld rig)\n", k,
@@ -1682,7 +1914,17 @@ namespace coop::enemies {
                 if (!n) continue;
                 if (!ENTITY::DOES_EXIST(n)) { StopRxCombat(k, "gone"); continue; }
                 if (IsDead(n)) { StopRxCombat(k, "dead"); continue; }
-                if (n == g_rxAnimNpc || n == g_rvNpc) { StopRxCombat(k, "a melee / execution stream has it"); continue; }
+                if (n == g_rvNpc) { StopRxCombat(k, "an execution stream has it"); continue; }
+                // the host shows the partner's melee victim only while it is streamed (then its own again)
+                if (net::session::IsHost()) {
+                    NetSetCombatPoseShown(k, g_clock - g_crLast[k] < 0.25f);
+                    if (g_clock - g_crLast[k] > 0.6f) StopRxCombat(k, "melee reaction over");
+                    continue;
+                }
+                if (coop::LocalEnemyAi() && !g_followers.count(n)) {    // M3.137: nobody leads it now
+                    NetSetCombatPoseShown(k, false);
+                    net::hooks::SetGuardedLedEnemy(k, 0);
+                }
                 if (g_clock - g_crLast[k] > 1.5f) StopRxCombat(k, "stream ended");   // was 0.6 s: hiccups dropped the pose
             }
         }
@@ -1690,8 +1932,7 @@ namespace coop::enemies {
 
     void OnCombatPose(uint8_t senderSlot, const uint8_t* data, size_t size)
     {
-        (void)senderSlot;
-        if (coop::LocalEnemyAi()) return;                  // M3.78: our enemies animate themselves
+        (void)senderSlot;                                  // (enemies=local: shown only while TickLed says so)
         if (size < offsetof(CoopVictimPosePayload, q)) return;
         static CoopVictimPosePayload pkt;
         memcpy(&pkt, data, (std::min)(size, sizeof(pkt)));
@@ -1699,17 +1940,21 @@ namespace coop::enemies {
         const int n = pkt.count;
         if (!pkt.npc || n <= 0 || n > kCoopPoseJoints || size < offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
-        if (pkt.npc == g_rxAnimNpc || pkt.npc == g_rvNpc) return;      // melee / execution streams win
+        if (pkt.npc == g_rvNpc) return;                    // the execution stream wins
+        const uintptr_t body = static_cast<uintptr_t>(DcManager::LookupObject(pkt.npc));
+        const NetPoseMap* map = nullptr;
+        if (!body || !NetPoseMapFor(pkt.skelId, body, &map)) return;   // M3.137: another body, names not here yet
         int k = -1;
         for (int i = 0; i < kStreams; ++i) if (g_crNpc[i] == pkt.npc) { k = i; break; }
         if (k < 0) {
             for (int i = 0; i < kStreams; ++i) if (!g_crNpc[i]) { k = i; break; }
             if (k < 0) return;
+            NetSetCombatPoseShown(k, !coop::LocalEnemyAi());
             g_crNpc[k] = pkt.npc;
             g_crLists[k] = 0;
             NetTakeCombatPoseApplied(k);
             { long skip[3]; NetTakeCombatPoseSkips(k, skip); }
-            TO1_LOG("[combat-pose] stream %d: posing our copy of the host's %016llX (fighting us)\n", k, static_cast<unsigned long long>(pkt.npc));
+            TO1_LOG("[combat-pose] stream %d: has the partner's pose of %016llX\n", k, static_cast<unsigned long long>(pkt.npc));
         }
         const uintptr_t obj = static_cast<uintptr_t>(DcManager::LookupObject(pkt.npc));
         uintptr_t ac = 0;
@@ -1717,7 +1962,7 @@ namespace coop::enemies {
         if (!ac) return;
         static float q[kCoopPoseJoints][4];
         for (int j = 0; j < n; ++j) UnpackPoseQuat(pkt.q[j], q[j]);
-        NetSetRemoteCombatPose(k, ac, n, pkt.t0, q);
+        NetSetRemoteCombatPose(k, ac, n, pkt.t0, q, map);
         g_crLast[k] = g_clock;
         ++g_crLists[k];
     }
@@ -1773,6 +2018,9 @@ namespace coop::enemies {
         g_spawnTries.clear();
         g_nextReconcile = 0.0f;
         g_nrIn.clear(); g_nrOut.clear(); g_hostOnlySince.clear();   // M3.134: pairs of the last encounter
+        g_nrDone.clear(); g_hostSeen.clear(); g_settled.clear(); g_firstSeen.clear(); g_fight.clear(); g_localHitAt.clear();   // M3.137
+        g_hostMeleeAt.clear(); NetBonesReset();
+        for (int k = 0; k < kStreams; ++k) net::hooks::SetGuardedLedEnemy(k, 0);
     }
 
     int RemoveAll()
@@ -1788,10 +2036,167 @@ namespace coop::enemies {
         return n;
     }
 
+    // M3.137 (No Return, joined player): how many more living enemies the host has than we, from its
+    // last list. False = not known now.
+    bool HostEnemyLead(int* lead)
+    {
+        if (!g_alive.have || g_clock - g_alive.at > 3.0f) return false;
+        int host = 0, ours = 0;
+        for (auto& [hn, pos] : g_alive.enemies) {
+            const auto dn = g_nrDone.find(hn);
+            if (dn == g_nrDone.end() || g_clock - dn->second > 5.0f) ++host;       // (just killed here: gone there too)
+        }
+        for (StringId64 npc : FEDRA::GET_ALL_ENEMIES())
+            if (npc && !IsPuppet(npc) && ENTITY::DOES_EXIST(npc) && !IsDead(npc)) ++ours;
+        *lead = host - ours;
+        return true;
+    }
+
+    // Self-test (nr_selftest=1, alone in an encounter): enemy A plays "the host's enemy", B is our
+    // copy of it. A's pose and place (2 m aside) go through the same code as real packets.
+    static uint64_t RootJointName(uintptr_t obj)
+    {
+        if (!obj) return 0;
+        __try {
+            const uintptr_t skel = *reinterpret_cast<const uintptr_t*>(*reinterpret_cast<const uintptr_t*>(obj + 0x1C0) + 0x28);
+            return **reinterpret_cast<const uint64_t* const*>(skel + 0x68);
+        } __except (EXCEPTION_EXECUTE_HANDLER) { return 0; }
+    }
+
+    static float FinishedRootY(uintptr_t obj)
+    {
+        __try { return *reinterpret_cast<const float*>(*reinterpret_cast<const uintptr_t*>(*reinterpret_cast<const uintptr_t*>(obj + 0x1C0) + 0xE0) + 36); }
+        __except (EXCEPTION_EXECUTE_HANDLER) { return -1.0f; }
+    }
+
+    bool SelfTestTick(float dt)
+    {
+        if (!(dt > 0.0f) || dt > 1.0f) return false;
+        g_clock += dt;
+        static StringId64 s_a = 0, s_b = 0;
+        static uintptr_t s_obj = 0;
+        static float s_start = -1.0f, s_next = 0.0f, s_begin = -1.0f;
+        static uint32_t s_seq = 0;
+        static int s_phase = -1, s_frames = 0, s_drawN = 0, s_trace = 0;
+        static float s_drawSum = 0.0f, s_drawMax = 0.0f, s_want[3] = {};
+        static bool s_haveWant = false;
+        static float s_ownSum = 0.0f, s_ownLast = 0.0f;
+        static int s_ownN = 0;
+        static float s_leakSum = 0.0f, s_leakMax = 0.0f, s_stepMax = 0.0f, s_last[3] = {}, s_errSum = 0.0f, s_errMax = 0.0f;
+        if (s_begin < 0.0f) { s_begin = g_clock; NetBonesLoopback(true); }
+        NetBonesTick(dt);
+        ScanFights();
+        const auto bad = [](StringId64 n) { return !n || !ENTITY::DOES_EXIST(n) || IsDead(n); };
+        if (bad(s_a) || bad(s_b)) {
+            if (s_a) { TO1_LOG("[test] mirror: one of the pair is gone\n"); NetSetCombatPoseObj(0, 0); }
+            s_a = s_b = 0; s_phase = -1; s_obj = 0;
+            std::vector<StringId64> v;
+            for (StringId64 n : FEDRA::GET_ALL_ENEMIES()) if (!bad(n) && !IsPuppet(n) && !IsDog(n)) v.push_back(n);
+            uint32_t ska = 0;
+            for (StringId64 n : v) {                       // two different bodies if there are any
+                const uint32_t sk = NetPoseSkeleton(static_cast<uintptr_t>(DcManager::LookupObject(n)));
+                if (!s_a) { s_a = n; ska = sk; }
+                else if (!s_b || sk != ska) { s_b = n; if (sk != ska) break; }
+            }
+            if (!s_b) { s_a = 0; return g_clock - s_begin > 240.0f; }
+            s_start = g_clock;
+            TO1_LOG("[test] mirror: %zu enemies here; %016llX leads %016llX, skeletons %08X / %08X\n", v.size(), static_cast<unsigned long long>(s_a),
+                static_cast<unsigned long long>(s_b), ska, NetPoseSkeleton(static_cast<uintptr_t>(DcManager::LookupObject(s_b))));
+        }
+        const uintptr_t objA = static_cast<uintptr_t>(DcManager::LookupObject(s_a));
+        if (objA != s_obj) { s_obj = objA; NetSetCombatPoseObj(0, objA); }
+        const float el = g_clock - s_start;
+        const int phase = static_cast<int>(el / 7.0f);     // even: fights the host (led), odd: fights us (own AI)
+        const Follower* f = nullptr;
+        if (const auto it = g_followers.find(s_b); it != g_followers.end()) f = &it->second;
+        if (phase != s_phase) {
+            if (s_phase >= 0 && s_frames) {
+                long skip[3]; int k = StreamOf(s_b);
+                if (k >= 0) NetTakeCombatPoseSkips(k, skip); else skip[0] = skip[1] = skip[2] = -1;
+                TO1_LOG("[test] mirror phase %d (%s): %d led frames, off the lead %.2f m avg %.2f max, moved by its own AI %.3f avg %.3f max, biggest step %.2f m, pose written %ld, skipped %ld/%ld/%ld, fights %u\n",
+                    s_phase, (s_phase & 1) ? "own" : "led", s_frames, s_errSum / s_frames, s_errMax, s_leakSum / s_frames, s_leakMax, s_stepMax,
+                    k >= 0 ? NetTakeCombatPoseApplied(k) : -1L, skip[0], skip[1], skip[2], FightOf(s_b));
+            }
+            else if (s_phase >= 0) TO1_LOG("[test] mirror phase %d (%s): 0 led frames, fights %u\n", s_phase, (s_phase & 1) ? "own" : "led", FightOf(s_b));
+            if (const auto it = g_followers.find(s_b); it != g_followers.end())
+                TO1_LOG("[test]   drawn %.3f m from its place on average, %.3f at most (%d frames); last reason not led: %s | own AI: %.2f m off avg, %.2f at the end\n", s_drawN ? s_drawSum / s_drawN : -1.0f, s_drawMax, s_drawN, it->second.ledWhy, s_ownN ? s_ownSum / s_ownN : -1.0f, s_ownLast);
+            s_ownSum = s_ownLast = 0.0f; s_ownN = 0;
+            s_drawSum = s_drawMax = 0.0f; s_drawN = 0; s_trace = 24;
+            g_testForce = true;
+            s_phase = phase; s_frames = 0; s_leakSum = s_leakMax = s_stepMax = s_errSum = s_errMax = 0.0f;
+            if (phase >= 4) {
+                g_testForce = false; NetSetCombatPoseObj(0, 0); NetBonesLoopback(false); return true; }
+        }
+        const Transform tb = LOCATOR::GET_TRANSFORM(s_b);
+        const float now[3] = { tb.Position.x, tb.Position.y, tb.Position.z };
+        if (f && f->led) {
+            const float leak = Dist3(now, f->ledPos), step = Dist3(now, s_last), err = Dist3(now, f->targetPos);
+            if (s_frames) { s_leakSum += leak; s_leakMax = (std::max)(s_leakMax, leak); s_stepMax = (std::max)(s_stepMax, step); }
+            s_errSum += err; s_errMax = (std::max)(s_errMax, err);
+            ++s_frames;
+            // where its root joint is drawn against where it should be
+            const uintptr_t objB = static_cast<uintptr_t>(DcManager::LookupObject(s_b));
+            const float* drawn = nullptr;
+            const uint64_t root = RootJointName(objB);
+            if (root) drawn = DC::Call<"get-joint-position", float>(s_b, root);
+            if (drawn && s_haveWant && s_frames > 60) {
+                const float dx = drawn[0] - s_want[0], dz = drawn[2] - s_want[2], d = std::sqrt(dx * dx + dz * dz);
+                s_drawSum += d; s_drawMax = (std::max)(s_drawMax, d); ++s_drawN;
+            }
+            if (s_frames > 120 && s_trace > 0) {
+                --s_trace;
+                TO1_LOG("[test]     dt %.4f object %.3f %.3f %.3f (%.3f from where we put it, %.3f since last frame) lead %.3f %.3f drawn %.3f %.3f %.3f\n", dt, now[0], now[1], now[2],
+                    leak, step, f->ledPos[0], f->ledPos[2], drawn ? drawn[0] : 0.0f, drawn ? drawn[1] : 0.0f, drawn ? drawn[2] : 0.0f);
+            }
+            memcpy(s_want, f->ledPos, sizeof s_want); s_haveWant = true;
+        }
+        else {
+            s_haveWant = false;
+            if (f && f->haveTarget) { s_ownLast = Dist3(now, f->targetPos); s_ownSum += s_ownLast; ++s_ownN; }
+        }
+        memcpy(s_last, now, sizeof s_last);
+        if (g_clock >= s_next) {
+            s_next = g_clock + kPositionInterval;
+            const Transform ta = LOCATOR::GET_TRANSFORM(s_a);
+            static uint8_t raw[sizeof(CoopEnemiesPayload)];
+            CoopEnemyState s{};
+            s.npc = s_b;
+            s.pos[0] = ta.Position.x + 2.0f; s.pos[1] = ta.Position.y; s.pos[2] = ta.Position.z;
+            s.yaw = YawOf(ta.Rotation);
+            s.flags = (phase & 1) ? 8 : (4 | 8);
+            const uint16_t one = 1;
+            memset(raw, 0, offsetof(CoopEnemiesPayload, enemies));
+            memcpy(raw, &one, sizeof one);
+            memcpy(raw + offsetof(CoopEnemiesPayload, enemies), &s, sizeof s);
+            OnHostState(raw, offsetof(CoopEnemiesPayload, enemies) + sizeof s);
+            static CoopVictimPosePayload p;
+            static float q[kCoopPoseJoints][4];
+            int n = 0;
+            if (NetGetCombatPose(0, &n, p.t0, q)) {
+                static int s_h = 0;
+                if (f && f->led && ++s_h % 20 == 0) {
+                    const uint64_t ra = RootJointName(objA), rb = RootJointName(static_cast<uintptr_t>(DcManager::LookupObject(s_b)));
+                    const float* ha = ra ? DC::Call<"get-joint-position", float>(s_a, ra) : nullptr;
+                    const float hya = ha ? ha[1] - ta.Position.y : 0.0f;
+                    const float* hb = rb ? DC::Call<"get-joint-position", float>(s_b, rb) : nullptr;
+                    TO1_LOG("[test]     hips above the ground: lead %.3f, copy %.3f, streamed %.3f\n", hya, hb ? hb[1] - tb.Position.y : 0.0f, p.t0[1]);
+                    TO1_LOG("[test]     hips in the finished pose: %.3f\n", FinishedRootY(static_cast<uintptr_t>(DcManager::LookupObject(s_b))));
+                }
+                p.npc = s_b; p.seq = ++s_seq; p.count = static_cast<uint16_t>(n); p.skelId = NetPoseSkeleton(objA);
+                for (int j = 0; j < n; ++j) p.q[j] = PackPoseQuat(q[j]);
+                OnCombatPose(0, reinterpret_cast<const uint8_t*>(&p), offsetof(CoopVictimPosePayload, q) + sizeof(uint32_t) * n);
+            }
+        }
+        TickRxCombat();
+        TickFollowers(dt);
+        return false;
+    }
+
     void Tick(float dt)
     {
         if (!(dt > 0.0f) || dt > 1.0f) return;             // paused / loading
         g_clock += dt;
+        NetBonesTick(dt);       // M3.137
         TickTxEnemyAnim();      // first: a melee victim must be known before TickDamage sees it die
         TickGrabDetect();       // M3.79: an enemy grabbing us -> its pose to the partner
         TickVictimPose();
@@ -1807,6 +2212,9 @@ namespace coop::enemies {
             static float s_nextIds = 0.0f;
             if (g_clock >= s_nextIds) { s_nextIds = g_clock + 0.5f; RefreshEnemyIds(); }
             FlushEnemyShots();
+            // M3.137: also twice a second (it came every 2 s): pairs and the spawn timing follow it
+            static float s_nextAlive = 0.0f;
+            if (g_clock >= s_nextAlive || s_nextAlive - g_clock > 1.0f) { s_nextAlive = g_clock + 0.5f; SendAliveSnapshot(); }
         }
         else {
             TickFollowers(dt);
@@ -1827,6 +2235,7 @@ namespace coop::enemies {
         for (uint16_t i = 0; i < count; ++i) {
             CoopEnemyState s;
             memcpy(&s, data + offsetof(CoopEnemiesPayload, enemies) + i * sizeof(CoopEnemyState), sizeof(s));
+            const StringId64 hostName = s.npc;
             s.npc = MapIn(s.npc);                          // M3.125
             if (!s.npc || IsPuppet(s.npc) || !std::isfinite(s.pos[0]) || !std::isfinite(s.pos[1]) ||
                 !std::isfinite(s.pos[2]) || !std::isfinite(s.yaw)) continue;
@@ -1850,6 +2259,8 @@ namespace coop::enemies {
             memcpy(f.targetPos, s.pos, sizeof(f.targetPos));
             f.targetYaw = s.yaw;
             f.hostArmed = (s.flags & 2) != 0;
+            f.hostFight = (s.flags & 4) ? 1 : ((s.flags & 8) ? 2 : 0);   // M3.137
+            if (!(s.flags & 1)) g_hostSeen[hostName] = g_clock;
             f.lastSeen = g_clock;
             f.haveTarget = true;
         }
@@ -1872,6 +2283,10 @@ namespace coop::enemies {
         const size_t need = kCoopEnemyAnimHeader + (pkt.bits + 7u) / 8u;
         if (!pkt.npc || !pkt.bits || size < need) return;
         if (!ENTITY::DOES_EXIST(pkt.npc) || IsDead(pkt.npc) || IsPuppet(pkt.npc)) return;
+        if (coop::LocalEnemyAi() && coop::EnemyAnimOn() && StreamOf(pkt.npc) >= 0) {   // M3.137: its pose is streamed, on any body
+            g_hostMeleeAt[pkt.npc] = g_clock;
+            return;
+        }
         if (pkt.npc != g_rxAnimNpc) {
             StopRxEnemyAnim("another enemy");
             NetAnimClearSlot(kRxAnimSlot);                 // fresh sequence baseline / banks

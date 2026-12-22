@@ -84,7 +84,7 @@ namespace net::session {
         float    lastLog = -1.0f; // -1 = never logged, so the first breach prints at once
     };
 
-    static MtuWarnState g_mtuWarn[16];
+    static MtuWarnState g_mtuWarn[20];
 
     // Only ever used to label diagnostics
     [[maybe_unused]] static const char* PacketTypeName(NetPacketType t)
@@ -106,6 +106,7 @@ namespace net::session {
         case NetPacketType::CoopVictimPose: return "CoopVictimPose";
         case NetPacketType::CoopCombatAnim: return "CoopCombatAnim";
         case NetPacketType::CoopCombatPose: return "CoopCombatPose";
+        case NetPacketType::CoopBones: return "CoopBones";
         default:                     return "?";
         }
     }
@@ -570,8 +571,15 @@ namespace net::session {
                 coop::enemies::OnCombatAnim(hdr.senderSlot, body, bodyLen);
             break;
         case NetPacketType::CoopCombatPose:
-            if (g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr))
+            // both ways since M3.137: the host gets the pose of the enemy the partner is hitting
+            if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
+                (g_role == NetRole::Host && PeerForAddr(from)))
                 coop::enemies::OnCombatPose(hdr.senderSlot, body, bodyLen);
+            break;
+        case NetPacketType::CoopBones:
+            if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
+                (g_role == NetRole::Host && PeerForAddr(from)))
+                NetOnBones(body, bodyLen);
             break;
         case NetPacketType::CoopVictimPose:
             if ((g_role == NetRole::Client && transport::SameAddr(from, g_hostAddr)) ||
@@ -630,7 +638,16 @@ namespace net::session {
     }
 
     void SendCoopCombatAnim(const void* payload, size_t len) { SendCoopToPeers(NetPacketType::CoopCombatAnim, payload, len); }
-    void SendCoopCombatPose(const void* payload, size_t len) { SendCoopToPeers(NetPacketType::CoopCombatPose, payload, len); }
+    static void SendCoopBothWays(NetPacketType type, const void* payload, size_t len)
+    {
+        if (!IsConnected()) return;
+        for (int s = 0; s < kMaxNetPlayers; s++) {
+            NetPeer& peer = g_peers[s];
+            if (peer.active) SendRaw(peer, type, static_cast<uint8_t>(g_mySlot), 0, payload, len);
+        }
+    }
+    void SendCoopCombatPose(const void* payload, size_t len) { SendCoopBothWays(NetPacketType::CoopCombatPose, payload, len); }
+    void SendCoopBones(const void* payload, size_t len) { SendCoopBothWays(NetPacketType::CoopBones, payload, len); }
 
     void SendCoopVictimPose(const void* payload, size_t len)
     {

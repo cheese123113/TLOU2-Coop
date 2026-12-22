@@ -10,7 +10,7 @@ using NetSid64 = uint64_t;
 #endif
 
 constexpr uint32_t kNetMagic = 0x4F523254;   // 'T2RO'
-constexpr uint16_t kProtocolVersion = 78;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT, 72 CoopCutsceneEvent.late + NEVT_COOP_OBJMOVE, 73 NEVT_COOP_CUTSKIP, 74 CoopObjMoveEvent.home, 75 NEVT_COOP_RIDE, 76 kCoopWhereNoReturn + NEVT_COOP_NRRUN, 77 CoopNrRunEvent.pickTask / trapdoor values, 78 CoopNrRunEvent: the picked encounter, run progress, wave countdown
+constexpr uint16_t kProtocolVersion = 79;         // co-op: 42 NEVT_COOP_ENEMY, 43 CoopEnemies, 44 NEVT_COOP_WHERE, 45 CoopAlive, 46 NEVT_COOP_HURT, 47 CoopWhereEvent.life, 48 .difficulty, 49 NEVT_COOP_ENEMY_FIRE, 50 world sync (pickups / doors), 51 CoopWhereEvent.flags, 52 CoopEnemyAnim, 53 CoopEnemyAnim.pos/rot, 54 CoopLogChunk / CoopLogAck, 55 CoopHurtEvent.attacker, 56 anim clips carry the engine's d1, 57 CoopPose, 58 CoopVictimPose, 59 CoopCombatAnim, 60 kMaxNetPlayers 8, 61 CoopCombatPose, 62 packed 0x0F / leg-fix-ik / repeated clip d1 in the anim codec, 63 poses as smallest-three 32-bit quaternions, 64 NEVT_COOP_MUSIC / NEVT_COOP_VOX, 65 NEVT_COOP_ALERT, 66 NEVT_COOP_CUTSCENE, 67 NEVT_COOP_STEALTH, 68 kCoopWhereHostInCutscene, 69 NEVT_COOP_PART, 70 CoopCutsceneEvent.interact, 71 NEVT_COOP_INTERACT, 72 CoopCutsceneEvent.late + NEVT_COOP_OBJMOVE, 73 NEVT_COOP_CUTSKIP, 74 CoopObjMoveEvent.home, 75 NEVT_COOP_RIDE, 76 kCoopWhereNoReturn + NEVT_COOP_NRRUN, 77 CoopNrRunEvent.pickTask / trapdoor values, 78 CoopNrRunEvent: the picked encounter, run progress, wave countdown, 79 CoopBones + skelId in the pose packets, CoopEnemyState.flags fight bits
 constexpr uint16_t kNetDefaultPort = 7777;
 constexpr int      kMaxAnimCmdDwords = 1280;
 constexpr int      kMaxNetPlayers = 8;   // co-op: 2 players + replay slots for streamed enemies (2..5) and melee (7)
@@ -41,7 +41,8 @@ enum class NetPacketType : uint8_t {
     CoopPose = 13,      // both ways : CoopPosePayload -- co-op: the sender's finished body pose (during executions)
     CoopVictimPose = 14, // both ways : CoopVictimPosePayload -- co-op: the execution victim's pose + placement
     CoopCombatAnim = 15, // host -> partner : CoopEnemyAnimPayload -- co-op: the animation of the enemy fighting the partner (unused since M3.58)
-    CoopCombatPose = 16, // host -> partner : CoopVictimPosePayload -- co-op: the finished pose + placement of an enemy fighting the partner
+    CoopCombatPose = 16, // host -> partner : CoopVictimPosePayload -- co-op: the finished pose + placement of an enemy fighting the partner (M3.137: also the partner's melee victim -> host)
+    CoopBones = 17,     // both ways : CoopBonesPayload -- co-op: the joint names of a skeleton whose pose is streamed
 };
 
 enum class NetRejectReason : uint8_t {
@@ -327,7 +328,7 @@ struct CoopEnemyState {
     NetSid64 npc;            // entity name hash
     float    pos[3];
     float    yaw;            // radians around +Y
-    uint8_t  flags;          // bit0 = dead on the host
+    uint8_t  flags;          // bit0 = dead on the host, bit1 = gun in hand, bit2 = fights the host's player, bit3 = in combat
 };
 static_assert(sizeof(CoopEnemyState) == 25, "CoopEnemyState layout");
 constexpr int kMaxCoopEnemyStates = 48;     // 2 + 48 * 25 = 1202 B
@@ -403,6 +404,7 @@ struct CoopPosePayload {
     uint32_t seq;
     uint16_t count;          // joints in q (the sender's skeleton, up to kCoopPoseJoints)
     uint16_t pad;
+    uint32_t skelId;         // the sender's skeleton (CoopBonesPayload has its joint names), 0 = unknown
     float    t0[3];          // joint 0 (pelvis) translation
     uint32_t q[kCoopPoseJoints];   // PackPoseQuat (protocol 63)
 };
@@ -416,8 +418,19 @@ struct CoopVictimPosePayload {
     float    rot[4];
     uint16_t count;
     uint16_t pad;
+    uint32_t skelId;         // the sender's skeleton (CoopBonesPayload has its joint names), 0 = unknown
     float    t0[3];
     uint32_t q[kCoopPoseJoints];   // PackPoseQuat (protocol 63)
+};
+
+// The joint names of a skeleton (32-bit hashes, by joint index), so a pose can be written onto a
+// body with other joints: the same enemy gets a random body on each PC in No Return.
+constexpr int kCoopBoneNames = 256;
+struct CoopBonesPayload {
+    uint32_t skelId;
+    uint16_t count;
+    uint16_t pad;
+    uint32_t name[kCoopBoneNames];
 };
 
 // Log sharing (coop/logshare.cpp): the sender's log in byte-offset chunks, confirmed in order.

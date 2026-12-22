@@ -21,6 +21,12 @@ foreach ($f in @($dll, $ini, $guide, $lic)) { if (-not (Test-Path $f)) { throw "
 $verHpp = Get-Content (Join-Path $root "src\coop\version.hpp") -Raw
 if ($verHpp -notmatch 'kName = "([^"]+)"') { throw "No kName in src/coop/version.hpp" }
 if ($Matches[1] -ne $Version) { throw "src/coop/version.hpp says $($Matches[1]), not $Version - bump it and rebuild." }
+# the updater compares kMajor.kMinor, not the name (M3.135 / M3.136 shipped with 134 and offered themselves as an update)
+if ($verHpp -notmatch 'kMajor = (\d+)') { throw "No kMajor in src/coop/version.hpp" }
+$num = "M" + $Matches[1]
+if ($verHpp -notmatch 'kMinor = (\d+)') { throw "No kMinor in src/coop/version.hpp" }
+$num += "." + $Matches[1]
+if ($num -ne $Version) { throw "kMajor.kMinor in src/coop/version.hpp says $num, not $Version - bump it and rebuild." }
 
 $zip = Join-Path $root ("dist\TLOU2-Coop-" + $Version + "-test.zip")
 if (Test-Path $zip) { throw "$zip already exists - pick a new version." }

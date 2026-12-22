@@ -324,6 +324,8 @@ struct PoseBuf {
 };
 static PoseBuf g_localPose;
 static PoseBuf g_rxPose[kMaxNetPlayers];
+static std::atomic<const NetPoseMap*> g_rxPoseMap[kMaxNetPlayers];
+static std::atomic<const NetPoseMap*> g_rxVictimMap{ nullptr };
 static volatile long g_poseApplied[kMaxNetPlayers];
 
 static int ReadPose(uintptr_t arr, float (*q)[4], float* t0)
@@ -337,6 +339,43 @@ static int ReadPose(uintptr_t arr, float (*q)[4], float* t0)
     }
     for (int k = 0; k < 3; ++k) t0[k] = Rd<float>(arr + 32 + 4 * k);
     return n;
+}
+
+// Write a streamed pose onto a body with other joints, by name (M3.137), or blended (weight < 1)
+// over what the copy's own animation just produced. Joints the sender does not have keep the
+// copy's own rotation.
+static bool WritePose(uintptr_t arr, const float (*q)[4], int n, const float* t0, const NetPoseMap* map, float weight)
+{
+    const int joints = map ? map->n : n;
+    if (joints <= 0 || joints > 256) return false;
+    static thread_local float all[256][12];
+    if (!SafeRW(arr, all, 48u * static_cast<size_t>(joints), false)) return false;
+    bool any = false;
+    for (int j = 0; j < joints; ++j) {
+        const int s = map ? map->from[j] : j;
+        if (s < 0 || s >= n) continue;
+        float* m = all[j] + 4;
+        const float len2 = m[0] * m[0] + m[1] * m[1] + m[2] * m[2] + m[3] * m[3];
+        if (!(len2 > 0.9f && len2 < 1.1f)) break;            // past this body's joints
+        if (weight >= 0.999f) memcpy(m, q[s], 16);
+        else {
+            const float dot = m[0] * q[s][0] + m[1] * q[s][1] + m[2] * q[s][2] + m[3] * q[s][3];
+            const float sg = dot < 0.0f ? -weight : weight;
+            float r[4], l2 = 0.0f;
+            for (int k = 0; k < 4; ++k) { r[k] = m[k] * (1.0f - weight) + q[s][k] * sg; l2 += r[k] * r[k]; }
+            if (!(l2 > 1.0e-6f)) continue;
+            const float inv = 1.0f / std::sqrt(l2);
+            for (int k = 0; k < 4; ++k) m[k] = r[k] * inv;
+        }
+        any = true;
+        SafeRW(arr + 48ull * j + 16, m, 16, true);
+    }
+    if (any && (!map || map->from[0] == 0)) {
+        float r[3];
+        for (int k = 0; k < 3; ++k) r[k] = all[0][8 + k] * (1.0f - weight) + t0[k] * weight;
+        SafeRW(arr + 32, r, 12, true);
+    }
+    return any;
 }
 
 bool NetGetLocalPose(int* count, float* t0, float (*q)[4])
@@ -354,9 +393,10 @@ bool NetGetLocalPose(int* count, float* t0, float (*q)[4])
     return false;
 }
 
-void NetSetRemotePose(int slot, int count, const float* t0, const float (*q)[4])
+void NetSetRemotePose(int slot, int count, const float* t0, const float (*q)[4], const NetPoseMap* map)
 {
     if (slot < 0 || slot >= kMaxNetPlayers || count <= 0 || count > kCoopPoseJoints) return;
+    g_rxPoseMap[slot].store(map, std::memory_order_release);
     PoseBuf& b = g_rxPose[slot];
     b.gen.fetch_add(1, std::memory_order_acq_rel);           // odd: writing
     b.count = count;
@@ -387,9 +427,11 @@ bool NetGetVictimPose(int* count, float* t0, float (*q)[4])
     }
     return false;
 }
-void NetSetRemoteVictimPose(uintptr_t targetAC, int count, const float* t0, const float (*q)[4])
+void NetSetRemoteVictimPose(uintptr_t targetAC, int count, const float* t0, const float (*q)[4], const NetPoseMap* map)
 {
     if (!targetAC || count <= 0 || count > kCoopPoseJoints) return;
+    if (g_rxVictimAC.load(std::memory_order_relaxed) != targetAC) g_rxVictimAC.store(0, std::memory_order_release);
+    g_rxVictimMap.store(map, std::memory_order_release);
     g_rxVictimPose.gen.fetch_add(1, std::memory_order_acq_rel);
     g_rxVictimPose.count = count;
     memcpy(g_rxVictimPose.t0, t0, sizeof g_rxVictimPose.t0);
@@ -413,7 +455,12 @@ struct RxPose2 {                       // the two newest poses, for interpolatio
     long  stamp[2] = {};               // [0] older, [1] newer (g_nowMs)
     bool  havePrev = false;
     int   countPrev = 0;               // joints in [0] (the count can change between updates)
+    std::atomic<const NetPoseMap*> map{ nullptr };   // M3.137: joints by name, null = by index
+    std::atomic<bool> shown{ true };   // M3.137: false = fade back to the copy's own animation
+    float weight = 0.0f;               // (anim thread)
+    long  weightAt = 0;
 };
+static constexpr float kCombatFadeMs = 180.0f;
 static std::atomic<uintptr_t> g_rxCombatAC[kCombatPoses];
 static RxPose2 g_rxCombat[kCombatPoses];
 static volatile long g_combatApplied[kCombatPoses];
@@ -453,13 +500,16 @@ bool NetGetCombatPose(int k, int* count, float* t0, float (*q)[4])
     }
     return false;
 }
-void NetSetRemoteCombatPose(int k, uintptr_t targetAC, int count, const float* t0, const float (*q)[4])
+void NetSetCombatPoseShown(int k, bool shown) { if (k >= 0 && k < kCombatPoses) g_rxCombat[k].shown.store(shown, std::memory_order_relaxed); }
+void NetSetRemoteCombatPose(int k, uintptr_t targetAC, int count, const float* t0, const float (*q)[4], const NetPoseMap* map)
 {
     if (k < 0 || k >= kCombatPoses || !targetAC || count <= 0 || count > kCoopPoseJoints) return;
     RxPose2& b = g_rxCombat[k];
     const bool sameTarget = g_rxCombatAC[k].load(std::memory_order_relaxed) == targetAC;
-    if (!sameTarget) _InterlockedExchange(&g_combatRig[k], 0);
+    if (!sameTarget) { g_rxCombatAC[k].store(0, std::memory_order_release); _InterlockedExchange(&g_combatRig[k], 0); }
     b.gen.fetch_add(1, std::memory_order_acq_rel);
+    if (!sameTarget) b.weight = 0.0f;
+    b.map.store(map, std::memory_order_relaxed);
     b.havePrev = sameTarget && b.count > 0;
     if (b.havePrev) {                                        // newer -> older
         memcpy(b.q[0], b.q[1], sizeof(float) * 4 * b.count);
@@ -487,6 +537,15 @@ static bool ApplyCombatPose(int k, RxPose2& b, uintptr_t arr)
 {
     const uint32_t g0 = b.gen.load(std::memory_order_acquire);
     if (b.count <= 0) return false;
+    // M3.137: fade in / out, so an enemy that turns to our player goes back to its own animation smoothly
+    {
+        const long dt = g_nowMs - b.weightAt;
+        b.weightAt = g_nowMs;
+        const float step = static_cast<float>(dt < 0 ? 0 : (dt > 60 ? 60 : dt)) / kCombatFadeMs;
+        b.weight = b.shown.load(std::memory_order_relaxed) ? (std::min)(1.0f, b.weight + step) : (std::max)(0.0f, b.weight - step);
+        if (b.weight <= 0.001f) return false;
+    }
+    const NetPoseMap* map = b.map.load(std::memory_order_relaxed);
     // hold the last pose through network gaps up to 1.5 s (was 0.4 s: the copy dropped back to
     // its own animation for a moment on every hiccup)
     if (g_nowMs - b.stamp[1] >= 1500) { _InterlockedIncrement(&g_combatSkip[k][0]); return false; }
@@ -513,13 +572,14 @@ static bool ApplyCombatPose(int k, RxPose2& b, uintptr_t arr)
     for (int i = 0; i < 3; ++i) t0[i] = (b.havePrev ? b.t0[0][i] : b.t0[1][i]) * (1.0f - alpha) + b.t0[1][i] * alpha;
     std::atomic_thread_fence(std::memory_order_acquire);
     if (b.gen.load(std::memory_order_relaxed) != g0) { _InterlockedIncrement(&g_combatSkip[k][1]); return false; }
-    static thread_local float mine[kCoopPoseJoints][4];
-    float mt0[3];
-    const long m = ReadPose(arr, mine, mt0);
-    if (m > g_combatRig[k]) _InterlockedExchange(&g_combatRig[k], m);
-    if (n > g_combatRig[k]) { _InterlockedIncrement(&g_combatSkip[k][2]); return false; }   // not this rig (yet)
-    for (int j = 0; j < n; ++j) SafeRW(arr + 48ull * j + 16, q[j], 16, true);
-    SafeRW(arr + 32, t0, 12, true);
+    if (!map) {
+        static thread_local float mine[kCoopPoseJoints][4];
+        float mt0[3];
+        const long m = ReadPose(arr, mine, mt0);
+        if (m > g_combatRig[k]) _InterlockedExchange(&g_combatRig[k], m);
+        if (n > g_combatRig[k]) { _InterlockedIncrement(&g_combatSkip[k][2]); return false; }   // not this rig (yet)
+    }
+    if (!WritePose(arr, q, n, t0, map, b.weight)) { _InterlockedIncrement(&g_combatSkip[k][2]); return false; }
     return true;
 }
 
@@ -535,7 +595,7 @@ static void CapturePoseInto(PoseBuf& b, uintptr_t arr)
     b.stampMs = g_nowMs;
     b.gen.fetch_add(1, std::memory_order_release);
 }
-static bool ApplyPoseFrom(PoseBuf& b, uintptr_t arr)
+static bool ApplyPoseFrom(PoseBuf& b, uintptr_t arr, const NetPoseMap* map)
 {
     const uint32_t g0 = b.gen.load(std::memory_order_acquire);
     if ((g0 & 1u) || b.count <= 0 || g_nowMs - b.stampMs >= 250) return false;
@@ -546,6 +606,7 @@ static bool ApplyPoseFrom(PoseBuf& b, uintptr_t arr)
     memcpy(t0, b.t0, sizeof t0);
     std::atomic_thread_fence(std::memory_order_acquire);
     if (b.gen.load(std::memory_order_relaxed) != g0) return false;
+    if (map) return WritePose(arr, q, n, t0, map, 1.0f);      // M3.137: another body, by joint name
     static thread_local float mine[kCoopPoseJoints][4];
     float mt0[3];
     if (ReadPose(arr, mine, mt0) != n) return false;          // different rig: leave it alone
@@ -691,7 +752,7 @@ static uintptr_t __fastcall hk_PostAnim(uintptr_t obj) {
                 if (ac == g_rxCombatAC[k].load(std::memory_order_acquire) && ApplyCombatPose(k, g_rxCombat[k], arr))
                     _InterlockedIncrement(&g_combatApplied[k]);
             }
-            if (ac == g_rxVictimAC.load(std::memory_order_acquire) && ApplyPoseFrom(g_rxVictimPose, arr))
+            if (ac == g_rxVictimAC.load(std::memory_order_acquire) && ApplyPoseFrom(g_rxVictimPose, arr, g_rxVictimMap.load(std::memory_order_acquire)))
                 _InterlockedIncrement(&g_victimApplied);
             // the local player: keep its finished pose for the game thread
             if (ac == g_localAC) {
@@ -721,8 +782,10 @@ static uintptr_t __fastcall hk_PostAnim(uintptr_t obj) {
                     if (b.gen.load(std::memory_order_relaxed) == g0) {
                         // the copy's own joint count must match (same rig), else leave it alone
                         float mine[kCoopPoseJoints][4]; float mt0[3];
-                        const int have = ReadPose(arr, mine, mt0);
-                        if (have == n) {
+                        const NetPoseMap* map = g_rxPoseMap[slot].load(std::memory_order_acquire);
+                        const int have = map ? 0 : ReadPose(arr, mine, mt0);
+                        if (map) { if (WritePose(arr, q, n, t0, map, 1.0f)) _InterlockedIncrement(&g_poseApplied[slot]); }   // M3.137
+                        else if (have == n) {
                             for (int j = 0; j < n; ++j) SafeRW(arr + 48ull * j + 16, q[j], 16, true);
                             SafeRW(arr + 32, t0, 12, true);
                             _InterlockedIncrement(&g_poseApplied[slot]);

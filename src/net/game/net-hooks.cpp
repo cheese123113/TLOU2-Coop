@@ -621,9 +621,26 @@ namespace net::hooks {
     // where the partner's game has it, so the engine must not move it meanwhile
     static std::atomic<uintptr_t> g_guardedReplayEnemy{ 0 };
     void SetGuardedReplayEnemy(uintptr_t npc) { g_guardedReplayEnemy.store(npc, std::memory_order_relaxed); }
+    // M3.137: enemies shown with the host's animation at the host's place. Without the guard the
+    // engine put them back on their own path every frame (hk_UpdateRootLocator is what does it).
+    static std::atomic<uintptr_t> g_guardedLed[8];
+    static std::atomic<uint64_t>  g_guardedLedAt[8];
+    void SetGuardedLedEnemy(int k, uintptr_t npc)
+    {
+        if (k < 0 || k >= 8) return;
+        g_guardedLedAt[k].store(GetTickCount64(), std::memory_order_relaxed);
+        g_guardedLed[k].store(npc, std::memory_order_relaxed);
+    }
+    static bool GuardedLed(uintptr_t npc)
+    {
+        for (int k = 0; k < 8; ++k)
+            if (npc == g_guardedLed[k].load(std::memory_order_relaxed))
+                return GetTickCount64() - g_guardedLedAt[k].load(std::memory_order_relaxed) < 300;
+        return false;
+    }
     static bool Guarded(uintptr_t npc)
     {
-        return npc && (LivePuppet(npc) || npc == g_guardedTestPuppet.load(std::memory_order_relaxed)
+        return npc && (LivePuppet(npc) || GuardedLed(npc) || npc == g_guardedTestPuppet.load(std::memory_order_relaxed)
             || npc == g_guardedReplayEnemy.load(std::memory_order_relaxed));
     }
 

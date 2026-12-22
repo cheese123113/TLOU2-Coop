@@ -81,6 +81,7 @@ friendlyfire=0  ; 1 = your bullets hurt your partner (the host's setting counts 
 update_check=1  ; check GitHub for a newer build at startup (F4 installs it); 0 = never check
 share_log=1     ; send your tlou2-coop.log to your partner while connected; 0 = never
 enemies=local   ; how enemies act for the player who joins (see below); host = unfinished
+enemy_anim=1    ; show the host's own enemy animations to the joined player (see below); 0 = never
 cutscene_pull=1 ; move to where your friend started a cutscene, so it plays for you too; 0 = never
 ```
 
@@ -92,6 +93,11 @@ cutscene_pull=1 ; move to where your friend started a cutscene, so it plays for 
   exactly, but each enemy is kept close to its spot on the host's screen: it is slid back
   whenever it is more than 0.3 m off (gently while you watch it), and one more than 1.5 m
   away is moved back to the host's spot while it is off your screen.
+  Since M3.137 (testing) an enemy that is busy with the host shows the host's own animation at the
+  host's exact spot. As soon as it turns to you, comes close or you hit it, it runs on its own AI
+  again. Both games' enemies also go for the same player. One that is more than 2 m off on your
+  screen, and not close to you, shows the host's animation until it is back in place. Turn this off
+  with `enemy_anim=0` (joined player's file).
 - `host` (**unfinished, not recommended**): the enemies on your screen copy the host's enemies,
   so they stand in the same spots on both screens. They jitter, aim at the wrong place, hold no
   guns, and hits from the host's game can stunlock you.
@@ -111,7 +117,9 @@ A missing `enemies` line counts as `local`.
 - **Finishers and grabs:** stealth kills, executions and finishers play on both screens. The enemy
   is placed next to the attacking player's character on the other screen, so the two halves of
   the animation line up. When an enemy grabs or chokes a player, the other player sees that enemy
-  holding the grabbed player's character (since M3.79, untested).
+  holding the grabbed player's character (since M3.79). Until M3.137 these poses were thrown away
+  when the enemy or the partner had another body on the other PC, which is common in No Return; now
+  they are matched bone by bone (testing).
 - **Checkpoint restarts:** when the host restarts the encounter or reloads a checkpoint, the
   joined player's game does the same. Joining always reloads the host's checkpoint, so both
   worlds start from the same point.
@@ -165,6 +173,7 @@ A missing `enemies` line counts as `local`.
   Enemies that have different names in the two games are paired across the whole wave, closest
   first, and the joined player's enemies are moved to the host's spots (since M3.131). A wave enemy
   that spawns in the joined player's game is put at the host's spot right away (since M3.132).
+  In Hunted the joined player's next enemy comes when the host's does (since M3.137, testing).
   Each player sees the other in encounters (since M3.129) and in the hideout, where the mod loads
   one of the game's enemy spawner levels to draw the partner (since M3.130, testing). In No Return
   the partner wears your own run's look, the only one fully loaded (since M3.131).

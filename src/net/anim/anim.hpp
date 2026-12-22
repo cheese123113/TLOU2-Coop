@@ -64,17 +64,26 @@ bool     NetGetObjectSpine(uint64_t objSid, float* spine20);
 bool     NetGetObjectJoints(uint64_t objSid, int count, float* out);   // diagnostics: first joints, 8 floats each
 void     NetTakePostAnimStats(int slot, long* frames, long* bigPost, float* maxPostDeg, long* bigPre, float* maxPreDeg);
 void     NetResetPostAnimLog();
+// M3.137: bones by name (anim-bones.cpp). from[j] = the sender's joint for our joint j, -1 = none.
+struct NetPoseMap { int n = 0; int same = 0; int16_t from[256] = {}; };
+uint32_t NetPoseSkeleton(uintptr_t obj);                                               // sender: the object's skeleton id; its joint names go out by themselves
+bool     NetPoseMapFor(uint32_t theirSkel, uintptr_t obj, const NetPoseMap** out);     // receiver: false = cannot pose this body (yet); null map = same skeleton / unknown
+void     NetOnBones(const uint8_t* data, size_t size);
+void     NetBonesTick(float dt);
+void     NetBonesReset();
+void     NetBonesLoopback(bool on);                                                     // self-test
 bool     NetGetLocalPose(int* count, float* t0, float (*q)[4]);                      // game thread: the local player's latest finished pose
-void     NetSetRemotePose(int slot, int count, const float* t0, const float (*q)[4]);  // game thread: a partner's streamed pose
+void     NetSetRemotePose(int slot, int count, const float* t0, const float (*q)[4], const NetPoseMap* map);  // game thread: a partner's streamed pose
 long     NetTakePoseApplied(int slot);
 void     NetSetVictimCaptureObj(uintptr_t obj);                                       // attacker: capture this object's pose (0 = stop)
 bool     NetGetVictimPose(int* count, float* t0, float (*q)[4]);
-void     NetSetRemoteVictimPose(uintptr_t targetAC, int count, const float* t0, const float (*q)[4]);   // partner: write onto this AnimControl's object
+void     NetSetRemoteVictimPose(uintptr_t targetAC, int count, const float* t0, const float (*q)[4], const NetPoseMap* map);   // partner: write onto this AnimControl's object
 void     NetClearRemoteVictimPose();
 long     NetTakeVictimPoseApplied();
 void     NetSetCombatPoseObj(int k, uintptr_t obj);                                    // host: capture this enemy's pose on channel k (0 = stop)
 bool     NetGetCombatPose(int k, int* count, float* t0, float (*q)[4]);
-void     NetSetRemoteCombatPose(int k, uintptr_t targetAC, int count, const float* t0, const float (*q)[4]);   // partner: interpolated onto that enemy
+void     NetSetRemoteCombatPose(int k, uintptr_t targetAC, int count, const float* t0, const float (*q)[4], const NetPoseMap* map);   // partner: interpolated onto that enemy
+void     NetSetCombatPoseShown(int k, bool shown);                                        // M3.137: fade the streamed pose in / out over the copy's own animation
 void     NetClearRemoteCombatPose(int k);
 long     NetTakeCombatPoseApplied(int k);                                                // frames a streamed pose was written onto the copy
 void     NetTakeCombatPoseSkips(int k, long* out3);                                   // frames not written: stale / torn / rig

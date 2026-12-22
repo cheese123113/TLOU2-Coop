@@ -62,9 +62,10 @@ namespace coop {
             bool updateCheck = true;            // update_check=0: never ask GitHub for a newer build
             bool shareLog = true;               // share_log=0: do not stream our log to the partner
             bool localEnemyAi = true;           // M3.80 default (M3.78: option): enemies=local, the joined player's enemies keep their own AI
+            bool enemyAnim = true;              // M3.137 enemy_anim=0: the joined player's enemies never show the host's animation
             bool cutscenePull = true;           // M3.99 cutscene_pull=0: a cutscene the friend starts does not move us there
             std::string bootNode, bootTask;     // test only: boot_task=<node>/<task>, loaded from the main menu
-            bool nrSelfTest = false;            // test only: nr_selftest=1 (M3.135, TickNrSelfTest)
+            int nrSelfTest = 0;                 // test only: nr_selftest=1 (M3.135, TickNrSelfTest), 2 = only the encounter + enemy test
             uint32_t nrSeed = 0;                // test only: No Return seed to force (nr_seed=<hex>), 0 = off
         };
         Config g_cfg;
@@ -105,6 +106,7 @@ namespace coop {
                  "; update_check = 1 checks GitHub for a newer build at startup (F4 installs it; 0 = never check)\n"
                  "; share_log = 1 sends your tlou2-coop.log to your partner while connected (0 = never)\n"
                  "; enemies = how enemies act for the player who joins. local (recommended) = they run their own AI: they move, aim and hold guns like single player; deaths and health are shared, but they can stand a few metres apart on the two screens. host = UNFINISHED, not recommended: they copy the host's enemies exactly, but jitter, aim at the wrong spot and hold no guns\n"
+                 "; enemy_anim = 1 shows the host's own enemy animations and places on the joined player's screen while an enemy fights the host (0 = never)\n"
                  "; cutscene_pull = 1 moves you to where your friend started a cutscene, so it plays for you too (0 = never)\n"
                  "name=Player\n"
                  "look=auto\n"
@@ -116,6 +118,7 @@ namespace coop {
                  "update_check=1\n"
                  "share_log=1\n"
                  "enemies=local\n"
+                 "enemy_anim=1\n"
                  "cutscene_pull=1\n";
         }
 
@@ -146,12 +149,13 @@ namespace coop {
                 else if (key == "update_check")           g_cfg.updateCheck = (val != "0");
                 else if (key == "share_log")              g_cfg.shareLog = (val != "0");
                 else if (key == "enemies")                g_cfg.localEnemyAi = (val != "host");   // M3.80: anything but host = local
+                else if (key == "enemy_anim")             g_cfg.enemyAnim = (val != "0");
                 else if (key == "cutscene_pull")          g_cfg.cutscenePull = (val != "0");
                 else if (key == "boot_task") {
                     const size_t slash = val.find('/');
                     if (slash != std::string::npos) { g_cfg.bootNode = Trim(val.substr(0, slash)); g_cfg.bootTask = Trim(val.substr(slash + 1)); }
                 }
-                else if (key == "nr_selftest")            g_cfg.nrSelfTest = (val == "1");
+                else if (key == "nr_selftest")            g_cfg.nrSelfTest = atoi(val.c_str());
                 else if (key == "nr_seed")                g_cfg.nrSeed = static_cast<uint32_t>(strtoul(val.c_str(), nullptr, 16));
                 else if (key == "spawner") {
                     size_t start = 0;
@@ -1452,6 +1456,34 @@ namespace coop {
 
         // Joined player: the host finished the encounter and ours goes on (a wave of ours was
         // still up): end ours the game's own way, so both come back to the hideout.
+        // M3.137: Hunted brings one enemy at a time on each game's own timer, so enemies stood on one
+        // screen 2-5 s (30 m of walking) before the other. The joined player's timer follows the
+        // host's numbers: fewer enemies than the host -> the next one comes now; not fewer -> it
+        // waits for the host's next one (20 s at most, in case the host's wave manager is stuck).
+        void TickNrHuntedSpawns(const CoopNrRunEvent& h, bool hostFresh, bool samePlace)
+        {
+            static float s_next = -100.0f, s_holdSince = -1.0f, s_pushAt = -100.0f;
+            if (g_clock < s_next && s_next - g_clock < 1.0f) return;
+            s_next = g_clock + 0.2f;
+            const NrPhase me = NrCurrentPhase();
+            int lead = 0;
+            if (me.mode != 1 || me.phase != kNrPhaseWave || me.count <= 11 || !hostFresh || !samePlace || h.mode != 2 ||
+                h.phase != kNrPhaseWave || !coop::enemies::HostEnemyLead(&lead)) { s_holdSince = -1.0f; return; }
+            const int left = static_cast<int>(DC::Call<"get-int32">(SID("survival-time-to-next-spawn"), me.ent));
+            if (lead > 0) {
+                s_holdSince = -1.0f;
+                if (left <= 1 || g_clock - s_pushAt < 1.5f) return;     // (one at a time: it must arrive first)
+                s_pushAt = g_clock;
+                DC::Call<"set-int32">(SID("survival-time-to-next-spawn"), 1, me.ent);
+                TO1_LOG("[nr] the host has %d more enemies -> our next one comes now (was in %d s)\n", lead, left);
+            }
+            else if (left < 2) {
+                if (s_holdSince < 0.0f) s_holdSince = g_clock;
+                if (g_clock - s_holdSince < 20.0f) DC::Call<"set-int32">(SID("survival-time-to-next-spawn"), 2, me.ent);
+                else if (g_clock - s_holdSince > 25.0f) s_holdSince = -1.0f;
+            }
+        }
+
         void NrFinishEncounter()
         {
             const NrPhase me = NrCurrentPhase();
@@ -1879,6 +1911,7 @@ namespace coop {
                 // In the host's encounter: the same countdowns, and the same end.
                 if (!hub && s_joinedIndex >= 0 && state == SID("encounter")) {
                     TickNrCountdown(h, fresh, same);
+                    TickNrHuntedSpawns(h, fresh, same);      // M3.137
                     const bool hostDone = fresh && !(h.flags & kNrPicked) && !(h.flags & kNrRunEnded)
                         && s_joinedIndex < 32 && ((h.completed >> s_joinedIndex) & 1u);
                     if (!hostDone) s_hostDoneAt = -1.0f;
@@ -1943,12 +1976,30 @@ namespace coop {
         void TickNrSelfTest()
         {
             if (!g_cfg.nrSelfTest || net::session::IsRunning()) return;
-            static int s_step = 0;
+            static int s_step = g_cfg.nrSelfTest == 2 ? 3 : 0;          // 2 = straight to the encounter and the enemy test
             static float s_okSince = -1.0f;
             static uintptr_t s_proc = 0;
             constexpr uint32_t kSeeds[] = { 0x2F9015E0, 0x2F901638, 0x2F9015E0, 0x2F9015E0 };
-            if (s_step >= 5) return;
+            if (s_step == 6) return;
             g_testBlockSaves = true;
+            if (s_step == 5) {                             // M3.137: the enemy sync, one enemy leading another
+                if (!g_hooksOn) { net::hooks::InstallCoopHooks(); g_hooksOn = true; }   // the body guards (else only with a session)
+                static float s_log = 0.0f, s_push = 0.0f;
+                if (g_clock >= s_push) {                   // Hunted: does the spawn timer obey?
+                    s_push = g_clock + 1.0f;
+                    const NrPhase me = NrCurrentPhase();
+                    const int left = me.mode == 1 ? static_cast<int>(DC::Call<"get-int32">(SID("survival-time-to-next-spawn"), me.ent)) : -1;
+                    if (me.mode >= 0 && me.phase == kNrPhasePrep && me.count > 5) DC::Call<"set-int32">(me.cd, 3, me.ent);
+                    if (left > 1 && me.phase == kNrPhaseWave) DC::Call<"set-int32">(SID("survival-time-to-next-spawn"), 1, me.ent);
+                    if (g_clock >= s_log) {
+                        s_log = g_clock + 5.0f;
+                        TO1_LOG("[test] encounter mode %d phase %d wave %d countdown %d, next enemy in %d s, alive %d\n", me.mode, me.phase, me.wave, me.count, left,
+                            static_cast<int>(FEDRA::GET_ALL_ENEMIES().size()));   // (wave-manager-get-npc-alive-count is a script function: DC::Call on it crashes)
+                    }
+                }
+                if (coop::enemies::SelfTestTick(TIME::GET_DELTA_TIME())) { s_step = 6; TO1_LOG("[test] nr_selftest: enemy test done\n"); Flash("enemy test done"); }
+                return;
+            }
             const int i = (std::min)(s_step, 3);
             g_cfg.nrSeed = kSeeds[i];                      // what the seed hook does while joined
             const uintptr_t proc = static_cast<uintptr_t>(DcManager::LookupObject(SID("player")));
@@ -5509,6 +5560,8 @@ namespace coop {
 
     bool ShareLog() { return g_cfg.shareLog; }
 
+    bool EnemyAnimOn() { return g_cfg.enemyAnim; }
+
     bool LocalEnemyAi() { return g_cfg.localEnemyAi && !net::session::IsHost(); }
 
     bool FriendlyFire()
@@ -5885,6 +5938,7 @@ namespace coop {
             int n = 0;
             if (!NetGetLocalPose(&n, t0, q)) return;
             static CoopPosePayload pkt;
+            pkt.skelId = NetPoseSkeleton(static_cast<uintptr_t>(DcManager::LookupObject(SID("player"))));   // M3.137
             pkt.seq = ++s_seq;
             pkt.count = static_cast<uint16_t>(n);
             memcpy(pkt.t0, t0, sizeof t0);
@@ -5908,7 +5962,11 @@ namespace coop {
         if (!std::isfinite(pkt.t0[0]) || !std::isfinite(pkt.t0[1]) || !std::isfinite(pkt.t0[2])) return;
         static float q[kCoopPoseJoints][4];
         for (int j = 0; j < n; ++j) UnpackPoseQuat(pkt.q[j], q[j]);
-        NetSetRemotePose(senderSlot, n, pkt.t0, q);
+        // M3.137: by joint name when the copy wears another body (it was not written at all then)
+        const NetPoseMap* map = nullptr;
+        for (NetPlayer& p : NetPlayers::Remotes())
+            if (p.netSlot == senderSlot && p.spawned && p.npcSid && !NetPoseMapFor(pkt.skelId, static_cast<uintptr_t>(DcManager::LookupObject(p.npcSid)), &map)) return;
+        NetSetRemotePose(senderSlot, n, pkt.t0, q, map);
         ++g_poseRx[senderSlot];
         static uint32_t s_seenSeq[kMaxNetPlayers] = {};
         if (pkt.seq == 1 || pkt.seq < s_seenSeq[senderSlot]) {
